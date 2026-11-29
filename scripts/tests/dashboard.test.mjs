@@ -717,15 +717,31 @@ for (const invocation of ['Dashboard', 'MetaTaggerApplyTags']) {
         assert.match(page.element('OverviewOutcome').textContent, /Baseline unavailable/);
         assert.match(page.element('OverviewCounts').textContent, /Restore the matching Meta Tagger configuration and plugin data directory from the same backup/);
     });
+}
 
+for (const [invocation, baselineStatus] of [
+    ['Dashboard', 'NotCaptured'],
+    ['MetaTaggerApplyTags', 'NotCaptured'],
+    ['ExplicitOptions', 'Incomplete']
+]) {
     test(`Activity tells administrators to retry explicit Apply after a baseline capture limit for ${invocation}`, async () => {
         const page = await readyDashboard();
         await page.respond('MetaTagger/Runs', [{ runId: 'limited-apply', operation: 'Apply', outcome: 'Budget limited',
-            invocation, summary: { baselineStatus: 'NotCaptured', backfillAuthorization: 'None', budgetLimitReached: true } }]);
+            invocation, summary: { baselineStatus, backfillAuthorization: 'None', budgetLimitReached: true } }]);
         assert.match(page.element('OverviewOutcome').textContent, /Run limit reached/);
         assert.match(page.element('OverviewCounts').textContent, /Retry explicit Apply to authorize backfill/);
     });
 }
+
+test('Activity keeps item run-limit guidance after baseline verification', async () => {
+    const page = await readyDashboard();
+    await page.respond('MetaTagger/Runs', [{ runId: 'limited-item-apply', operation: 'Apply', outcome: 'Budget limited',
+        scope: '123456781234123412341234567890ab', invocation: 'Dashboard',
+        summary: { baselineStatus: 'Complete', backfillAuthorization: 'None', budgetLimitReached: true, budgetLimitReason: 'max-run-minutes' } }]);
+    const guidance = page.element('OverviewCounts').textContent;
+    assert.match(guidance, /Run limit reached\. Refresh the item preview before retrying/);
+    assert.doesNotMatch(guidance, /authorize backfill/);
+});
 
 test('overview counts use the latest run and clear when history becomes unavailable', async () => {
     const page = await readyDashboard();
