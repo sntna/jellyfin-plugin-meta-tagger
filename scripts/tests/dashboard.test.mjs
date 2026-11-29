@@ -2873,6 +2873,14 @@ test('feed filters narrow runs to changed tags or problems', async () => {
     assert.deepEqual(visible(), ['apply', 'failed', 'stopped', 'cooldown']);
 });
 
+test('Baseline unavailable runs show under the Problems filter', async () => {
+    const page = await readyDashboard();
+    await page.respond('MetaTagger/Runs', [{ runId: 'blocked-apply', operation: 'Apply', outcome: 'Baseline unavailable',
+        invocation: 'Dashboard', summary: { baselineStatus: 'Unavailable', backfillAuthorization: 'None', writesApplied: 0 } }, apply]);
+    await page.click('FeedFilterProblems');
+    assert.deepEqual(page.element('RunFeed').children.map(card => card.getAttribute('data-run-id')), ['blocked-apply']);
+});
+
 test('run cards load details lazily, once, and retry a failed read', async () => {
     const page = await readyDashboard();
     await page.respond('MetaTagger/Runs', [apply, failed]);

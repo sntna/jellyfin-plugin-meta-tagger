@@ -370,15 +370,20 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         Assert.Equal(1, summary.ItemsRemaining);
     }
 
-    private sealed class ItemStateBoundary(MetaTaggerStateStore store, Action onLoad) : IMetaTaggerStateStore
+    private sealed class ItemStateBoundary(
+        MetaTaggerStateStore store,
+        Action? onLoad = null,
+        Func<int?, string?, CancellationToken, Task<string[]?>>? loadBaseline = null) : IMetaTaggerStateStore
     {
 
         public Task SaveBaselineAsync(IReadOnlyCollection<string> itemIds, CancellationToken cancellationToken)
             => store.SaveBaselineAsync(itemIds, cancellationToken);
 
         public Task<string[]?> LoadBaselineAsync(int? expectedCount, string? expectedChecksum, CancellationToken cancellationToken)
-            => store.LoadBaselineAsync(expectedCount, expectedChecksum, cancellationToken);
-        public Task<MetaTaggerState> LoadAsync(CancellationToken token) { onLoad(); return store.LoadAsync(token); }
+            => loadBaseline is null
+                ? store.LoadBaselineAsync(expectedCount, expectedChecksum, cancellationToken)
+                : loadBaseline(expectedCount, expectedChecksum, cancellationToken);
+        public Task<MetaTaggerState> LoadAsync(CancellationToken token) { onLoad?.Invoke(); return store.LoadAsync(token); }
         public Task SaveAsync(MetaTaggerState state, CancellationToken token) => store.SaveAsync(state, token);
         public Task SaveRunAsync(MetaTaggerRunRecord record, CancellationToken token) => store.SaveRunAsync(record, token);
         public Task SaveSummaryAsync(MetaTaggerRunSummary summary, CancellationToken token) => store.SaveSummaryAsync(summary, token);

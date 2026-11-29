@@ -431,6 +431,40 @@ public sealed partial class MetaTaggerRunnerTests
         Assert.Equal(["Favorites"], movie.Tags);
     }
 
+    [Fact]
+    public async Task Generation_ItemApply_StopsWhenCapturedBaselineCannotBeRead()
+    {
+        var plugin = CreateFreshGenerationPlugin();
+        var movie = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"], Tags = ["Favorites"] };
+        var baseline = Path.Combine(_directory, "meta-tagger-baseline.json");
+        var displaced = Path.Combine(_directory, "displaced-baseline.json");
+        // Read from disk so the save's cached baseline cannot stand in for a missing file.
+        var reader = new MetaTaggerStateStore(_directory);
+        var store = new ItemStateBoundary(new MetaTaggerStateStore(_directory), loadBaseline: (count, checksum, token) =>
+        {
+            if (File.Exists(baseline)) { File.Move(baseline, displaced); }
+            return reader.LoadBaselineAsync(count, checksum, token);
+        });
+        var runner = CreateRunner(new PersistedConfigurationHost(plugin, [movie]), store);
+
+        var summary = await runner.ApplyItemAsync(movie.Id, CancellationToken.None);
+
+        Assert.Equal("Baseline unavailable", summary.Outcome);
+        Assert.Equal("Unavailable", summary.BaselineStatus);
+        Assert.Equal("None", summary.BackfillAuthorization);
+        Assert.Equal(0, summary.WritesApplied);
+        Assert.Equal(["Favorites"], movie.Tags);
+        var record = await reader.LoadRunAsync(summary.RunId, CancellationToken.None);
+        Assert.Equal("Baseline unavailable", record!.Outcome);
+        Assert.Equal(0, record.Summary.WritesApplied);
+        File.Move(displaced, baseline);
+        var reopened = CreateRunner(new PersistedConfigurationHost(CreatePersistedPlugin(), [movie]));
+        var status = await reopened.GetGenerationStatusAsync(CancellationToken.None);
+        Assert.Equal("Complete", status.BaselineStatus);
+        Assert.Empty(status.AuthorizedItemIds);
+        Assert.Empty(status.AuthorizedItemTypes);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

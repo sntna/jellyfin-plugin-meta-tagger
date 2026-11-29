@@ -61,4 +61,46 @@ public sealed partial class MetaTaggerRunnerTests
         Assert.Empty(second.Tags);
         Assert.Empty(excluded.Tags);
     }
+
+    [Fact]
+    public async Task Generation_LibraryApply_LimitDuringBaselineVerificationGrantsNothing()
+    {
+        var plugin = CreateFreshGenerationPlugin();
+        plugin.Configuration.MaxRunMinutes = 1;
+        plugin.SaveConfiguration();
+        var movie = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"], Tags = ["Favorites"] };
+        await CreateRunner(new PersistedConfigurationHost(plugin, [movie])).RunAsync(new NoOpProgress(), CancellationToken.None);
+        var clock = new ItemApprovalClock();
+        var disk = new MetaTaggerStateStore(_directory);
+        var store = new ItemStateBoundary(disk, loadBaseline: async (count, checksum, token) =>
+        {
+            var itemIds = await disk.LoadBaselineAsync(count, checksum, token);
+            clock.UtcNow += TimeSpan.FromMinutes(2);
+            return itemIds;
+        });
+        var runner = CreateRunner(new PersistedConfigurationHost(CreatePersistedPlugin(), [movie]), store, clock);
+
+        var summary = await runner.RunAsync(new NoOpProgress(), CancellationToken.None,
+            new MetaTaggerRunOptions { PreviewOnly = false });
+
+        Assert.Equal("None", summary.BackfillAuthorization);
+        Assert.Equal("Budget limited", summary.Outcome);
+        Assert.Equal("max-run-minutes", summary.BudgetLimitReason);
+        Assert.Equal("Complete", summary.BaselineStatus);
+        Assert.Equal(0, summary.WritesApplied);
+        var record = await new MetaTaggerStateStore(_directory).LoadRunAsync(summary.RunId, CancellationToken.None);
+        Assert.Equal("Budget limited", record!.Outcome);
+        Assert.Equal("None", record.Summary.BackfillAuthorization);
+        var reopened = CreateRunner(new PersistedConfigurationHost(CreatePersistedPlugin(), [movie]));
+        var status = await reopened.GetGenerationStatusAsync(CancellationToken.None);
+        Assert.Equal("Complete", status.BaselineStatus);
+        Assert.Empty(status.AuthorizedItemTypes);
+        Assert.Empty(status.AuthorizedItemIds);
+
+        var automatic = await reopened.RunAsync(new NoOpProgress(), CancellationToken.None);
+
+        Assert.Equal(1, automatic.ItemsSkippedBaseline);
+        Assert.Equal(0, automatic.WritesApplied);
+        Assert.Equal(["Favorites"], movie.Tags);
+    }
 }
