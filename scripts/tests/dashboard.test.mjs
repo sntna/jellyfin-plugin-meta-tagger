@@ -709,6 +709,24 @@ test('Activity uses persisted outcomes and historical details never authorize Ap
     assert.equal(page.element('ApplyCleanupButton').disabled, true);
 });
 
+for (const invocation of ['Dashboard', 'MetaTaggerApplyTags']) {
+    test(`Activity explains how to recover an unavailable baseline for ${invocation}`, async () => {
+        const page = await readyDashboard();
+        await page.respond('MetaTagger/Runs', [{ runId: 'blocked-apply', operation: 'Apply', outcome: 'Baseline unavailable',
+            invocation, summary: { baselineStatus: 'Unavailable', backfillAuthorization: 'None', writesApplied: 0 } }]);
+        assert.match(page.element('OverviewOutcome').textContent, /Baseline unavailable/);
+        assert.match(page.element('OverviewCounts').textContent, /Restore the matching Meta Tagger configuration and plugin data directory from the same backup/);
+    });
+
+    test(`Activity tells administrators to retry explicit Apply after a baseline capture limit for ${invocation}`, async () => {
+        const page = await readyDashboard();
+        await page.respond('MetaTagger/Runs', [{ runId: 'limited-apply', operation: 'Apply', outcome: 'Budget limited',
+            invocation, summary: { baselineStatus: 'NotCaptured', backfillAuthorization: 'None', budgetLimitReached: true } }]);
+        assert.match(page.element('OverviewOutcome').textContent, /Run limit reached/);
+        assert.match(page.element('OverviewCounts').textContent, /Retry explicit Apply to authorize backfill/);
+    });
+}
+
 test('overview counts use the latest run and clear when history becomes unavailable', async () => {
     const page = await readyDashboard();
     await page.respond('MetaTagger/Runs', [{ runId: 'item-apply', operation: 'Apply', outcome: 'Partial failure',

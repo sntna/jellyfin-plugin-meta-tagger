@@ -288,12 +288,7 @@ public sealed partial class MetaTaggerRunner
                 return summary;
             }
 
-            if (!uncertainInstallation && IsBulkBackfillInvocation(options, invocation))
-            {
-                AuthorizeGenerationScope(configuration, includedItemTypes.Select(type => type.ToString()).ToArray(), null,
-                    summary, cancellationToken);
-            }
-
+            var authorizeBackfill = !uncertainInstallation && IsBulkBackfillInvocation(options, invocation);
             var loadedState = await LoadStateAsync(configuration, cancellationToken).ConfigureAwait(false);
             var state = loadedState.State;
             // An unreadable ledger stays untouched so its records can be recovered; this run only previews.
@@ -332,6 +327,23 @@ public sealed partial class MetaTaggerRunner
                 ? []
                 : await LoadBaselineItemIdsAsync(_stateStore, configuration.Installation?.Generation, cancellationToken)
                     .ConfigureAwait(false);
+            if (authorizeBackfill)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!HasVerifiedBaseline(configuration.Installation, baselineItemIds))
+                {
+                    MarkBaselineUnavailable(summary);
+                    return summary;
+                }
+                if (budget.ShouldStopBeforeItem(summary, _clock.UtcNow, out var reason))
+                {
+                    MarkBudgetLimitReached(summary, reason, 0);
+                    return summary;
+                }
+                AuthorizeGenerationScope(configuration, includedItemTypes.Select(type => type.ToString()).ToArray(), null,
+                    summary, cancellationToken);
+            }
+
             var generationSnapshot = skipsGeneration
                 ? null : new GenerationEligibilitySnapshot(configuration.Installation, invocation, baselineItemIds);
             // The summary described the recorded baseline before its item IDs were read, so a

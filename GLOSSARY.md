@@ -59,7 +59,7 @@ A check that calculates differences without changing Jellyfin item tags. It may 
 _Avoid_: Side-effect-free run.
 
 **Apply**:
-A run that recalculates current metadata and saved settings and writes permitted tag changes. Explicit Apply also authorizes existing items within its validated scope; it does not replay a prior preview.
+A run that recalculates current metadata and saved settings and writes permitted tag changes. Explicit Apply also authorizes backfill within its validated scope after verifying the library baseline.
 
 **Incremental run**:
 A run that skips unchanged items when their metadata, tags, and settings indicate no work. "New or changed items" is the dashboard name; the run may still enumerate the full selected scope.
@@ -88,13 +88,13 @@ Items whose tag updates a run reports as saved, with several tag changes possibl
 An installation positively established as having no prior configuration or installation evidence. Only a proven fresh installation receives automatic Apply and post-scan defaults; later saved choices remain authoritative.
 
 **Library baseline**:
-The persisted set of existing library items captured before automatic writes begin. It establishes which items need explicit authorization for backfill, independently of tag ownership.
+The persisted set of existing library items captured before automatic writes begin. A verified set can be empty. It establishes which items need explicit authorization for backfill, independently of tag ownership.
 
 **Backfill**:
 Tagging existing baseline items after explicit Apply authorizes them. Automatic runs and previews do not grant that authorization.
 
 **Backfill authorization**:
-Persisted permission granted by explicit Apply for one item or the configured item types across all libraries. Authorization does not mean every permitted item has been checked or updated.
+Persisted permission granted after explicit Apply verifies the library baseline. Single-item Apply authorizes its revalidated target. Library Apply authorizes the selected item types across all libraries. A grant persists if a later run limit stops processing.
 
 ### Item protections
 

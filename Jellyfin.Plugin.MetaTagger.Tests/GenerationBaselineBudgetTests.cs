@@ -43,8 +43,20 @@ public sealed partial class MetaTaggerRunnerTests
         Assert.Equal(2, record.Summary.ItemsRemaining);
         Assert.Equal(0, record.Summary.ItemsProcessed);
         Assert.Equal(1, queries);
-        Assert.Equal(previewOnly ? "NotCaptured" : "Incomplete",
-            (await runner.GetGenerationStatusAsync(CancellationToken.None)).BaselineStatus);
+        var reopened = CreateRunner(new PersistedConfigurationHost(CreatePersistedPlugin(), [first, second, excluded]));
+        var beforeRetry = await reopened.GetGenerationStatusAsync(CancellationToken.None);
+        Assert.Empty(beforeRetry.AuthorizedItemTypes);
+        Assert.Empty(beforeRetry.AuthorizedItemIds);
+        Assert.Equal("NotCaptured", beforeRetry.BaselineStatus);
+
+        var automatic = await reopened.RunAsync(new NoOpProgress(), CancellationToken.None);
+
+        Assert.Equal(2, automatic.ItemsSkippedBaseline);
+        Assert.Equal(0, automatic.WritesApplied);
+        var afterRetry = await reopened.GetGenerationStatusAsync(CancellationToken.None);
+        Assert.Equal("Complete", afterRetry.BaselineStatus);
+        Assert.Empty(afterRetry.AuthorizedItemTypes);
+        Assert.Empty(afterRetry.AuthorizedItemIds);
         Assert.Empty(first.Tags);
         Assert.Empty(second.Tags);
         Assert.Empty(excluded.Tags);
