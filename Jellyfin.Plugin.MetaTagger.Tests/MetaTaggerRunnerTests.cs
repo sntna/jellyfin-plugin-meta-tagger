@@ -198,7 +198,10 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
     {
         var item = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] };
         var host = new InMemoryMetaTaggerHost(new PluginConfiguration(), [item]);
-        var store = new MetaTaggerStateStore(_directory, new ItemPublicationFailure(failCheckpoint));
+        using var conflict = new LedgerWriteConflict(_directory);
+        if (failCheckpoint) { host.AfterWrite = conflict.Acquire; }
+        var store = failCheckpoint ? new MetaTaggerStateStore(_directory)
+            : new MetaTaggerStateStore(_directory, new HistoryPublicationFailure());
         var runner = CreateRunner(host, store);
         var preview = await runner.PreviewItemAsync(item.Id, CancellationToken.None);
         if (failCheckpoint)
@@ -211,6 +214,8 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
             var details = (await store.LoadRunAsync(run.RunId, CancellationToken.None))!;
             Assert.Equal("Confirmed", Assert.Single(details.Items).WriteOutcome);
             Assert.Equal("Unconfirmed", details.Items[0].OwnershipOutcome);
+            conflict.Dispose();
+            host.AfterWrite = null;
         }
         else
         {
@@ -247,11 +252,19 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
     public async Task ApplyItemAsync_NoWriteOwnershipSaveFailureDoesNotReportAMediaWriteOrSuccess()
     {
         var item = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"], Tags = ["meta:genre:drama"] };
-        var host = new InMemoryMetaTaggerHost(new PluginConfiguration(), [item]);
-        var store = new MetaTaggerStateStore(_directory, new ItemPublicationFailure(true));
+        var host = new InMemoryMetaTaggerHost(new PluginConfiguration { EnableAudioLanguages = true }, [item]);
+        using var conflict = new LedgerWriteConflict(_directory);
+        host.StreamLookup = _ =>
+        {
+            // Revalidation has read the snapshot before it projects the tracks.
+            if (File.Exists(conflict.Path)) { conflict.Acquire(); }
+            return [];
+        };
+        var store = new MetaTaggerStateStore(_directory);
 
         await Assert.ThrowsAsync<IOException>(() => CreateRunner(host, store).ApplyItemAsync(item.Id, CancellationToken.None));
 
+        conflict.Dispose();
         Assert.Empty(host.UpdateAttempts);
         Assert.Empty((await store.LoadAsync(CancellationToken.None)).Items);
         var run = Assert.Single(await store.LoadRunsAsync(CancellationToken.None));
@@ -290,16 +303,19 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         Assert.Empty((await store.LoadAsync(CancellationToken.None)).Items);
     }
 
-    private sealed class ItemPublicationFailure(bool failCheckpoint) : IMetaTaggerStateFilePromoter
+    private sealed class LedgerWriteConflict(string directory) : IDisposable
     {
-        private int _stateWrites;
+        private FileStream? _held;
+        public string Path { get; } = System.IO.Path.Combine(directory, "meta-tagger-state.json");
+        public void Acquire() => _held = new FileStream(Path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        public void Dispose() => _held?.Dispose();
+    }
+
+    private sealed class HistoryPublicationFailure : IMetaTaggerStateFilePromoter
+    {
         public void Promote(string tempPath, string destinationPath)
         {
-            if (failCheckpoint && destinationPath.EndsWith("meta-tagger-state.json", StringComparison.Ordinal) && ++_stateWrites == 2)
-            {
-                throw new IOException("Injected checkpoint failure");
-            }
-            if (!failCheckpoint && destinationPath.Contains(Path.DirectorySeparatorChar + "runs" + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+            if (destinationPath.Contains(Path.DirectorySeparatorChar + "runs" + Path.DirectorySeparatorChar, StringComparison.Ordinal))
             {
                 throw new IOException("Injected history publication failure");
             }

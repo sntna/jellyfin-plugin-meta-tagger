@@ -15,7 +15,7 @@ public sealed class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<TagMergeService>();
         serviceCollection.AddSingleton<MetadataProjectionService>();
         serviceCollection.AddSingleton<MetadataTagProcessor>();
-        serviceCollection.AddSingleton<MetaTaggerStateStore>();
+        serviceCollection.AddSingleton(_ => MetaTaggerStateStore.OpenServerStore());
         serviceCollection.AddSingleton<IMetaTaggerClock, MetaTaggerClock>();
         serviceCollection.AddSingleton<MetaTaggerRunner>();
         serviceCollection.AddSingleton<IScheduledTask, ScheduledTagTask>();

@@ -387,16 +387,15 @@ public sealed partial class MetaTaggerRunner
                 state.RunCursors[runProfileKey] = cursor;
                 if (!ledgerUnreadable) { await _stateStore.SaveAsync(state, cancellationToken).ConfigureAwait(false); }
             }
-            else
+            else if (cursor!.PendingItemIds.Skip(cursor.NextIndex).Any(id => !scopedItemIds.Contains(id)))
             {
-                var pendingItemIds = cursor!.PendingItemIds ?? [];
-                var nextIndex = Math.Clamp(cursor.NextIndex, 0, pendingItemIds.Length);
-                cursor.PendingItemIds = pendingItemIds
-                    .Skip(nextIndex)
-                    .Where(scopedItemIds.Contains)
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToArray();
+                cursor.PendingItemIds = cursor.PendingItemIds.Skip(cursor.NextIndex).Where(scopedItemIds.Contains).ToArray();
                 cursor.NextIndex = 0;
+                if (!ledgerUnreadable && !options.PreviewOnly)
+                {
+                    // A checkpoint advances a persisted queue. Publish a changed queue before any writes.
+                    await _stateStore.SaveAsync(state, cancellationToken).ConfigureAwait(false);
+                }
             }
 
             if (authorizeBackfill)
@@ -406,9 +405,10 @@ public sealed partial class MetaTaggerRunner
             var generationSnapshot = skipsGeneration
                 ? null : new GenerationEligibilitySnapshot(configuration.Installation, invocation, baselineItemIds);
             activeCursor = cursor;
-            var cycleSize = cursor!.PendingItemIds.Length;
+            var startingIndex = cursor!.NextIndex;
+            var cycleSize = ItemsRemaining(cursor);
             summary.ItemsRemaining = cycleSize;
-            var itemContext = new LibraryItemContext(configuration, state, cursor, options, generationSnapshot, budget, started, summary);
+            var itemContext = new LibraryItemContext(configuration, state, cursor, runProfileKey, [], options, generationSnapshot, budget, started, summary);
             var historyPublished = _clock.UtcNow;
             while (cursor.NextIndex < cursor.PendingItemIds.Length)
             {
@@ -445,7 +445,7 @@ public sealed partial class MetaTaggerRunner
                     historyPublished = await PublishHistoryProgressAsync(record, historyPublished).ConfigureAwait(false);
                     if (cycleSize > 0)
                     {
-                        progress.Report(cursor.NextIndex * 100d / cycleSize);
+                        progress.Report((cursor.NextIndex - startingIndex) * 100d / cycleSize);
                     }
                 }
             }
@@ -578,7 +578,9 @@ public sealed partial class MetaTaggerRunner
     {
         var canonical = new StringBuilder();
         AppendProfileValue(canonical, "1");
-        AppendProfileValue(canonical, Plugin.PluginVersion);
+        // Keep the v0.2.0 profile identity across releases so its cursors can
+        // resume after import and after an offline downgrade.
+        AppendProfileValue(canonical, "0.2.0");
         AppendProfileValue(canonical, ((int)options.RunMode).ToString(CultureInfo.InvariantCulture));
         AppendProfileValue(canonical, options.PreviewOnly ? "1" : "0");
         AppendProfileValue(canonical, options.Force ? "1" : "0");

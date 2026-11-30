@@ -1,0 +1,219 @@
+using System.Text.Json;
+using Xunit;
+
+namespace Jellyfin.Plugin.MetaTagger.Tests;
+
+public sealed class OwnershipJournalTests : IDisposable
+{
+    private readonly string _directory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+    private string Ledger => Path.Combine(_directory, "meta-tagger-state.json");
+    private static CancellationToken Token => CancellationToken.None;
+
+    [Fact]
+    public async Task LoadAsync_IgnoresAnInterruptedFirstAppendToAnImportedLedger()
+    {
+        Directory.CreateDirectory(_directory);
+        await File.WriteAllTextAsync(Ledger,
+            """
+            {"schemaVersion":1,"items":{"first":{"itemId":"first","lastAppliedTags":["meta:genre:drama"]}},
+            "runCursors":{"apply":{"pendingItemIds":["first","second","third"],"nextIndex":1},
+                          "preview":{"pendingItemIds":["other"],"nextIndex":0}}}
+            """ + "\u001e42");
+
+        var recovered = await new MetaTaggerStateStore(_directory).LoadAsync(Token);
+
+        Assert.Equal(["meta:genre:drama"], recovered.Items["first"].LastAppliedTags);
+        Assert.Equal("second", Next(recovered, "apply"));
+        Assert.Equal("other", Next(recovered, "preview"));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(30)]
+    [InlineData(-1)]
+    public async Task Checkpoint_RepairsTornTailBeforeTheNextAppend(int cut)
+    {
+        var store = new MetaTaggerStateStore(_directory);
+        var state = await SaveFirstAsync(store);
+        var committedLength = (await File.ReadAllBytesAsync(Ledger)).Length;
+        await AdvanceAsync(store, state, "second", 2, new string('x', 500));
+        using (var stream = File.OpenWrite(Ledger))
+        {
+            stream.SetLength(cut < 0 ? stream.Length + cut : committedLength + cut);
+        }
+
+        var reopened = new MetaTaggerStateStore(_directory);
+        var recovered = await reopened.LoadAsync(Token);
+        Assert.Equal("second", Next(recovered, "apply"));
+        Assert.False(recovered.Items.ContainsKey("second"));
+        await AdvanceAsync(reopened, recovered, "second", 2);
+
+        var repaired = await new MetaTaggerStateStore(_directory).LoadAsync(Token);
+        Assert.Equal("third", Next(repaired, "apply"));
+        Assert.Equal("other", Next(repaired, "preview"));
+        Assert.Equal(["meta:genre:drama"], repaired.Items["second"].LastAppliedTags);
+    }
+
+    [Fact]
+    public async Task LoadAsync_RejectsCorruptCommittedFrameAndRecoversItsBackup()
+    {
+        var store = new MetaTaggerStateStore(_directory);
+        var state = await SaveFirstAsync(store);
+        await store.SaveAsync(state, Token);
+        await AdvanceAsync(store, state, "second", 2);
+        var content = await File.ReadAllBytesAsync(Ledger);
+        var tagOffset = content.AsSpan().LastIndexOf("meta:genre:drama"u8);
+        content[tagOffset] = (byte)'x';
+        await File.WriteAllBytesAsync(Ledger, content);
+
+        var reopened = new MetaTaggerStateStore(_directory);
+        var recovered = await reopened.LoadAsync(Token);
+        Assert.Equal("second", Next(recovered, "apply"));
+        Assert.Equal(["meta:genre:drama"], recovered.Items["first"].LastAppliedTags);
+        Assert.False(recovered.Items.ContainsKey("second"));
+        await AdvanceAsync(reopened, recovered, "second", 2);
+        Assert.Equal("third", Next(await new MetaTaggerStateStore(_directory).LoadAsync(Token), "apply"));
+    }
+
+    [Fact]
+    public async Task LoadAsync_RejectsCorruptCommittedFrameWithoutABackup()
+    {
+        var store = new MetaTaggerStateStore(_directory);
+        var state = await SaveFirstAsync(store);
+        await AdvanceAsync(store, state, "second", 2);
+        var content = await File.ReadAllBytesAsync(Ledger);
+        content[^2] = (byte)'?';
+        await File.WriteAllBytesAsync(Ledger, content);
+
+        await Assert.ThrowsAsync<JsonException>(() => new MetaTaggerStateStore(_directory).LoadAsync(Token));
+    }
+
+    [Theory]
+    [InlineData(true, false, "second")]
+    [InlineData(true, true, "third")]
+    [InlineData(false, false, "third")]
+    [InlineData(false, true, "third")]
+    public async Task SaveAsync_InterruptedCompactionKeepsCheckpointReadable(
+        bool interruptBackup, bool afterPromotion, string expectedBackupNext)
+    {
+        var boundary = new InterruptedPromotion();
+        var store = new MetaTaggerStateStore(_directory, boundary);
+        var state = await SaveFirstAsync(store);
+        await store.SaveAsync(state, Token);
+        await AdvanceAsync(store, state, "second", 2);
+        boundary.Destination = interruptBackup ? Ledger + ".bak" : Ledger;
+        boundary.AfterPromotion = afterPromotion;
+
+        await Assert.ThrowsAsync<IOException>(() => store.SaveAsync(state, Token));
+
+        var reopened = new MetaTaggerStateStore(_directory);
+        var primary = await reopened.LoadAsync(Token);
+        Assert.Equal("third", Next(primary, "apply"));
+        Assert.Equal(["meta:genre:drama"], primary.Items["second"].LastAppliedTags);
+        File.Delete(Ledger);
+        var backup = await reopened.LoadAsync(Token);
+        Assert.Equal(expectedBackupNext, Next(backup, "apply"));
+        Assert.Equal("other", Next(backup, "preview"));
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task LegacyExport_CanBeRetriedAfterInterruptedPublication(bool interruptBackup, bool afterPromotion)
+    {
+        var boundary = new InterruptedPromotion();
+        var store = new MetaTaggerStateStore(_directory, boundary);
+        var state = await SaveFirstAsync(store);
+        await AdvanceAsync(store, state, "second", 2);
+        boundary.Destination = interruptBackup ? Ledger + ".bak" : Ledger;
+        boundary.AfterPromotion = afterPromotion;
+
+        await Assert.ThrowsAsync<IOException>(() => store.ExportLegacyAsync(Token));
+
+        var reopened = new MetaTaggerStateStore(_directory);
+        Assert.Equal("third", Next(await reopened.LoadAsync(Token), "apply"));
+        Assert.False(await reopened.ExportLegacyAsync(Token));
+        var primary = await File.ReadAllBytesAsync(Ledger);
+        Assert.Equal(primary, await File.ReadAllBytesAsync(Ledger + ".bak"));
+        using var json = JsonDocument.Parse(primary);
+        Assert.Equal(1, json.RootElement.GetProperty("schemaVersion").GetInt32());
+        Assert.Equal(2, json.RootElement.GetProperty("runCursors").GetProperty("apply").GetProperty("nextIndex").GetInt32());
+        Assert.Equal("meta:genre:drama", json.RootElement.GetProperty("items").GetProperty("second")
+            .GetProperty("lastAppliedTags")[0].GetString());
+    }
+
+    [Fact]
+    public async Task LegacyExport_RefusesToPublishWhileServerOwnsTheWriterLock()
+    {
+        using var server = MetaTaggerStateStore.OpenServerStore(_directory);
+        var state = await SaveFirstAsync(server);
+        await AdvanceAsync(server, state, "second", 2);
+        var export = new MetaTaggerStateStore(_directory);
+        var before = await File.ReadAllBytesAsync(Ledger);
+
+        await Assert.ThrowsAsync<IOException>(() => export.ExportLegacyAsync(Token));
+        await Assert.ThrowsAsync<IOException>(() => export.SaveAsync(new(), Token));
+
+        Assert.Equal(before, await File.ReadAllBytesAsync(Ledger));
+        server.Dispose();
+        Assert.False(await export.ExportLegacyAsync(Token));
+        Assert.Equal("third", Next(await export.LoadAsync(Token), "apply"));
+    }
+
+    private static async Task<MetaTaggerState> SaveFirstAsync(MetaTaggerStateStore store)
+    {
+        var state = new MetaTaggerState
+        {
+            RunCursors =
+            {
+                ["apply"] = new() { PendingItemIds = ["first", "second", "third"], NextIndex = 1 },
+                ["preview"] = new() { PendingItemIds = ["other"], NextIndex = 0 }
+            },
+            Items = { ["first"] = Record("first") }
+        };
+        await store.SaveAsync(state, Token);
+        return state;
+    }
+
+    private static Task AdvanceAsync(
+        MetaTaggerStateStore store, MetaTaggerState state, string itemId, int index, string? itemPath = null)
+    {
+        var record = Record(itemId);
+        record.ItemPath = itemPath;
+        state.Items[itemId] = record;
+        state.RunCursors["apply"].NextIndex = index;
+        return store.SaveCheckpointAsync(state, [record], "apply", Token);
+    }
+
+    private static MetaTaggerStateItem Record(string id) => new() { ItemId = id, LastAppliedTags = ["meta:genre:drama"] };
+
+    private sealed class InterruptedPromotion : IMetaTaggerStateFilePromoter
+    {
+        public string? Destination { get; set; }
+        public bool AfterPromotion { get; set; }
+
+        public void Promote(string tempPath, string destinationPath)
+        {
+            var interrupts = destinationPath == Destination;
+            if (interrupts && !AfterPromotion) { throw new IOException(); }
+            File.Move(tempPath, destinationPath, overwrite: true);
+            if (interrupts) { throw new IOException(); }
+        }
+    }
+
+    private static string Next(MetaTaggerState state, string profile)
+    {
+        var cursor = state.RunCursors[profile];
+        return cursor.PendingItemIds[cursor.NextIndex];
+    }
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_directory))
+        {
+            Directory.Delete(_directory, recursive: true);
+        }
+    }
+}

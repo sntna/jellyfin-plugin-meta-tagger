@@ -352,11 +352,40 @@ when the plugin should keep the item's tags up to date.
 - `last-run-summary.json` stores the last saved summary, including counts,
   run limits, estimated updates, and the preview export location. Run history
   also includes attempts that failed or stopped before saving that file.
-- The plugin saves tag records through a temporary file and keeps
-  `meta-tagger-state.json.bak` as a backup if the main records file cannot
-  be read.
+- The plugin appends confirmed ownership updates and their run positions to
+  `meta-tagger-state.json`, then folds them into a snapshot at the run boundary.
+  It can recover from `meta-tagger-state.json.bak` if the primary file cannot be
+  read.
 - Completed full scans and record rebuilds remove records for items no longer
   returned by Jellyfin. Runs stopped by a limit keep those records.
+
+## Downgrade to Meta Tagger v0.2.0
+
+1. Stop Jellyfin and any other instance that uses the same plugin data.
+2. Back up the Meta Tagger data directory, its matching saved
+   `Jellyfin.Plugin.MetaTagger.xml` configuration, and the Jellyfin library
+   database together. Keep `meta-tagger-baseline.json` beside the tag records.
+3. From the source checkout for the installed journal-capable build, run the
+   export with the .NET SDK pinned in `global.json`. Pass the plugin **data**
+   directory that contains `meta-tagger-state.json`. This is typically
+   `plugins/Jellyfin.Plugin.MetaTagger` under Jellyfin's configuration mount.
+
+   ```sh
+   dotnet run -c Release --file scripts/export-legacy-state.cs -- "/path/to/plugin-data"
+   ```
+
+4. Wait for the command to report that both schema-v1 files were exported.
+   If the command is interrupted, keep Jellyfin stopped and rerun it. If it
+   reports recovery from the backup, the export reflects that backup's
+   records and progress.
+5. Install Meta Tagger v0.2.0 while Jellyfin is stopped. Keep the exported
+   `meta-tagger-state.json` and `meta-tagger-state.json.bak`, the matching XML
+   configuration, and the library baseline in place. Start Jellyfin and use
+   the same run settings to resume pending items.
+
+The export folds the latest readable checkpoints into two matching JSON
+files in place. Keep the data backup until you have verified progress in
+v0.2.0.
 
 ## Data handling and logs
 
@@ -367,9 +396,9 @@ languages, and optional parent-series metadata. Provider IDs help detect
 metadata changes, but generated provider tags contain the provider name only.
 
 The plugin writes only the item's Jellyfin Tags field. It also stores its XML
-configuration and JSON files for tag ownership, previews, summaries, run
+configuration and files for tag ownership, previews, summaries, run
 history, and the existing-library baseline in Jellyfin's plugin data
-directories. Those JSON records can contain item IDs, names, paths, and tag
+directories. Those records can contain item IDs, names, paths, and tag
 values. Treat the Jellyfin configuration and backup directories as private data.
 
 The baseline file holds one ID per item that was in the library when the

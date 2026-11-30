@@ -256,10 +256,14 @@ off, existing fingerprints and pending run identities remain compatible.
 
 Preview exports and summaries live in `last-preview-changes.json` and
 `last-run-summary.json`. Run history also includes attempts that fail or stop
-before saving the summary. Plugin tag records use a temporary file when saving
-and keep `meta-tagger-state.json.bak` for backup recovery. Completed full scans
-and record rebuilds remove records for missing items; runs stopped by a limit
-keep those records.
+before saving the summary. Plugin tag records start with a schema-v1 snapshot.
+Confirmed writes append a checksummed frame with the changed records and the
+active profile's next index. Restart replays complete frames and ignores an
+incomplete final append. At a snapshot save, the store publishes the previous
+file as `meta-tagger-state.json.bak` before replacing the primary. Completed
+full scans and record rebuilds remove records for missing items. Runs stopped
+by a limit keep those records. See the [downgrade guide](meta-tagger-plugin.md#downgrade-to-meta-tagger-v020)
+for the offline export.
 
 ## Project layout
 
