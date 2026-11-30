@@ -129,6 +129,11 @@ public sealed partial class MetaTaggerRunner
                 throw new InvalidOperationException(plan.Inspection.Reason ?? "This item cannot be updated.");
             }
             var configuration = plan.Configuration!;
+            if (configuration.Installation?.Generation?.BaselineComplete == true && !plan.BaselineVerified)
+            {
+                MarkBaselineUnavailable(summary);
+                return summary;
+            }
             var started = summary.LastRunUtc!.Value;
             var budget = new MetaTaggerRunBudget(configuration, started);
             if (budget.ShouldStopBeforeItem(summary, _clock.UtcNow, out var reason))
@@ -151,7 +156,7 @@ public sealed partial class MetaTaggerRunner
                 record.ItemTypes = GetIncludedItemTypes(preparedConfiguration).Select(type => type.ToString()).ToArray();
                 record.RecordedRules = MetaTaggerRecordedRules.Capture(preparedConfiguration);
             }
-            if (summary.BudgetLimitReached) { return summary; }
+            if (summary.BudgetLimitReached || summary.Outcome == BaselineUnavailableOutcome) { return summary; }
             if (preparation.Work is null)
             {
                 throw new InvalidOperationException(inspection.Reason ?? "This item cannot be updated.");

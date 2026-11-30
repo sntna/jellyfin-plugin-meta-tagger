@@ -709,6 +709,40 @@ test('Activity uses persisted outcomes and historical details never authorize Ap
     assert.equal(page.element('ApplyCleanupButton').disabled, true);
 });
 
+for (const invocation of ['Dashboard', 'MetaTaggerApplyTags']) {
+    test(`Activity explains how to recover an unavailable baseline for ${invocation}`, async () => {
+        const page = await readyDashboard();
+        await page.respond('MetaTagger/Runs', [{ runId: 'blocked-apply', operation: 'Apply', outcome: 'Baseline unavailable',
+            invocation, summary: { baselineStatus: 'Unavailable', backfillAuthorization: 'None', writesApplied: 0 } }]);
+        assert.match(page.element('OverviewOutcome').textContent, /Baseline unavailable/);
+        assert.match(page.element('OverviewCounts').textContent, /Restore the matching Meta Tagger configuration and plugin data directory from the same backup/);
+    });
+}
+
+for (const [invocation, baselineStatus] of [
+    ['Dashboard', 'NotCaptured'],
+    ['MetaTaggerApplyTags', 'NotCaptured'],
+    ['ExplicitOptions', 'Incomplete']
+]) {
+    test(`Activity tells administrators to retry explicit Apply after a baseline capture limit for ${invocation}`, async () => {
+        const page = await readyDashboard();
+        await page.respond('MetaTagger/Runs', [{ runId: 'limited-apply', operation: 'Apply', outcome: 'Budget limited',
+            invocation, summary: { baselineStatus, backfillAuthorization: 'None', budgetLimitReached: true } }]);
+        assert.match(page.element('OverviewOutcome').textContent, /Run limit reached/);
+        assert.match(page.element('OverviewCounts').textContent, /Retry explicit Apply to authorize backfill/);
+    });
+}
+
+test('Activity keeps item run-limit guidance after baseline verification', async () => {
+    const page = await readyDashboard();
+    await page.respond('MetaTagger/Runs', [{ runId: 'limited-item-apply', operation: 'Apply', outcome: 'Budget limited',
+        scope: '123456781234123412341234567890ab', invocation: 'Dashboard',
+        summary: { baselineStatus: 'Complete', backfillAuthorization: 'None', budgetLimitReached: true, budgetLimitReason: 'max-run-minutes' } }]);
+    const guidance = page.element('OverviewCounts').textContent;
+    assert.match(guidance, /Run limit reached\. Refresh the item preview before retrying/);
+    assert.doesNotMatch(guidance, /authorize backfill/);
+});
+
 test('overview counts use the latest run and clear when history becomes unavailable', async () => {
     const page = await readyDashboard();
     await page.respond('MetaTagger/Runs', [{ runId: 'item-apply', operation: 'Apply', outcome: 'Partial failure',
@@ -2837,6 +2871,14 @@ test('feed filters narrow runs to changed tags or problems', async () => {
     assert.deepEqual(visible(), ['failed', 'stopped']);
     await page.click('FeedFilterAll');
     assert.deepEqual(visible(), ['apply', 'failed', 'stopped', 'cooldown']);
+});
+
+test('Baseline unavailable runs show under the Problems filter', async () => {
+    const page = await readyDashboard();
+    await page.respond('MetaTagger/Runs', [{ runId: 'blocked-apply', operation: 'Apply', outcome: 'Baseline unavailable',
+        invocation: 'Dashboard', summary: { baselineStatus: 'Unavailable', backfillAuthorization: 'None', writesApplied: 0 } }, apply]);
+    await page.click('FeedFilterProblems');
+    assert.deepEqual(page.element('RunFeed').children.map(card => card.getAttribute('data-run-id')), ['blocked-apply']);
 });
 
 test('run cards load details lazily, once, and retry a failed read', async () => {

@@ -42,6 +42,14 @@ public sealed partial class MetaTaggerRunner
         summary.BaselineItemCount = UnverifiableBaselineStatus.BaselineItemCount;
     }
 
+    private const string BaselineUnavailableOutcome = "Baseline unavailable";
+
+    private static void MarkBaselineUnavailable(MetaTaggerRunSummary summary)
+    {
+        DescribeUnverifiableBaseline(summary);
+        summary.Outcome = BaselineUnavailableOutcome;
+    }
+
     public MetaTaggerGenerationStatus ConfirmInstallation()
         => GenerationStatus(_host.ResolveUncertainInstallation());
 
@@ -87,6 +95,9 @@ public sealed partial class MetaTaggerRunner
             ? stateStore.LoadBaselineAsync(generation.BaselineItemCount, generation.BaselineChecksum, cancellationToken)
             : Task.FromResult<string[]?>([]);
     }
+
+    private static bool HasVerifiedBaseline(InstallationState? installation, string[]? baselineItemIds)
+        => installation?.Generation is { BaselineComplete: true, IsValid: true } && baselineItemIds is not null;
 
     private static bool IsBulkBackfillInvocation(MetaTaggerRunOptions options, RunInvocation invocation)
         => !options.PreviewOnly && !options.ClearGeneratedTags && options.RunMode != MetadataTagRunMode.RebuildTrackingLedger

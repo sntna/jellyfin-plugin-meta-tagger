@@ -264,10 +264,18 @@ saved triggers are unchanged. Generate metadata tags defaults to once per day
 and follows the saved automatic mode. Post-scan processing is a separate hook.
 Both require tagging to be enabled and selected item types. Neither authorizes
 backfill. The persisted baseline excludes existing items until explicit Apply
-authorizes them; eligible later additions can receive tags automatically. An
+authorizes them. Eligible later additions can receive tags automatically. An
 existing item whose plugin tag records hold a confirmed write by the plugin is
 already managed, so automatic runs keep maintaining it without new authorization.
 Incremental processing can enumerate the full selected scope and skip unchanged items.
+
+Explicit Apply grants backfill after the library baseline is verified, including
+when the verified baseline is empty. Single-item Apply grants permission for its
+revalidated target. Library Apply grants permission for the selected item types
+across all libraries. If a run limit stops the first baseline capture, retry
+explicit Apply to authorize backfill. A later automatic run can finish capturing
+the baseline and will withhold baseline items that still need permission.
+Permission persists if a later run limit stops processing after the grant.
 
 ### Unconfirmed installations
 
@@ -366,11 +374,11 @@ values. Treat the Jellyfin configuration and backup directories as private data.
 
 The baseline file holds one ID per item that was in the library when the
 baseline was captured, so it grows with the library. The saved settings record
-only that baseline's item count and a checksum of it. A baseline whose file
-cannot reproduce its recorded checksum is not trusted: runs then report that
-eligibility is unavailable and write no tags, rather than treating unaccounted
-items as later additions. Restoring the plugin configuration and its data
-directory together keeps the two consistent.
+only that baseline's item count and a checksum of it. Generation withholds tag
+writes when it cannot verify the saved baseline. Explicit Apply reports
+**Baseline unavailable** in Activity with zero tag writes and zero new grants.
+Stop Jellyfin and restore the matching Meta Tagger configuration and plugin data
+directory from the same backup. Restart Jellyfin before retrying Apply.
 
 Routine logs always include operational counts and may include item IDs. When
 **Hide item names and tag values in routine logs** is off, logs can also contain

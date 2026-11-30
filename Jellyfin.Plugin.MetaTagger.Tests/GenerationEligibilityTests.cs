@@ -87,6 +87,30 @@ public sealed partial class MetaTaggerRunnerTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Generation_ExplicitApply_AcceptsAVerifiedEmptyBaseline(bool libraryApply)
+    {
+        var plugin = CreateFreshGenerationPlugin();
+        await CreateRunner(new PersistedConfigurationHost(plugin, [])).RunAsync(new NoOpProgress(), CancellationToken.None);
+        var movie = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] };
+        var runner = CreateRunner(new PersistedConfigurationHost(CreatePersistedPlugin(), [movie]));
+
+        var summary = libraryApply
+            ? await runner.RunAsync(new NoOpProgress(), CancellationToken.None, new MetaTaggerRunOptions { PreviewOnly = false })
+            : await runner.ApplyItemAsync(movie.Id, CancellationToken.None);
+
+        Assert.Equal("Complete", summary.BaselineStatus);
+        Assert.Equal(0, summary.BaselineItemCount);
+        Assert.Equal(1, summary.WritesApplied);
+        Assert.Equal(["meta:genre:drama"], movie.Tags);
+        var reopened = CreateRunner(new PersistedConfigurationHost(CreatePersistedPlugin(), [movie]));
+        var status = await reopened.GetGenerationStatusAsync(CancellationToken.None);
+        Assert.Equal(libraryApply ? ["Movie"] : [], status.AuthorizedItemTypes);
+        Assert.Equal(libraryApply ? [] : [movie.Id.ToString("N")], status.AuthorizedItemIds);
+    }
+
+    [Theory]
     [InlineData("bulk")]
     [InlineData("item")]
     public async Task Generation_PreviewHistory_ReportsAutomaticExclusionAndPreservesExistingOwnership(string operation)
@@ -371,6 +395,111 @@ public sealed partial class MetaTaggerRunnerTests
         Assert.Equal(before.BaselineChecksum, after.BaselineChecksum);
         Assert.Equal(before.BaselineItemCount, after.BaselineItemCount);
         Assert.Empty(after.AuthorizedItemTypes!);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Generation_ExplicitItemApply_WithholdsWritesAndPermissionWhenBaselineIsUnverifiable(bool missing)
+    {
+        var movie = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"], Tags = ["Favorites"] };
+        var plugin = CreateFreshGenerationPlugin();
+        await CreateRunner(new PersistedConfigurationHost(plugin, [movie]))
+            .RunAsync(new NoOpProgress(), CancellationToken.None);
+        var path = Path.Combine(_directory, "meta-tagger-baseline.json");
+        var baseline = await File.ReadAllTextAsync(path);
+        if (missing) { File.Delete(path); }
+        else { await File.WriteAllTextAsync(path, $"[\"{Guid.NewGuid():N}\"]"); }
+        var runner = CreateRunner(new PersistedConfigurationHost(CreatePersistedPlugin(), [movie]));
+        Assert.Equal("AuthorizationUnavailable",
+            (await runner.InspectItemAsync(movie.Id, null, CancellationToken.None)).GenerationEligibility);
+
+        var run = await WaitForItemRun(runner, runner.StartItemApply(movie.Id).RunId);
+
+        Assert.Equal(0, run.Summary!.WritesApplied);
+        Assert.Equal("Baseline unavailable", run.State);
+        Assert.Equal("None", run.Summary.BackfillAuthorization);
+        await File.WriteAllTextAsync(path, baseline);
+        var reopened = CreateRunner(new PersistedConfigurationHost(CreatePersistedPlugin(), [movie]));
+        var status = await reopened.GetGenerationStatusAsync(CancellationToken.None);
+        Assert.Equal("Complete", status.BaselineStatus);
+        Assert.Empty(status.AuthorizedItemIds);
+        Assert.Empty(status.AuthorizedItemTypes);
+        var record = await new MetaTaggerStateStore(_directory).LoadRunAsync(run.RunId, CancellationToken.None);
+        Assert.Equal("Baseline unavailable", record!.Outcome);
+        Assert.Equal(0, record.Summary.WritesApplied);
+        Assert.Equal(["Favorites"], movie.Tags);
+    }
+
+    [Fact]
+    public async Task Generation_ItemApply_StopsWhenCapturedBaselineCannotBeRead()
+    {
+        var plugin = CreateFreshGenerationPlugin();
+        var movie = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"], Tags = ["Favorites"] };
+        var baseline = Path.Combine(_directory, "meta-tagger-baseline.json");
+        var displaced = Path.Combine(_directory, "displaced-baseline.json");
+        // Read from disk so the save's cached baseline cannot stand in for a missing file.
+        var reader = new MetaTaggerStateStore(_directory);
+        var store = new ItemStateBoundary(new MetaTaggerStateStore(_directory), loadBaseline: (count, checksum, token) =>
+        {
+            if (File.Exists(baseline)) { File.Move(baseline, displaced); }
+            return reader.LoadBaselineAsync(count, checksum, token);
+        });
+        var runner = CreateRunner(new PersistedConfigurationHost(plugin, [movie]), store);
+
+        var summary = await runner.ApplyItemAsync(movie.Id, CancellationToken.None);
+
+        Assert.Equal("Baseline unavailable", summary.Outcome);
+        Assert.Equal("Unavailable", summary.BaselineStatus);
+        Assert.Equal("None", summary.BackfillAuthorization);
+        Assert.Equal(0, summary.WritesApplied);
+        Assert.Equal(["Favorites"], movie.Tags);
+        var record = await reader.LoadRunAsync(summary.RunId, CancellationToken.None);
+        Assert.Equal("Baseline unavailable", record!.Outcome);
+        Assert.Equal(0, record.Summary.WritesApplied);
+        File.Move(displaced, baseline);
+        var reopened = CreateRunner(new PersistedConfigurationHost(CreatePersistedPlugin(), [movie]));
+        var status = await reopened.GetGenerationStatusAsync(CancellationToken.None);
+        Assert.Equal("Complete", status.BaselineStatus);
+        Assert.Empty(status.AuthorizedItemIds);
+        Assert.Empty(status.AuthorizedItemTypes);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Generation_ExplicitLibraryApply_PreservesExistingGrantsWithoutAddingAnyWhenBaselineIsUnverifiable(bool missing)
+    {
+        var existingGrant = new Movie { Id = Guid.NewGuid(), Genres = ["Comedy"] };
+        var withheld = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"], Tags = ["manual:keep"] };
+        var items = new[] { existingGrant, withheld };
+        var plugin = CreateFreshGenerationPlugin();
+        await CreateRunner(new PersistedConfigurationHost(plugin, items)).ApplyItemAsync(existingGrant.Id, CancellationToken.None);
+        var path = Path.Combine(_directory, "meta-tagger-baseline.json");
+        var baseline = await File.ReadAllTextAsync(path);
+        if (missing) { File.Delete(path); }
+        else { await File.WriteAllTextAsync(path, "[]"); }
+        var runner = CreateRunner(new PersistedConfigurationHost(CreatePersistedPlugin(), items));
+
+        var summary = await runner.RunAsync(new NoOpProgress(), CancellationToken.None,
+            new MetaTaggerRunOptions { PreviewOnly = false });
+
+        Assert.Equal(0, summary.WritesApplied);
+        Assert.Equal("None", summary.BackfillAuthorization);
+        Assert.Equal("Baseline unavailable", summary.Outcome);
+        Assert.Equal("Unavailable", summary.BaselineStatus);
+        Assert.Null(summary.BaselineItemCount);
+        await File.WriteAllTextAsync(path, baseline);
+        var reopened = CreateRunner(new PersistedConfigurationHost(CreatePersistedPlugin(), items));
+        var status = await reopened.GetGenerationStatusAsync(CancellationToken.None);
+        Assert.Equal("Complete", status.BaselineStatus);
+        Assert.Equal([existingGrant.Id.ToString("N")], status.AuthorizedItemIds);
+        Assert.Empty(status.AuthorizedItemTypes);
+        var record = await new MetaTaggerStateStore(_directory).LoadRunAsync(summary.RunId, CancellationToken.None);
+        Assert.Equal("Baseline unavailable", record!.Outcome);
+        Assert.Equal(0, record.Summary.WritesApplied);
+        Assert.Equal(["meta:genre:comedy"], existingGrant.Tags);
+        Assert.Equal(["manual:keep"], withheld.Tags);
     }
 
     [Fact]

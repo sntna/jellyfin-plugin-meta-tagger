@@ -124,7 +124,8 @@ public sealed partial class MetaTaggerRunner
             inspection.PreservedTags = retained.Where(tag => !TagFormat.IsManual(tag, configuration)
                 && !inspection.OwnedTags.Contains(tag, StringComparer.OrdinalIgnoreCase)).ToArray();
             inspection.Status = merge.HasChangesToApply || merge.PreviewRemovedTags.Count > 0 ? "Changes" : "Up to date";
-            return new ItemPlan(inspection, item, configuration, state, result, input, expectedTags);
+            return new ItemPlan(inspection, item, configuration, state, result, input, expectedTags,
+                HasVerifiedBaseline(configuration.Installation, baselineItemIds));
         }
 
         internal MetadataTagInput ProjectMetadata(BaseItem item, PluginConfiguration configuration, MetaTaggerState state, CancellationToken cancellationToken)
@@ -147,7 +148,7 @@ public sealed partial class MetaTaggerRunner
 
     private sealed record ItemPlan(MetaTaggerItemInspection Inspection, MediaBrowser.Controller.Entities.BaseItem? Item,
         PluginConfiguration? Configuration, MetaTaggerState? State, MetadataTagProcessResult? Result, MetadataTagInput? Input,
-        System.Collections.Immutable.ImmutableArray<string> ExpectedTags);
+        System.Collections.Immutable.ImmutableArray<string> ExpectedTags, bool BaselineVerified = false);
 
     private sealed class MediaStreamLookupException(Exception innerException)
         : IOException("Jellyfin media-stream lookup failed.", innerException);

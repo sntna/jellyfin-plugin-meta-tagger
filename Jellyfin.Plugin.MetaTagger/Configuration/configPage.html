@@ -3518,10 +3518,15 @@
                 }
                 function runGuidance(run) {
                     var summary = field(run, 'summary') || {};
+                    var applyNeedsBaseline = field(run, 'operation') === 'Apply'
+                        && ['Dashboard', 'MetaTaggerApplyTags', 'ExplicitOptions'].includes(field(run, 'invocation'))
+                        && ['NotCaptured', 'Incomplete'].includes(field(summary, 'baselineStatus'))
+                        && field(summary, 'backfillAuthorization') === 'None';
                     var nextStep = {
                         'Skipped: cooldown': 'No items checked or tags changed. The next library scan after the cooldown can run; this skip is not queued and does not extend the cooldown.',
                         Disabled: 'Select Turn on Meta Tagger in Settings and save before running again.',
                         'No item types selected': 'Select at least one item type in Settings and save before running again.',
+                        'Baseline unavailable': 'Stop Jellyfin. Restore the matching Meta Tagger configuration and plugin data directory from the same backup. Restart Jellyfin before retrying Apply.',
                         'Partial failure': 'Open this run for item details and check the Jellyfin server log.',
                         Failed: 'Check the Jellyfin server log before retrying.',
                         Interrupted: 'No completion was recorded. Preview again before retrying any changes.',
@@ -3530,9 +3535,10 @@
                     }[field(run, 'outcome')];
                     return (field(summary, 'budgetLimitReached') ? (String(field(run, 'operation')).indexOf('Cleanup') === 0
                             ? ' Run limit reached. Preview tag removal again, then confirm the remaining removals.'
-                            : field(run, 'scope') === 'Configured item types across all libraries' || field(run, 'scope') === 'Entire library'
-                                ? ' Run limit reached. Run the same action with the same settings to continue.'
-                                : ' Run limit reached. Refresh the item preview before retrying.') : '') +
+                            : applyNeedsBaseline ? ' Run limit reached. Retry explicit Apply to authorize backfill.'
+                                : field(run, 'scope') === 'Configured item types across all libraries' || field(run, 'scope') === 'Entire library'
+                                    ? ' Run limit reached. Run the same action with the same settings to continue.'
+                                    : ' Run limit reached. Refresh the item preview before retrying.') : '') +
                         (nextStep ? ' ' + nextStep : '');
                 }
                 function renderRunCounts(run, counts) {
@@ -3851,7 +3857,7 @@
                 }
                 function summaryTone(summary) {
                     return field(summary, 'failures') || ['Failed', 'Uncertain', 'Partial failure', 'Preview fallback', 'InvalidSettings', 'Unavailable'].includes(field(summary, 'outcome')) ? 'error'
-                        : field(summary, 'budgetLimitReached') || ['Cancelled', 'Interrupted', 'Budget limited', 'Run in progress', 'RunInProgress'].includes(field(summary, 'outcome')) ? 'warning' : 'neutral';
+                        : field(summary, 'budgetLimitReached') || ['Cancelled', 'Interrupted', 'Budget limited', 'Baseline unavailable', 'Run in progress', 'RunInProgress'].includes(field(summary, 'outcome')) ? 'warning' : 'neutral';
                 }
                 function updateControls() {
                     document.querySelector('#CleanupReturnWarning').hidden = !settingsLoaded || !field(savedConfiguration, 'isEnabled');
