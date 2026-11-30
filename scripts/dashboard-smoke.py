@@ -3,6 +3,7 @@
 
 import argparse
 import contextlib
+import hashlib
 import importlib.util
 import json
 import pathlib
@@ -15,6 +16,38 @@ MODULE = pathlib.Path(__file__).with_name("disposable-jellyfin.py")
 spec = importlib.util.spec_from_file_location("disposable_jellyfin", MODULE)
 fixture = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture)
+
+
+def read_tag_records(path):
+    """Read the ownership snapshot and committed frames from one smoke fixture file."""
+    ledger = path.read_bytes().rstrip(b"\0")
+    separator = b"\x1e"
+    offset = ledger.find(separator)
+    if offset == -1:
+        return json.loads(ledger)
+
+    state = json.loads(ledger[:offset])
+    while offset < len(ledger):
+        if ledger[offset:offset + 1] != separator:
+            raise ValueError(f"{path}: invalid checkpoint separator at byte {offset}")
+        end = ledger.find(b"\n", offset + 1)
+        if end == -1:
+            break
+
+        checksum, _, payload = ledger[offset + 1:end].partition(b" ")
+        if checksum != hashlib.sha256(payload).hexdigest().upper().encode("ascii"):
+            raise ValueError(f"{path}: invalid checkpoint checksum at byte {offset}")
+        checkpoint = json.loads(payload)
+        if checkpoint["offset"] != offset:
+            raise ValueError(f"{path}: invalid checkpoint offset at byte {offset}")
+
+        for record in checkpoint["records"]:
+            state["items"][record["itemId"]] = record
+        cursor = checkpoint["cursor"]
+        if cursor is not None:
+            state["runCursors"][cursor["profileKey"]]["nextIndex"] = cursor["nextIndex"]
+        offset = end + 1
+    return state
 
 
 def audio_codes(server, item_id):
@@ -112,7 +145,7 @@ def main():
     original_movie = server.api(f"/Users/{server.user_id}/Items/{movie_id}")
     original_tags = server.tags()
     state_path = server.directory / "config/plugins/Jellyfin.Plugin.MetaTagger/meta-tagger-state.json"
-    original_state = json.loads(state_path.read_text()) if state_path.exists() else {"items": {}}
+    original_state = read_tag_records(state_path) if state_path.exists() else {"items": {}}
     results = []
     viewer_id = None
     admin_token = server.token
@@ -216,7 +249,7 @@ def main():
                            ProductionYear=2024, Tags=["Favorites", "manual:tagger:force", "ui-check:year:2023"])
         config = server.configure(EnableGenres=True, EnableParentalRating=True, StaleTagMode="Remove")
         before = server.tags()
-        state_before = json.loads(state_path.read_text())
+        state_before = read_tag_records(state_path)
         preview = server.api(f"/MetaTagger/Items/{movie_id}/Preview", {})
         assert preview["AddedTags"] == ["ui-check:genre:science-fiction", "ui-check:rating:pg-13", "ui-check:year:2024"]
         assert preview["RemovedTags"] == ["ui-check:year:2023"]
@@ -230,7 +263,7 @@ def main():
         after = server.tags()
         assert after[movie_id] == sorted(["Favorites", "manual:tagger:force"] + preview["AddedTags"])
         assert all(after[key] == tags for key, tags in before.items() if key != movie_id)
-        state_after = json.loads(state_path.read_text())
+        state_after = read_tag_records(state_path)
         assert state_after.get("runCursors", {}) == state_before.get("runCursors", {})
         assert all(state_after["items"].get(key) == value for key, value in state_before["items"].items() if key != movie_id)
         passed("Dune item preview/apply preserves out-of-scope tags, ownership and cursor", additions=3, removals=1, preserved=2)
@@ -331,7 +364,7 @@ def main():
         try:
             for path in (state_path, pathlib.Path(str(state_path) + ".bak")):
                 if path.exists():
-                    state = json.loads(path.read_text())
+                    state = read_tag_records(path)
                     if movie_id in original_state.get("items", {}):
                         state["items"][movie_id] = original_state["items"][movie_id]
                     else:
