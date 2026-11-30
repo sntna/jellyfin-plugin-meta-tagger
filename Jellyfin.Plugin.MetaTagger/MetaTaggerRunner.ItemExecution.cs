@@ -12,7 +12,7 @@ public sealed partial class MetaTaggerRunner
 
     private sealed record ItemOutcome(
         ItemExecutionStatus Status,
-        MetaTaggerRunItem Detail,
+        MetaTaggerRunItem? Detail,
         MetaTaggerPreviewChange? PreviewChange = null,
         ExceptionDispatchInfo? Error = null,
         TimeSpan? WriteDelay = null);
@@ -32,7 +32,7 @@ public sealed partial class MetaTaggerRunner
         private ItemWork() { }
 
         internal sealed record LibraryItem(BaseItem Item, LibraryItemContext Context,
-            List<string>? MissingRecordedTags) : ItemWork;
+            List<string>? MissingRecordedTags, bool RetainDetail) : ItemWork;
 
         // Only preparation constructs this work. Its expected tags come from read-only evaluation.
         internal sealed record PreparedSingleItem(ItemPlan Plan, MetadataTagProcessResult Result,
@@ -93,6 +93,7 @@ public sealed partial class MetaTaggerRunner
         {
             var single = work as ItemWork.PreparedSingleItem;
             var library = work as ItemWork.LibraryItem;
+            var retainDetail = library?.RetainDetail ?? true;
             var configuration = single?.Plan.Configuration ?? library!.Context.Configuration;
             var state = single?.Plan.State ?? library!.Context.State;
             var summary = single?.Summary ?? library!.Context.Summary;
@@ -111,7 +112,7 @@ public sealed partial class MetaTaggerRunner
             var checkpointPending = false;
             var cursorAdvanced = false;
 
-            MetaTaggerRunItem Describe(string outcome, string? reason = null) => new()
+            MetaTaggerRunItem? Describe(string outcome, string? reason = null) => retainDetail ? new MetaTaggerRunItem
             {
                 ItemId = item.Id.ToString("N"), Name = item.Name, ItemType = item.GetType().Name,
                 Outcome = outcome, Reason = reason ?? inspection?.Reason ?? GenerationExclusionReason(eligibility),
@@ -126,7 +127,7 @@ public sealed partial class MetaTaggerRunner
                 AddedTags = merge?.AddedTags ?? inspectedDetail?.AddedTags ?? [],
                 RemovedTags = merge?.RemovedTags ?? inspectedDetail?.RemovedTags ?? [],
                 PreviewRemovedTags = merge?.PreviewRemovedTags ?? inspectedDetail?.PreviewRemovedTags ?? []
-            };
+            } : null;
 
             void CompleteCursor()
             {
@@ -188,7 +189,7 @@ public sealed partial class MetaTaggerRunner
                             ItemType = item.GetType().Name, ExistingTags = originalTags
                         }
                         : evaluation.ProjectMetadata(item, configuration, state, cancellationToken);
-                    if (!options.ClearGeneratedTags)
+                    if (retainDetail && !options.ClearGeneratedTags)
                     {
                         sourceExplanations = new MetadataTagService().ExplainSources(input, configuration);
                     }
@@ -284,7 +285,7 @@ public sealed partial class MetaTaggerRunner
                 {
                     return new(ItemExecutionStatus.Cancelled, Describe("Cancelled", "Item processing stopped. Any attempted update may be unconfirmed."), Error: ExceptionDispatchInfo.Capture(exception));
                 }
-                if (exception is MediaStreamLookupException)
+                if (retainDetail && exception is MediaStreamLookupException)
                 {
                     sourceExplanations = MetadataTagService.UnavailableSources(SourceExplanationStatus.LookupFailed,
                         "Jellyfin could not read this item's tracks. No tags or plugin tag records were changed. Try again after checking the server log.", configuration);

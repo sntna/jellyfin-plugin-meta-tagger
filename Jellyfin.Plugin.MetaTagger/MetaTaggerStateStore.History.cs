@@ -16,16 +16,22 @@ public sealed partial class MetaTaggerStateStore
             if (record.Outcome == "Running") { _activeRuns.Add(record.RunId); }
             else { _activeRuns.Remove(record.RunId); }
             var records = (await ReadHistoryIndexAsync(cancellationToken).ConfigureAwait(false)).ToList();
-            var bounded = CopyRun(record, includeItems: true);
+            var bounded = record.CopyWithoutItems();
+            bounded.Summary = record.Summary.CopyForHistory();
+            bounded.ItemTypes = [.. record.ItemTypes];
+            bounded.RecordedRules = record.RecordedRules is { } rules ? new(rules, rules.Comparer) : null;
             // Reapply bounds for records supplied by a caller or loaded from disk.
-            bounded.Items = [];
-            if (JsonSerializer.SerializeToUtf8Bytes(bounded.RecordedRules).Length > 5 * 1024 * 1024)
+            if (JsonSerializer.SerializeToUtf8Bytes(bounded.RecordedRules).Length > MetaTaggerRunRecord.DetailByteLimit)
             {
                 bounded.RecordedRules = null;
                 bounded.DetailsTruncated = true;
                 bounded.DetailsUnavailableReason = "Recorded rules exceeded the detail size limit and were not retained.";
             }
-            foreach (var item in record.Items) { bounded.AddItem(item); }
+            foreach (var item in record.Items)
+            {
+                if (!bounded.CanRetainItem()) { break; }
+                bounded.AddItem(item);
+            }
             ExceptionDispatchInfo? publicationFailure = null;
             try
             {
@@ -41,7 +47,7 @@ public sealed partial class MetaTaggerStateStore
                 publicationFailure = ExceptionDispatchInfo.Capture(exception);
             }
             records.RemoveAll(run => run.RunId == record.RunId);
-            records.Insert(0, CopyRun(bounded, includeItems: false));
+            records.Insert(0, bounded.CopyWithoutItems());
             var expired = records.Skip(20).Select(run => run.RunId).ToArray();
             await AtomicWriteAsync(HistoryPath, records.Take(20).ToArray(), false, cancellationToken).ConfigureAwait(false);
             foreach (var id in expired)
@@ -137,18 +143,19 @@ public sealed partial class MetaTaggerStateStore
             {
                 foreach (var change in changes)
                 {
+                    if (!record.CanRetainItem()) { break; }
                     record.AddItem(new MetaTaggerRunItem
                     {
                         ItemId = change.ItemId, Name = change.ItemName ?? string.Empty, ItemType = change.ItemType ?? string.Empty,
                         Outcome = "Changes", AddedTags = change.AddedTags, RemovedTags = change.RemovedTags, PreviewRemovedTags = change.PreviewRemovedTags
                     });
                 }
-                record.DetailsTruncated = record.Items.Count < summary.ItemsScanned;
+                record.DetailsTruncated |= record.Items.Count < summary.ItemsScanned;
             }
             else { record.DetailsAvailable = false; }
-            var sanitized = CopyRun(record, true);
-            await AtomicWriteAsync(RunPath(record.RunId), sanitized, false, cancellationToken).ConfigureAwait(false);
-            var index = new[] { CopyRun(sanitized, false) };
+            record.Summary.PreviewChangesExportPath = null;
+            await AtomicWriteAsync(RunPath(record.RunId), record, false, cancellationToken).ConfigureAwait(false);
+            var index = new[] { record.CopyWithoutItems() };
             await AtomicWriteAsync(HistoryPath, index, false, cancellationToken).ConfigureAwait(false);
             return index;
         }
@@ -165,14 +172,6 @@ public sealed partial class MetaTaggerStateStore
             record.Outcome = "Interrupted";
             record.Summary.Outcome = "Interrupted";
         }
-    }
-
-    private static MetaTaggerRunRecord CopyRun(MetaTaggerRunRecord record, bool includeItems)
-    {
-        var copy = JsonSerializer.Deserialize<MetaTaggerRunRecord>(JsonSerializer.SerializeToUtf8Bytes(record))!;
-        copy.Summary.PreviewChangesExportPath = null;
-        if (!includeItems) { copy.Items = []; }
-        return copy;
     }
 
     private string HistoryPath => Path.Combine(_directory, "run-history.json");

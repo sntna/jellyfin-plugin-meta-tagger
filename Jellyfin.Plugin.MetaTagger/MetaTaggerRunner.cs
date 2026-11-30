@@ -425,8 +425,9 @@ public sealed partial class MetaTaggerRunner
                 try
                 {
                     var result = await _itemExecution.ExecuteAsync(
-                        new ItemWork.LibraryItem(item, itemContext, missingRecordedTags), cancellationToken).ConfigureAwait(false);
-                    record.AddItem(result.Detail);
+                        new ItemWork.LibraryItem(item, itemContext, missingRecordedTags, record.CanRetainItem()),
+                        cancellationToken).ConfigureAwait(false);
+                    if (result.Detail is { } detail) { record.AddItem(detail); }
                     if (result.PreviewChange is not null) { previewChanges.Add(result.PreviewChange); }
                     if (result.Status == ItemExecutionStatus.Deferred) { break; }
                     if (result.Status is ItemExecutionStatus.Uncertain or ItemExecutionStatus.Cancelled) { result.Error!.Throw(); }
