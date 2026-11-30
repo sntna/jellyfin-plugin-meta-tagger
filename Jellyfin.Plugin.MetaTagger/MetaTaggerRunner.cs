@@ -288,7 +288,6 @@ public sealed partial class MetaTaggerRunner
                 return summary;
             }
 
-            var authorizeBackfill = !uncertainInstallation && IsBulkBackfillInvocation(options, invocation);
             var loadedState = await LoadStateAsync(configuration, cancellationToken).ConfigureAwait(false);
             var state = loadedState.State;
             // An unreadable ledger stays untouched so its records can be recovered; this run only previews.
@@ -327,7 +326,7 @@ public sealed partial class MetaTaggerRunner
                 ? []
                 : await LoadBaselineItemIdsAsync(_stateStore, configuration.Installation?.Generation, cancellationToken)
                     .ConfigureAwait(false);
-            if (authorizeBackfill)
+            if (!uncertainInstallation && IsBulkBackfillInvocation(options, invocation))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (!HasVerifiedBaseline(configuration.Installation, baselineItemIds))
