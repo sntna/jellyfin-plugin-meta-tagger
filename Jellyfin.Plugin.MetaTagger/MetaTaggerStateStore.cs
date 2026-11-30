@@ -21,6 +21,10 @@ internal interface IMetaTaggerStateStore
 
     Task SaveAsync(MetaTaggerState state, CancellationToken cancellationToken);
 
+    Task SaveCheckpointAsync(
+        MetaTaggerState state, IReadOnlyList<MetaTaggerStateItem> records, string? profileKey,
+        CancellationToken cancellationToken) => SaveAsync(state, cancellationToken);
+
     Task SaveRunAsync(MetaTaggerRunRecord record, CancellationToken cancellationToken) => Task.CompletedTask;
 
     Task SaveBaselineAsync(IReadOnlyCollection<string> itemIds, CancellationToken cancellationToken)
@@ -41,7 +45,7 @@ internal interface IMetaTaggerStateStore
         CancellationToken cancellationToken);
 }
 
-public sealed partial class MetaTaggerStateStore : IMetaTaggerStateStore
+public sealed partial class MetaTaggerStateStore : IMetaTaggerStateStore, IDisposable
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -52,7 +56,6 @@ public sealed partial class MetaTaggerStateStore : IMetaTaggerStateStore
     private readonly string _directory;
     private readonly IMetaTaggerStateFilePromoter _filePromoter;
     private readonly SemaphoreSlim _stateFileGate = new(1, 1);
-    private bool _recoveredFromBackup;
 
     public MetaTaggerStateStore()
         : this(Plugin.Instance?.DataFolderPath ?? Path.Combine(AppContext.BaseDirectory, "meta-tagger"))
@@ -68,52 +71,6 @@ public sealed partial class MetaTaggerStateStore : IMetaTaggerStateStore
     {
         _directory = directory;
         _filePromoter = filePromoter;
-    }
-
-    public async Task<MetaTaggerState> LoadAsync(CancellationToken cancellationToken)
-    {
-        await _stateFileGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            var path = Path.Combine(_directory, "meta-tagger-state.json");
-            if (!File.Exists(path) && !File.Exists(BackupPath(path)))
-            {
-                return new MetaTaggerState();
-            }
-
-            try
-            {
-                return Normalize(await ReadJsonAsync<MetaTaggerState>(path, cancellationToken).ConfigureAwait(false));
-            }
-            catch (Exception exception) when (exception is not OperationCanceledException && File.Exists(BackupPath(path)))
-            {
-                var recovered = Normalize(
-                    await ReadJsonAsync<MetaTaggerState>(BackupPath(path), cancellationToken).ConfigureAwait(false));
-                _recoveredFromBackup = true;
-                return recovered;
-            }
-        }
-        finally
-        {
-            _stateFileGate.Release();
-        }
-    }
-
-    public async Task SaveAsync(MetaTaggerState state, CancellationToken cancellationToken)
-    {
-        ArgumentNullException.ThrowIfNull(state);
-
-        await _stateFileGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            var path = Path.Combine(_directory, "meta-tagger-state.json");
-            await AtomicWriteAsync(path, state, createBackup: !_recoveredFromBackup, cancellationToken).ConfigureAwait(false);
-            _recoveredFromBackup = false;
-        }
-        finally
-        {
-            _stateFileGate.Release();
-        }
     }
 
     public async Task SaveSummaryAsync(MetaTaggerRunSummary summary, CancellationToken cancellationToken)
@@ -163,9 +120,14 @@ public sealed partial class MetaTaggerStateStore : IMetaTaggerStateStore
         return await JsonSerializer.DeserializeAsync<T>(stream, JsonOptions, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task AtomicWriteAsync<T>(
+    private Task AtomicWriteAsync<T>(
+        string path, T value, bool createBackup, CancellationToken cancellationToken)
+        => PublishFileAsync(path, stream => JsonSerializer.SerializeAsync(stream, value, JsonOptions, cancellationToken),
+            createBackup, cancellationToken);
+
+    private async Task PublishFileAsync(
         string path,
-        T value,
+        Func<FileStream, Task> write,
         bool createBackup,
         CancellationToken cancellationToken)
     {
@@ -176,13 +138,17 @@ public sealed partial class MetaTaggerStateStore : IMetaTaggerStateStore
         {
             await using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                await JsonSerializer.SerializeAsync(stream, value, JsonOptions, cancellationToken).ConfigureAwait(false);
+                await write(stream).ConfigureAwait(false);
                 stream.Flush(flushToDisk: true);
             }
 
             if (createBackup && File.Exists(path))
             {
-                File.Copy(path, BackupPath(path), overwrite: true);
+                await PublishFileAsync(BackupPath(path), async stream =>
+                {
+                    await using var previous = File.OpenRead(path);
+                    await previous.CopyToAsync(stream, cancellationToken).ConfigureAwait(false);
+                }, createBackup: false, cancellationToken).ConfigureAwait(false);
             }
 
             _filePromoter.Promote(tempPath, path);

@@ -267,8 +267,9 @@ public sealed partial class MetaTaggerRunnerTests
     {
         var plugin = CreateFreshGenerationPlugin();
         var movie = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] };
-        var store = new MetaTaggerStateStore(_directory, new ItemPublicationFailure(failCheckpoint: true));
-        var runner = CreateRunner(new PersistedConfigurationHost(plugin, [movie]), store);
+        using var conflict = new LedgerWriteConflict(_directory);
+        var store = new MetaTaggerStateStore(_directory);
+        var runner = CreateRunner(new PersistedConfigurationHost(plugin, [movie]) { AfterWrite = conflict.Acquire }, store);
         await Assert.ThrowsAsync<IOException>(() => runner.RunAsync(new NoOpProgress(), CancellationToken.None,
             new MetaTaggerRunOptions { PreviewOnly = false }));
         var entry = Assert.Single(await store.LoadRunsAsync(CancellationToken.None));
@@ -279,6 +280,10 @@ public sealed partial class MetaTaggerRunnerTests
         Assert.Equal(["meta:genre:drama"], Assert.Single(run.Items).AddedTags);
         Assert.Equal(["meta:genre:drama"], movie.Tags);
         Assert.Equal(["Movie"], (await runner.GetGenerationStatusAsync(CancellationToken.None)).AuthorizedItemTypes);
+        conflict.Dispose();
+        var recovered = await new MetaTaggerStateStore(_directory).LoadAsync(CancellationToken.None);
+        Assert.Empty(recovered.Items);
+        Assert.Equal([movie.Id.ToString("N")], PendingIds(Assert.Single(recovered.RunCursors).Value));
     }
 
     [Fact]

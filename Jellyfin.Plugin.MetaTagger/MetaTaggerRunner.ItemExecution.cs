@@ -21,6 +21,8 @@ public sealed partial class MetaTaggerRunner
         PluginConfiguration Configuration,
         MetaTaggerState State,
         MetaTaggerRunCursor Cursor,
+        string ProfileKey,
+        List<MetaTaggerStateItem> PendingRecords,
         MetaTaggerRunOptions Options,
         GenerationEligibilitySnapshot? Eligibility,
         MetaTaggerRunBudget Budget,
@@ -243,12 +245,23 @@ public sealed partial class MetaTaggerRunner
                     ownershipOutcome = "Unconfirmed";
                     summary.WritesApplied++;
                     checkpointPending = true;
-                    state.Items[input.ItemId] = result.LedgerEntry
+                    var entry = result.LedgerEntry
                         ?? throw new InvalidOperationException("A successful item write must have a corresponding ledger entry.");
+                    state.Items[input.ItemId] = entry;
                     CompleteCursor();
                     // Once Jellyfin confirms a write, ownership and cursor must commit together,
                     // even if cancellation was requested during the host update.
-                    await stateStore.SaveAsync(state, CancellationToken.None).ConfigureAwait(false);
+                    if (library is { Context: var context })
+                    {
+                        context.PendingRecords.Add(entry);
+                        await stateStore.SaveCheckpointAsync(state, context.PendingRecords, context.ProfileKey, CancellationToken.None)
+                            .ConfigureAwait(false);
+                        context.PendingRecords.Clear();
+                    }
+                    else
+                    {
+                        await stateStore.SaveCheckpointAsync(state, [entry], null, CancellationToken.None).ConfigureAwait(false);
+                    }
                     checkpointPending = false;
                     ownershipOutcome = "Confirmed";
                 }
@@ -258,8 +271,13 @@ public sealed partial class MetaTaggerRunner
                     if (single is not null)
                     {
                         ownershipOutcome = "Unconfirmed";
-                        await stateStore.SaveAsync(state, cancellationToken).ConfigureAwait(false);
+                        await stateStore.SaveCheckpointAsync(state, [result.LedgerEntry], null, cancellationToken)
+                            .ConfigureAwait(false);
                         ownershipOutcome = "Confirmed";
+                    }
+                    else if (!options.PreviewOnly && options.RunMode != MetadataTagRunMode.RebuildTrackingLedger)
+                    {
+                        library!.Context.PendingRecords.Add(result.LedgerEntry);
                     }
                 }
 

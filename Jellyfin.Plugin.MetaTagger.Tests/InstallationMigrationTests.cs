@@ -621,6 +621,8 @@ public sealed partial class MetaTaggerRunnerTests
     {
         public Action? BeforeQuery { get; set; }
 
+        public Action? AfterWrite { get; set; }
+
         public PluginConfiguration GetConfiguration() => plugin.Configuration;
 
         public InstallationState SaveGenerationState(Guid installationId, GenerationState generation)
@@ -643,6 +645,7 @@ public sealed partial class MetaTaggerRunnerTests
         {
             cancellationToken.ThrowIfCancellationRequested();
             item.Tags = tags.ToArray();
+            AfterWrite?.Invoke();
             return Task.CompletedTask;
         }
 
