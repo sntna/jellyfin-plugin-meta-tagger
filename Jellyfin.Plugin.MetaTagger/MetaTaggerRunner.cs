@@ -326,7 +326,8 @@ public sealed partial class MetaTaggerRunner
                 ? []
                 : await LoadBaselineItemIdsAsync(_stateStore, configuration.Installation?.Generation, cancellationToken)
                     .ConfigureAwait(false);
-            if (!uncertainInstallation && IsBulkBackfillInvocation(options, invocation))
+            var authorizeBackfill = !uncertainInstallation && IsBulkBackfillInvocation(options, invocation);
+            if (authorizeBackfill)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (!HasVerifiedBaseline(configuration.Installation, baselineItemIds))
@@ -339,15 +340,11 @@ public sealed partial class MetaTaggerRunner
                     MarkBudgetLimitReached(summary, reason, 0);
                     return summary;
                 }
-                AuthorizeGenerationScope(configuration, includedItemTypes.Select(type => type.ToString()).ToArray(), null,
-                    summary, cancellationToken);
             }
 
-            var generationSnapshot = skipsGeneration
-                ? null : new GenerationEligibilitySnapshot(configuration.Installation, invocation, baselineItemIds);
             // The summary described the recorded baseline before its item IDs were read, so a
             // baseline this run cannot verify is still reported as one it can act on.
-            if (generationSnapshot is not null && baselineItemIds is null) { DescribeUnverifiableBaseline(summary); }
+            if (!skipsGeneration && baselineItemIds is null) { DescribeUnverifiableBaseline(summary); }
             var items = _host.GetItems(includedItemTypes);
             var scopedItems = options.CleanupItemId is { } cleanupItemId
                 ? items.Where(item => item.Id == cleanupItemId)
@@ -365,15 +362,21 @@ public sealed partial class MetaTaggerRunner
 
             var itemsById = ItemsById(scopedItems);
             var scopedItemIds = itemsById.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var runProfileKey = CreateRunProfileKey(configuration, options, includedItemTypes, invocation);
+            var itemTypesToAuthorize = authorizeBackfill ? includedItemTypes.Select(type => type.ToString()).ToArray() : [];
+            var authorizedItemTypes = configuration.Installation?.Generation?.AuthorizedItemTypes ?? [];
+            var addsBackfillAuthorization = itemTypesToAuthorize.Except(authorizedItemTypes, StringComparer.Ordinal).Any();
+            // Use the effective scope so a successful grant can resume this cursor later.
+            var runProfileKey = CreateRunProfileKey(configuration, options, includedItemTypes, invocation,
+                addsBackfillAuthorization ? authorizedItemTypes.Union(itemTypesToAuthorize, StringComparer.Ordinal) : authorizedItemTypes);
             if (options.ApprovedCleanupChanges is not null)
             {
                 // A fresh approval covers its entire preview, even after an earlier cleanup stopped.
                 state.RunCursors.Remove(runProfileKey);
             }
 
-            var cursorAlreadyExisted = state.RunCursors.TryGetValue(runProfileKey, out var cursor);
-            if (!cursorAlreadyExisted)
+            // A retry must capture the current library if an earlier attempt saved a cursor
+            // but failed before publishing its new authorization.
+            if (addsBackfillAuthorization || !state.RunCursors.TryGetValue(runProfileKey, out var cursor))
             {
                 cursor = new MetaTaggerRunCursor
                 {
@@ -396,6 +399,12 @@ public sealed partial class MetaTaggerRunner
                 cursor.NextIndex = 0;
             }
 
+            if (authorizeBackfill)
+            {
+                AuthorizeGenerationScope(configuration, itemTypesToAuthorize, null, summary, cancellationToken);
+            }
+            var generationSnapshot = skipsGeneration
+                ? null : new GenerationEligibilitySnapshot(configuration.Installation, invocation, baselineItemIds);
             activeCursor = cursor;
             var cycleSize = cursor!.PendingItemIds.Length;
             summary.ItemsRemaining = cycleSize;
@@ -563,7 +572,8 @@ public sealed partial class MetaTaggerRunner
         PluginConfiguration configuration,
         MetaTaggerRunOptions options,
         IEnumerable<BaseItemKind> includedItemTypes,
-        RunInvocation invocation)
+        RunInvocation invocation,
+        IEnumerable<string> authorizedItemTypes)
     {
         var canonical = new StringBuilder();
         AppendProfileValue(canonical, "1");
@@ -576,7 +586,7 @@ public sealed partial class MetaTaggerRunner
             // Single-item authorizations also advance the revision; they must not restart a library cycle.
             var generation = configuration.Installation?.Generation;
             AppendProfileValue(canonical, generation?.BaselineComplete == true ? "1" : "0");
-            AppendProfileValue(canonical, string.Join(',', (generation?.AuthorizedItemTypes ?? []).Order(StringComparer.Ordinal)));
+            AppendProfileValue(canonical, string.Join(',', authorizedItemTypes.Order(StringComparer.Ordinal)));
             AppendProfileValue(canonical, invocation == RunInvocation.PostScan ? "post-scan"
                 : IsBulkBackfillInvocation(options, invocation) ? "backfill" : "automatic");
         }
