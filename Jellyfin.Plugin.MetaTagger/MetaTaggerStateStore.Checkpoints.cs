@@ -106,33 +106,39 @@ public sealed partial class MetaTaggerStateStore
             }
 
             var path = LedgerPath;
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.Read);
-            if (_position is not { } position || stream.Length != position.Length
-                || File.GetLastWriteTimeUtc(path) != position.LastWriteUtc)
+            long committedLength;
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.Read))
             {
-                throw new IOException("The tracking ledger changed before its checkpoint could be saved.");
+                if (_position is not { } position || stream.Length != position.Length
+                    || File.GetLastWriteTimeUtc(path) != position.LastWriteUtc)
+                {
+                    throw new IOException("The tracking ledger changed before its checkpoint could be saved.");
+                }
+
+                var cursor = profileKey is null ? null : new CursorAdvance(profileKey, state.RunCursors[profileKey].NextIndex);
+                var payload = JsonSerializer.SerializeToUtf8Bytes(
+                    new Checkpoint(position.CommittedLength, records, cursor), CheckpointJsonOptions);
+                var frame = new byte[1 + DigestLength * 2 + 1 + payload.Length + 1];
+                frame[0] = RecordSeparator;
+                Convert.TryToHexString(SHA256.HashData(payload), frame.AsSpan(1, DigestLength * 2), out _);
+                frame[1 + DigestLength * 2] = (byte)' ';
+                payload.CopyTo(frame.AsSpan(2 + DigestLength * 2));
+                frame[^1] = (byte)'\n';
+
+                cancellationToken.ThrowIfCancellationRequested();
+                if (position.CommittedLength != position.Length)
+                {
+                    stream.SetLength(position.CommittedLength);
+                }
+
+                stream.Position = position.CommittedLength;
+                await stream.WriteAsync(frame, cancellationToken).ConfigureAwait(false);
+                stream.Flush(flushToDisk: true);
+                committedLength = stream.Position;
             }
 
-            var cursor = profileKey is null ? null : new CursorAdvance(profileKey, state.RunCursors[profileKey].NextIndex);
-            var payload = JsonSerializer.SerializeToUtf8Bytes(
-                new Checkpoint(position.CommittedLength, records, cursor), CheckpointJsonOptions);
-            var frame = new byte[1 + DigestLength * 2 + 1 + payload.Length + 1];
-            frame[0] = RecordSeparator;
-            Convert.TryToHexString(SHA256.HashData(payload), frame.AsSpan(1, DigestLength * 2), out _);
-            frame[1 + DigestLength * 2] = (byte)' ';
-            payload.CopyTo(frame.AsSpan(2 + DigestLength * 2));
-            frame[^1] = (byte)'\n';
-
-            cancellationToken.ThrowIfCancellationRequested();
-            if (position.CommittedLength != position.Length)
-            {
-                stream.SetLength(position.CommittedLength);
-            }
-
-            stream.Position = position.CommittedLength;
-            await stream.WriteAsync(frame, cancellationToken).ConfigureAwait(false);
-            stream.Flush(flushToDisk: true);
-            _position = new(stream.Position, stream.Position, File.GetLastWriteTimeUtc(path));
+            // Windows can defer the timestamp update until the write handle closes.
+            _position = new(committedLength, committedLength, File.GetLastWriteTimeUtc(path));
         }
         finally
         {
@@ -144,27 +150,30 @@ public sealed partial class MetaTaggerStateStore
         string path, CancellationToken cancellationToken)
     {
         var bytes = await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
-        var offset = bytes.AsSpan().IndexOf(RecordSeparator);
+        // An interrupted append can extend the file before writing any data.
+        // Keep the physical length for truncation and read only the prefix before that padding.
+        ReadOnlySpan<byte> ledger = bytes.AsSpan().TrimEnd((byte)0);
+        var offset = ledger.IndexOf(RecordSeparator);
         if (offset < 0)
         {
-            offset = bytes.Length;
+            offset = ledger.Length;
         }
 
-        ReadOnlySpan<byte> snapshot = bytes.AsSpan(0, offset);
+        var snapshot = ledger[..offset];
         if (snapshot.StartsWith("\uFEFF"u8))
         {
             snapshot = snapshot[3..];
         }
         var state = Normalize(JsonSerializer.Deserialize<MetaTaggerState>(snapshot, JsonOptions));
-        while (offset < bytes.Length)
+        while (offset < ledger.Length)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (bytes[offset] != RecordSeparator)
+            if (ledger[offset] != RecordSeparator)
             {
                 throw new JsonException("The tracking ledger has an invalid checkpoint separator.");
             }
 
-            var frame = bytes.AsSpan(offset + 1);
+            var frame = ledger[(offset + 1)..];
             var end = frame.IndexOf((byte)'\n');
             if (end < 0)
             {

@@ -259,8 +259,9 @@ Preview exports and summaries live in `last-preview-changes.json` and
 before saving the summary. Plugin tag records start with a schema-v1 snapshot.
 Confirmed writes append a checksummed frame with the changed records and the
 active profile's next index. Restart replays complete frames and ignores an
-incomplete final append. At a snapshot save, the store publishes the previous
-file as `meta-tagger-state.json.bak` before replacing the primary. Completed
+incomplete final append, including a zero-filled tail. A complete frame with an
+invalid checksum triggers backup recovery. At a snapshot save, the store publishes
+the previous file as `meta-tagger-state.json.bak` before replacing the primary. Completed
 full scans and record rebuilds remove records for missing items. Runs stopped
 by a limit keep those records. See the [downgrade guide](meta-tagger-plugin.md#downgrade-to-meta-tagger-v020)
 for the offline export.
