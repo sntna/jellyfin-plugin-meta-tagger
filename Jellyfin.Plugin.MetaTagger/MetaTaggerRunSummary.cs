@@ -79,4 +79,13 @@ public sealed class MetaTaggerRunSummary
     public Dictionary<string, int> TagsAddedBySource { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     public double ElapsedMilliseconds { get; set; }
+
+    internal MetaTaggerRunSummary CopyForHistory()
+    {
+        var copy = (MetaTaggerRunSummary)MemberwiseClone();
+        copy.PreviewChangesExportPath = null;
+        copy.AuthorizedItemTypes = [.. AuthorizedItemTypes];
+        copy.TagsAddedBySource = new(TagsAddedBySource, TagsAddedBySource.Comparer);
+        return copy;
+    }
 }

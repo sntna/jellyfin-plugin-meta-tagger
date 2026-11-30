@@ -41,13 +41,12 @@ public sealed class MetaTaggerStateStoreTests : IDisposable
         await store.SaveRunAsync(run, CancellationToken.None);
         run.PublicationRevision++;
         run.Summary.WritesApplied = 1;
-        run.Outcome = "Completed";
-        run.EndedUtc = DateTimeOffset.UtcNow;
         run.AddItem(new MetaTaggerRunItem { Outcome = "Applied" });
         promoter.FailIndex = true;
         await Assert.ThrowsAsync<IOException>(() => store.SaveRunAsync(run, CancellationToken.None));
         var detail = (await new MetaTaggerStateStore(_directory).LoadRunAsync(run.RunId, CancellationToken.None))!;
         Assert.Equal("Interrupted", detail.Outcome);
+        Assert.Equal(0, detail.Summary.WritesApplied);
         Assert.False(detail.DetailsAvailable);
         Assert.Empty(detail.Items);
     }
@@ -167,17 +166,27 @@ public sealed class MetaTaggerStateStoreTests : IDisposable
     }
 
     [Fact]
-    public async Task RunHistory_UnfinishedRunIsInterruptedAfterStoreRestartAndOversizedDetailsAreExplicit()
+    public async Task RunHistory_RestartKeepsSmallerRowsThatFitAfterOversizedRows()
     {
         var store = new MetaTaggerStateStore(_directory);
-        var run = new MetaTaggerRunRecord();
-        run.AddItem(new MetaTaggerRunItem { Name = new string('x', 5 * 1024 * 1024 + 1) });
+        const int mebibyte = 1024 * 1024;
+        var run = new MetaTaggerRunRecord
+        {
+            RecordedRules = new() { ["Test rule"] = new string('x', mebibyte) },
+            Items =
+            [
+                new() { ItemId = "retained-first", Name = new string('x', 3 * mebibyte) },
+                new() { ItemId = "oversized", Name = new string('x', 5 * mebibyte + 1) },
+                new() { ItemId = "over-remaining-budget", Name = new string('x', 3 * mebibyte / 2) },
+                new() { ItemId = "retained-last", Name = "Small enough" }
+            ]
+        };
         await store.SaveRunAsync(run, CancellationToken.None);
         var reopened = new MetaTaggerStateStore(_directory);
         var loaded = await reopened.LoadRunAsync(run.RunId, CancellationToken.None);
         Assert.Equal("Interrupted", loaded!.Outcome);
         Assert.True(loaded.DetailsTruncated);
-        Assert.Empty(loaded.Items);
+        Assert.Equal(["retained-first", "retained-last"], loaded.Items.Select(item => item.ItemId));
     }
 
     [Fact]

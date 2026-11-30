@@ -164,7 +164,7 @@ public sealed partial class MetaTaggerRunner
             AuthorizeGenerationScope(preparation.Configuration!, [], inspection.ItemId, summary, cancellationToken);
             inspection.GenerationEligibility = GenerationItemEligibility.Eligible.ToString();
             execution = await _itemExecution.ExecuteAsync(preparation.Work, cancellationToken).ConfigureAwait(false);
-            record.AddItem(execution.Detail);
+            record.AddItem(execution.Detail!);
             if (execution.Status == ItemExecutionStatus.Deferred) { return summary; }
             execution.Error?.Throw();
             if (execution.WriteDelay is { } delay)
