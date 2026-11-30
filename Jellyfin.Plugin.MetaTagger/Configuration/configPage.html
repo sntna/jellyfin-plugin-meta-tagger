@@ -2989,7 +2989,10 @@
                                     document.querySelector('#TaskFeedback').textContent = displayOutcome(field(run, 'outcome')) + '. ' + describeRun(run) +
                                         (hasUnsavedChanges ? ' Your later edits remain unsaved.' : '');
                                     setFeedbackTone('TaskFeedback', summaryTone(field(run, 'summary') || {}));
-                                    if (field(run, 'runId')) { runList = runs; pendingFeedOpen = field(run, 'runId'); openFeedRun(pendingFeedOpen); }
+                                    if (field(run, 'runId')) {
+                                        pendingFeedOpen = field(run, 'runId');
+                                        showRunHistory(runs);
+                                    }
                                 } else {
                                     document.querySelector('#TaskFeedback').textContent = 'Apply finished, but its saved writes could not be confirmed. Some tags may have changed. Check Earlier activity and the affected items before retrying.';
                                     setFeedbackTone('TaskFeedback', 'warning');
@@ -3233,7 +3236,6 @@
                 });
                 var savedConfigurationRevision = null;
                 var recordedPreview = null;
-                var recordedPreviewDetails = null;
                 var latestPreviewResult = null;
                 var latestPreviewFailed = false;
                 var historyStatus = 'loading';
@@ -3257,9 +3259,17 @@
                         : runList.some(feedMatches) ? 'Latest ' + runList.length + ' runs. Up to 20 runs are retained.'
                         : 'No earlier activity matches this filter.';
                 }
+                function runState(run) {
+                    var id = field(run, 'runId');
+                    return feedState[id] || (feedState[id] = { open: false, status: 'idle', run: null, detailsOpen: false,
+                        publication: run, updating: false });
+                }
+                function publicationRevision(run) {
+                    return field(run, 'publicationRevision') || 0;
+                }
                 function createFeedCard(run) {
                     var id = field(run, 'runId');
-                    var state = feedState[id] || (feedState[id] = { open: false, status: 'idle', run: null, detailsOpen: false, outcome: field(run, 'outcome') });
+                    var state = runState(run);
                     var card = document.createElement('article');
                     card.className = 'metadataTaggerFeedCard';
                     card.setAttribute('data-run-id', id);
@@ -3269,6 +3279,7 @@
                     toggle.className = 'metadataTaggerFeedHead';
                     toggle.setAttribute('aria-expanded', String(state.open));
                     toggle.setAttribute('aria-controls', 'RunFeedBody-' + id);
+                    if (state.open && state.updating) { toggle.setAttribute('aria-describedby', 'RunFeedStatus-' + id); }
                     var name = document.createElement('strong');
                     name.textContent = displayOperation(field(run, 'operation'));
                     toggle.appendChild(name);
@@ -3282,7 +3293,7 @@
                     toggle.appendChild(when);
                     toggle.addEventListener('click', function () {
                         state.open = !state.open;
-                        if (state.open && state.status === 'idle') { loadFeedRun(id, true); } else { renderFeed(id); }
+                        if (state.open && state.status === 'idle') { loadRunDetails(id, true); } else { renderFeed(id); }
                     });
                     heading.appendChild(toggle);
                     card.appendChild(heading);
@@ -3292,7 +3303,7 @@
                     body.className = 'metadataTaggerFeedBody';
                     body.hidden = !state.open;
                     var summaryLine = document.createElement('p');
-                    summaryLine.textContent = describeRun(run);
+                    summaryLine.textContent = state.open && state.updating ? '' : describeRun(run);
                     body.appendChild(summaryLine);
                     if (state.open) { appendFeedDetails(body, run, state); }
                     card.appendChild(body);
@@ -3301,13 +3312,17 @@
                 function appendFeedDetails(body, run, state) {
                     var id = field(run, 'runId');
                     var status = document.createElement('p');
+                    status.id = 'RunFeedStatus-' + id;
                     function tone(value) {
                         status.setAttribute('data-feedback-tone', value);
                         status.setAttribute('role', value === 'error' ? 'alert' : 'status');
                     }
                     tone('neutral');
                     body.appendChild(status);
-                    if (state.status === 'idle' || state.status === 'loading') { status.textContent = 'Loading recorded details…'; return; }
+                    if (state.status === 'idle' || state.status === 'loading') {
+                        status.textContent = state.updating ? 'Updating details…' : 'Loading recorded details…';
+                        return;
+                    }
                     if (state.status === 'error') {
                         tone('error');
                         status.textContent = state.message || 'This run is unavailable or has expired from history. Refresh activity.';
@@ -3316,7 +3331,7 @@
                         retry.className = 'metadataTaggerLink';
                         retry.setAttribute('data-retry', 'true');
                         retry.textContent = 'Retry loading details';
-                        retry.addEventListener('click', function () { loadFeedRun(id, true); });
+                        retry.addEventListener('click', function () { loadRunDetails(id, true); });
                         body.appendChild(retry);
                         return;
                     }
@@ -3376,33 +3391,50 @@
                         feedToggles[focusId].scrollIntoView({ block: 'nearest' });
                     }
                 }
-                function loadFeedRun(id, focus) {
+                function loadRunDetails(id, focus) {
                     var state = feedState[id];
                     var channel = 'runDetail:' + id;
-                    if (!state || pendingRequests[channel]) { return; }
+                    if (!state || state.status === 'ready' || pendingRequests[channel]) { return; }
                     state.status = 'loading';
                     state.run = null;
                     runRequest(channel, function () { return ApiClient.getJSON(ApiClient.getUrl('MetaTagger/Runs/' + id)); }, function (run) {
-                        if (field(run, 'runId') && field(run, 'runId') !== id) {
+                        var revisionChange = publicationRevision(run) - publicationRevision(state.publication);
+                        var advance = false;
+                        if (!run || (field(run, 'runId') && field(run, 'runId') !== id) || revisionChange < 0) {
                             state.status = 'error';
                             state.message = 'Matching details could not be loaded. Refresh activity to retry.';
                         } else {
                             state.status = 'ready';
                             state.run = run;
+                            state.updating = false;
+                            advance = revisionChange > 0;
+                            if (advance) {
+                                // The detail endpoint reads the latest publication at the time of its request.
+                                state.publication = field(run, 'runId') ? run : Object.assign({ runId: id }, run);
+                                runList = runList.map(function (entry) { return field(entry, 'runId') === id ? state.publication : entry; });
+                                renderHistoryOverview();
+                                updateFeedFeedback();
+                            }
                             if (pendingFeedOpen === id) { pendingFeedOpen = null; }
                         }
-                        renderFeed();
+                        if (field(recordedPreview, 'runId') === id) {
+                            recordedPreview = state.publication;
+                            renderRecordedStatus();
+                        }
+                        if (advance || state.open) { renderFeed(); }
                     }, function () {
                         state.status = 'error';
                         state.message = null;
-                        renderFeed();
+                        if (field(recordedPreview, 'runId') === id) { renderRecordedStatus(); }
+                        if (state.open) { renderFeed(); }
                     });
-                    renderFeed(focus ? id : null);
+                    if (field(recordedPreview, 'runId') === id) { renderRecordedStatus(); }
+                    if (state.open) { renderFeed(focus ? id : null); }
                 }
-                // Leaving Activity drops in-flight detail reads so a late response cannot land in a stale view.
+                // Recorded Preview also supplies Items, so keep its shared read across tab switches.
                 function cancelFeedReads() {
                     Object.keys(feedState).forEach(function (id) {
-                        if (pendingRequests['runDetail:' + id]) {
+                        if (id !== field(recordedPreview, 'runId') && pendingRequests['runDetail:' + id]) {
                             delete pendingRequests['runDetail:' + id];
                             feedState[id].status = 'idle';
                         }
@@ -3411,16 +3443,17 @@
                 function resumeFeedReads() {
                     if (!active || selectedView !== 'Activity') { return; }
                     Object.keys(feedState).forEach(function (id) {
-                        if (feedState[id].open && feedState[id].status === 'idle') { loadFeedRun(id); }
+                        if (feedState[id].open && feedState[id].status === 'idle') { loadRunDetails(id); }
                     });
                 }
                 function openFeedRun(id, focus) {
-                    var run = runList.filter(function (entry) { return field(entry, 'runId') === id; })[0];
+                    var run = runList.find(function (entry) { return field(entry, 'runId') === id; });
                     if (!run) { return; }
                     if (!feedMatches(run)) { feedFilter = 'all'; updateFeedFeedback(); }
-                    var state = feedState[id] || (feedState[id] = { open: false, status: 'idle', run: null, detailsOpen: false, outcome: field(run, 'outcome') });
+                    var state = runState(run);
                     state.open = true;
-                    if (state.status === 'idle' && selectedView === 'Activity') { loadFeedRun(id, focus); } else { renderFeed(focus ? id : null); }
+                    if (state.status === 'ready' && pendingFeedOpen === id) { pendingFeedOpen = null; }
+                    if (state.status === 'idle' && selectedView === 'Activity') { loadRunDetails(id, focus); } else { renderFeed(focus ? id : null); }
                 }
                 document.querySelector('#LatestRunDetailsButton').addEventListener('click', function () {
                     if (runList.length) { openFeedRun(field(runList[0], 'runId'), true); }
@@ -3432,74 +3465,75 @@
                         updateFeedFeedback();
                     });
                 });
+                function renderHistoryOverview() {
+                    var latest = runList[0];
+                    document.querySelector('#LatestRunDetailsButton').hidden = !latest;
+                    document.querySelector('#OverviewWhen').textContent = latest ? displayDate(field(latest, 'startedUtc')) : '';
+                    document.querySelector('#OverviewOutcome').textContent = latest
+                        ? displayOperation(field(latest, 'operation')) + ' · ' + displayOutcome(field(latest, 'outcome')) : 'No runs recorded';
+                    document.querySelector('#OverviewCounts').textContent = latest
+                        ? describeRun(latest) : 'Choose metadata sources in Settings, then check changes.';
+                }
+                function showRunHistory(runs) {
+                    historyStatus = 'ready';
+                    var known = new Set();
+                    runList = runs.map(function (run) {
+                        var id = field(run, 'runId');
+                        known.add(id);
+                        var state = runState(run);
+                        var previous = state.publication;
+                        var listedRevision = publicationRevision(run);
+                        var revisionChange = listedRevision - publicationRevision(previous);
+                        // A detail read can already have advanced this run beyond the list response.
+                        if (revisionChange < 0) { return previous; }
+                        var outcome = field(run, 'outcome');
+                        // Legacy Running entries lack a revision that can prove their details are still current.
+                        var changed = revisionChange > 0 || outcome !== field(previous, 'outcome')
+                            || field(run, 'endedUtc') !== field(previous, 'endedUtc')
+                            || (!listedRevision && outcome === 'Running');
+                        if (changed || state.status === 'error') {
+                            delete pendingRequests['runDetail:' + id];
+                            state.updating = state.updating || changed && (state.open || id === field(recordedPreview, 'runId'));
+                            state.status = 'idle';
+                            state.run = null;
+                        }
+                        state.publication = run;
+                        return run;
+                    });
+                    Object.keys(feedState).forEach(function (id) {
+                        if (!known.has(id)) {
+                            delete pendingRequests['runDetail:' + id];
+                            delete feedState[id];
+                        }
+                    });
+                    renderHistoryOverview();
+                    recordedPreview = runList.find(function (run) {
+                        return field(run, 'operation') === 'Preview' && field(run, 'scope') === 'Configured item types across all libraries'
+                            && field(field(run, 'summary'), 'runMode') !== 'RebuildTrackingLedger';
+                    }) || null;
+                    if (recordedPreview && runState(recordedPreview).status === 'idle') {
+                        loadRunDetails(field(recordedPreview, 'runId'));
+                    } else {
+                        renderRecordedStatus();
+                    }
+                    renderFeed();
+                    updateFeedFeedback();
+                    if (pendingFeedOpen) { openFeedRun(pendingFeedOpen); }
+                    resumeFeedReads();
+                }
                 function loadRuns() {
                     if (!active || !settingsLoaded) { return; }
                     historyStatus = 'loading';
                     setFeedbackTone('RunsFeedback', 'neutral');
                     document.querySelector('#RunsFeedback').textContent = 'Loading earlier activity…';
-                    runRequest('runs', function () { return ApiClient.getJSON(ApiClient.getUrl('MetaTagger/Runs')); }, function (runs) {
-                        historyStatus = 'ready';
-                        runList = runs;
-                        var known = {};
-                        runs.forEach(function (run) {
-                            var id = field(run, 'runId');
-                            var outcome = field(run, 'outcome');
-                            var state = feedState[id];
-                            known[id] = true;
-                            if (!state) { return; }
-                            // Finished runs do not change, so only closed, failed or newly finished cards read again.
-                            if (state.outcome !== outcome || !state.open || state.status === 'error') {
-                                delete pendingRequests['runDetail:' + id];
-                                state.status = 'idle';
-                                state.run = null;
-                            }
-                            state.outcome = outcome;
-                        });
-                        Object.keys(feedState).forEach(function (id) { if (!known[id]) { delete feedState[id]; } });
-                        document.querySelector('#OverviewWhen').textContent = '';
-                        document.querySelector('#LatestRunDetailsButton').hidden = !runs.length;
-                        if (!runs.length) {
-                            document.querySelector('#OverviewOutcome').textContent = 'No runs recorded';
-                            document.querySelector('#OverviewCounts').textContent = 'Choose metadata sources in Settings, then check changes.';
-                        } else {
-                            var latest = runs[0];
-                            document.querySelector('#OverviewWhen').textContent = displayDate(field(latest, 'startedUtc'));
-                            document.querySelector('#OverviewOutcome').textContent = displayOperation(field(latest, 'operation')) + ' · ' + displayOutcome(field(latest, 'outcome'));
-                            document.querySelector('#OverviewCounts').textContent = describeRun(latest);
-                        }
-                        recordedPreview = runs.filter(function (run) {
-                            return field(run, 'operation') === 'Preview' && field(run, 'scope') === 'Configured item types across all libraries'
-                                && field(field(run, 'summary'), 'runMode') !== 'RebuildTrackingLedger';
-                        })[0] || null;
-                        recordedItems = {};
-                        recordedPreviewDetails = null;
-                        delete pendingRequests.recordedStatus;
-                        if (recordedPreview) {
-                            var id = field(recordedPreview, 'runId');
-                            runRequest('recordedStatus', function () { return ApiClient.getJSON(ApiClient.getUrl('MetaTagger/Runs/' + id)); }, function (run) {
-                                recordedPreviewDetails = run;
-                                if (field(run, 'detailsAvailable')) {
-                                    (field(run, 'items') || []).forEach(function (item) { recordedItems[itemKey(field(item, 'itemId'))] = item; });
-                                }
-                                renderRecordedStatus();
-                            }, function () { recordedPreviewDetails = { detailsAvailable: false }; renderRecordedStatus(); });
-                        }
-                        renderRecordedStatus();
-                        renderFeed();
-                        updateFeedFeedback();
-                        if (pendingFeedOpen) { openFeedRun(pendingFeedOpen); }
-                        resumeFeedReads();
-                    }, function () {
+                    runRequest('runs', function () { return ApiClient.getJSON(ApiClient.getUrl('MetaTagger/Runs')); }, showRunHistory, function () {
                         historyStatus = 'unavailable';
-                        recordedPreviewDetails = null;
                         runList = [];
-                        feedState = {};
+                        discardRunDetails();
                         renderFeed();
                         document.querySelector('#OverviewWhen').textContent = '';
                         document.querySelector('#LatestRunDetailsButton').hidden = true;
                         recordedPreview = null;
-                        recordedItems = {};
-                        delete pendingRequests.recordedStatus;
                         renderRecordedStatus();
                         document.querySelector('#RunsFeedback').setAttribute('role', 'alert');
                         document.querySelector('#RunsFeedback').setAttribute('data-feedback-tone', 'error');
@@ -3508,7 +3542,11 @@
                         document.querySelector('#OverviewCounts').textContent = 'Select Refresh activity to try again.';
                     });
                 }
-                                function describeRun(run) {
+                function discardRunDetails() {
+                    Object.keys(feedState).forEach(function (id) { delete pendingRequests['runDetail:' + id]; });
+                    feedState = {};
+                }
+                function describeRun(run) {
                     var summary = field(run, 'summary') || {};
                     return displayScope(run) + '. Items checked: ' + (field(summary, 'itemsScanned') || 0) +
                         ' · Items with tag differences: ' + (field(summary, 'itemsChanged') || 0) + ' · Items updated: ' + (field(summary, 'writesApplied') || 0) +
@@ -3618,7 +3656,12 @@
                             feedback.textContent = 'Settings changed after this preview. Select Check changes first to check again.';
                             return;
                         }
-                        if (!recordedPreviewDetails) { feedback.textContent = 'Loading retained preview details…'; return; }
+                        var state = runState(recordedPreview);
+                        if (state.status === 'idle' || state.status === 'loading') {
+                            feedback.textContent = state.updating ? 'Updating details…' : 'Loading retained preview details…';
+                            return;
+                        }
+                        var recordedPreviewDetails = state.run;
                         var retained = field(recordedPreviewDetails, 'detailsAvailable');
                         var truncated = field(recordedPreviewDetails, 'detailsTruncated');
                         if (truncated && context.getAttribute('data-feedback-tone') !== 'error') { setFeedbackTone('PreviewContext', 'warning'); }
@@ -3647,6 +3690,11 @@
                 }
                 function renderRecordedStatus() {
                     renderReview();
+                    var detail = recordedPreview && runState(recordedPreview).run;
+                    recordedItems = {};
+                    if (field(detail, 'detailsAvailable')) {
+                        (field(detail, 'items') || []).forEach(function (item) { recordedItems[itemKey(field(item, 'itemId'))] = item; });
+                    }
                     var stale = recordedPreview && (hasUnsavedChanges || savedConfigurationRevision !== field(recordedPreview, 'configurationRevision'));
                     document.querySelector('#ItemStatusSource').setAttribute('data-stale', String(!!stale));
                     document.querySelector('#ItemStatusSource').textContent = recordedPreview
@@ -4181,13 +4229,10 @@
                 document.querySelector('#MetaTaggerConfigPage')
                     .addEventListener('pageshow', function() {
                         active = true;
-                        selectTab('Activity');
                         sessionEpoch++;
                         runList = [];
-                        feedState = {};
-                        Object.keys(pendingRequests).forEach(function (channel) {
-                            if (channel.indexOf('runDetail:') === 0) { delete pendingRequests[channel]; }
-                        });
+                        discardRunDetails();
+                        selectTab('Activity');
                         renderFeed();
                         recoverItemRun();
                         loadInstallationStatus();
@@ -4199,7 +4244,6 @@
                         validationEditors = {};
                         latestPreviewResult = null;
                         recordedPreview = null;
-                        recordedPreviewDetails = null;
                         historyStatus = 'loading';
                         hasUnsavedChanges = false;
                         revision++;

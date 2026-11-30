@@ -692,8 +692,8 @@ test('Activity uses persisted outcomes and historical details never authorize Ap
         summary: { itemsScanned: 25, itemsChanged: 2, itemsRemaining: 50 } }]);
     assert.match(page.element('OverviewOutcome').textContent, /Run limit reached/);
     assert.match(page.element('OverviewCounts').textContent, /25/);
-    await page.respond('MetaTagger/Runs/run-a', { detailsAvailable: true, items: [] });
     await page.activate(feedToggle(page, 'run-a'));
+    assert.equal(page.sent('MetaTagger/Runs/run-a').length, 1);
     await page.respond('MetaTagger/Runs/run-a', { runId: 'run-a', operation: 'Preview', outcome: 'Budget limited', detailsAvailable: true,
         items: [
             { name: '<img onerror=alert(1)>', outcome: 'Changes', addedTags: ['<script>literal</script>'] },
@@ -2843,6 +2843,193 @@ function feedRunDetails(page, id) {
     return more && more.children.filter(child => child.className === 'metadataTaggerRunCounts');
 }
 function feedItems(page, id) { return feedBody(page, id).children.find(child => child.className === 'metadataTaggerFeedItems'); }
+
+function feedChecked(page, id) {
+    return feedCounts(page, id)?.children.find(pair => pair.children[0].textContent === 'Items checked')?.children[1].textContent;
+}
+
+test('refreshing a Running publication updates the expanded Activity card from 1 to 40 checked', async () => {
+    const page = await readyDashboard();
+    const first = { ...running, publicationRevision: 1, summary: { itemsScanned: 1 } };
+    const latest = { ...running, publicationRevision: 2, summary: { itemsScanned: 40 } };
+    await page.respond('MetaTagger/Runs', [first]);
+    await page.activate(feedToggle(page, 'running'));
+    await page.respond('MetaTagger/Runs/running', { ...first, detailsAvailable: true, items: [{ name: 'First item' }] });
+    assert.match(page.element('OverviewCounts').textContent, /Items checked: 1 ·/);
+    assert.equal(feedChecked(page, 'running'), '1');
+    assert.match(feedItems(page, 'running').textContent, /First item/);
+    assert.equal(page.sent('MetaTagger/Runs/running').length, 1);
+
+    await page.click('RefreshRunsButton');
+    feedToggle(page, 'running').focus();
+    await page.respond('MetaTagger/Runs', [latest]);
+    assert.match(page.element('OverviewCounts').textContent, /Items checked: 40 ·/);
+    assert.equal(feedChecked(page, 'running'), undefined);
+    assert.doesNotMatch(feedBody(page, 'running').textContent, /Items checked|First item/);
+    assert.equal(feedStatus(page, 'running').textContent, 'Updating details…');
+    assert.equal(feedStatus(page, 'running').getAttribute('role'), 'status');
+    assert.equal(feedToggle(page, 'running').getAttribute('aria-expanded'), 'true');
+    assert.equal(feedToggle(page, 'running').getAttribute('aria-describedby'), feedStatus(page, 'running').id);
+    assert.equal(page.focused(), feedToggle(page, 'running'));
+    assert.equal(page.sent('MetaTagger/Runs/running').length, 2);
+
+    await page.respond('MetaTagger/Runs/running', { ...latest, detailsAvailable: true, items: [{ name: 'Fortieth item' }] });
+    assert.equal(feedChecked(page, 'running'), '40');
+    assert.match(feedItems(page, 'running').textContent, /Fortieth item/);
+    assert.equal(page.focused(), feedToggle(page, 'running'));
+    assert.equal(page.sent('MetaTagger/Runs/running').length, 2);
+});
+
+const completedPreview = { ...apply, runId: 'recorded', operation: 'Preview', publicationRevision: 3,
+    endedUtc: '2026-09-14T12:01:00Z', summary: { itemsScanned: 9, itemsChanged: 1 } };
+const retainedPreviewItem = { itemId: 'movie', name: 'Recorded movie', itemType: 'Movie', addedTags: ['meta:genre:drama'] };
+
+async function openRecordedPreview(run) {
+    const page = dashboard();
+    await page.open();
+    await page.respond('MetaTagger/Preview', { status: 'NoRuns' });
+    await page.respond('MetaTagger/Runs', [run]);
+    return page;
+}
+
+test('Activity and recorded Preview share and reuse one detail read for a completed publication', async () => {
+    const page = await openRecordedPreview(completedPreview);
+    await page.activate(feedToggle(page, 'recorded'));
+    assert.equal(page.sent('MetaTagger/Runs/recorded').length, 1);
+    await page.respond('MetaTagger/Runs/recorded', { ...completedPreview, detailsAvailable: true, items: [retainedPreviewItem] });
+    assert.match(feedItems(page, 'recorded').textContent, /Recorded movie/);
+    assert.match(page.element('PreviewChanges').textContent, /Recorded movie/);
+
+    await page.activate(feedToggle(page, 'recorded'));
+    await page.click('RefreshRunsButton');
+    await page.respond('MetaTagger/Runs', [completedPreview]);
+    assert.equal(page.sent('MetaTagger/Runs/recorded').length, 1);
+    await page.activate(feedToggle(page, 'recorded'));
+    assert.equal(page.sent('MetaTagger/Runs/recorded').length, 1);
+    assert.match(feedItems(page, 'recorded').textContent, /Recorded movie/);
+    await page.click('RefreshRunsButton');
+    await page.respond('MetaTagger/Runs', [completedPreview]);
+    assert.equal(page.sent('MetaTagger/Runs/recorded').length, 1);
+    assert.match(page.element('PreviewChanges').textContent, /Recorded movie/);
+});
+
+test('a newer detail publication advances the overview, Activity and recorded Preview together', async () => {
+    const listed = { ...completedPreview, publicationRevision: 1, outcome: 'Running', endedUtc: null, summary: { itemsScanned: 1 } };
+    const detail = { ...completedPreview, detailsAvailable: true, items: [retainedPreviewItem] };
+    const page = await openRecordedPreview(listed);
+    assert.match(page.element('OverviewCounts').textContent, /Items checked: 1 ·/);
+    await page.respond('MetaTagger/Runs/recorded', detail);
+    assert.match(page.element('OverviewCounts').textContent, /Items checked: 9 ·/);
+    assert.match(page.element('OverviewOutcome').textContent, /Completed/);
+    assert.match(page.element('PreviewContext').textContent, /Items checked: 9 ·/);
+    assert.match(page.element('PreviewChanges').textContent, /Recorded movie/);
+
+    await page.activate(feedToggle(page, 'recorded'));
+    assert.equal(feedChecked(page, 'recorded'), '9');
+    assert.match(feedToggle(page, 'recorded').textContent, /Completed/);
+    await page.click('RefreshRunsButton');
+    await page.respond('MetaTagger/Runs', [listed]);
+    assert.match(page.element('OverviewCounts').textContent, /Items checked: 9 ·/);
+    assert.equal(feedChecked(page, 'recorded'), '9');
+    await page.click('RefreshRunsButton');
+    await page.respond('MetaTagger/Runs', [completedPreview]);
+    assert.match(page.element('PreviewContext').textContent, /Items checked: 9 ·/);
+    assert.equal(feedChecked(page, 'recorded'), '9');
+    assert.equal(page.sent('MetaTagger/Runs/recorded').length, 1);
+});
+
+test('legacy Running entries reread details and reuse the completed result without a revision', async () => {
+    const page = await readyDashboard();
+    const first = { ...running, summary: { itemsScanned: 1 } };
+    const progress = { ...running, PublicationRevision: 0, summary: { itemsScanned: 40 } };
+    const completed = { ...progress, outcome: 'Completed', endedUtc: '2026-09-15T12:01:00Z' };
+    await page.respond('MetaTagger/Runs', [first]);
+    await page.activate(feedToggle(page, 'running'));
+    await page.respond('MetaTagger/Runs/running', { ...first, detailsAvailable: true, items: [{ name: 'First item' }] });
+    assert.equal(feedChecked(page, 'running'), '1');
+
+    await page.click('RefreshRunsButton');
+    await page.respond('MetaTagger/Runs', [progress]);
+    assert.equal(feedChecked(page, 'running'), undefined);
+    assert.equal(feedStatus(page, 'running').textContent, 'Updating details…');
+    await page.respond('MetaTagger/Runs/running', { ...progress, detailsAvailable: true, items: [{ name: 'Later item' }] });
+    assert.equal(feedChecked(page, 'running'), '40');
+    assert.match(feedItems(page, 'running').textContent, /Later item/);
+
+    await page.click('RefreshRunsButton');
+    await page.respond('MetaTagger/Runs', [completed]);
+    await page.respond('MetaTagger/Runs/running', { ...completed, detailsAvailable: true, items: [{ name: 'Completed item' }] });
+    await page.click('RefreshRunsButton');
+    await page.respond('MetaTagger/Runs', [completed]);
+    assert.equal(page.sent('MetaTagger/Runs/running').length, 3);
+    assert.match(feedItems(page, 'running').textContent, /Completed item/);
+});
+
+for (const [outcome, settle] of [
+    ['success', (request, detail) => request.resolve(detail)],
+    ['failure', request => request.reject(new Error('Obsolete detail read failed'))]
+]) {
+    test('a superseded publication detail ' + outcome + ' leaves the current card intact', async () => {
+        const page = await readyDashboard();
+        const first = { ...running, publicationRevision: 1, summary: { itemsScanned: 1 } };
+        const latest = { ...running, publicationRevision: 2, summary: { itemsScanned: 40 } };
+        await page.respond('MetaTagger/Runs', [first]);
+        await page.activate(feedToggle(page, 'running'));
+        const obsolete = page.request('MetaTagger/Runs/running');
+        await page.click('RefreshRunsButton');
+        await page.respond('MetaTagger/Runs', [first]);
+        assert.equal(page.sent('MetaTagger/Runs/running').length, 1);
+
+        await page.click('RefreshRunsButton');
+        await page.respond('MetaTagger/Runs', [latest]);
+        assert.equal(page.sent('MetaTagger/Runs/running').length, 2);
+        await page.respond('MetaTagger/Runs/running', { ...latest, detailsAvailable: true, items: [{ name: 'Current item' }] });
+        settle(obsolete, { ...latest, publicationRevision: 3, summary: { itemsScanned: 41 },
+            detailsAvailable: true, items: [{ name: 'Obsolete item' }] });
+        await page.event('RunFeed', 'blur');
+        assert.equal(feedChecked(page, 'running'), '40');
+        assert.match(feedItems(page, 'running').textContent, /Current item/);
+        assert.doesNotMatch(feedItems(page, 'running').textContent, /Obsolete item/);
+        assert.equal(feedStatus(page, 'running').getAttribute('role'), 'status');
+        assert.equal(feedRetry(page, 'running'), undefined);
+    });
+}
+
+test('recorded Preview keeps the shared read across tabs and a current failure can be retried', async () => {
+    const page = await openRecordedPreview(completedPreview);
+    await page.activate(feedToggle(page, 'recorded'));
+    await page.go('Items');
+    await page.fail('MetaTagger/Runs/recorded');
+    await page.go('Activity');
+    assert.equal(feedToggle(page, 'recorded').getAttribute('aria-expanded'), 'true');
+    assert.equal(feedStatus(page, 'recorded').getAttribute('role'), 'alert');
+    assert.equal(page.element('PreviewFeedback').getAttribute('role'), 'alert');
+    assert.equal(page.sent('MetaTagger/Runs/recorded').length, 1);
+
+    await page.activate(feedRetry(page, 'recorded'));
+    assert.equal(feedStatus(page, 'recorded').getAttribute('role'), 'status');
+    await page.respond('MetaTagger/Runs/recorded', { ...completedPreview, detailsAvailable: true, items: [retainedPreviewItem] });
+    assert.match(feedItems(page, 'recorded').textContent, /Recorded movie/);
+    assert.match(page.element('PreviewChanges').textContent, /Recorded movie/);
+    assert.equal(page.sent('MetaTagger/Runs/recorded').length, 2);
+});
+
+test('a detail older than the listed revision stays unavailable until retry succeeds', async () => {
+    const page = await openRecordedPreview(completedPreview);
+    await page.activate(feedToggle(page, 'recorded'));
+    await page.respond('MetaTagger/Runs/recorded', { ...completedPreview, publicationRevision: 2,
+        summary: { itemsScanned: 1 }, detailsAvailable: true, items: [{ ...retainedPreviewItem, name: 'Older item' }] });
+    assert.equal(feedStatus(page, 'recorded').getAttribute('role'), 'alert');
+    assert.equal(feedChecked(page, 'recorded'), undefined);
+    assert.equal(page.element('PreviewChanges').textContent, '');
+    assert.match(page.element('OverviewCounts').textContent, /Items checked: 9 ·/);
+
+    await page.activate(feedRetry(page, 'recorded'));
+    await page.respond('MetaTagger/Runs/recorded', { ...completedPreview, detailsAvailable: true, items: [retainedPreviewItem] });
+    assert.equal(feedChecked(page, 'recorded'), '9');
+    assert.match(page.element('PreviewChanges').textContent, /Recorded movie/);
+    assert.equal(page.sent('MetaTagger/Runs/recorded').length, 2);
+});
 
 test('Earlier activity lists runs with outcome wording, next steps and a Running chip', async () => {
     const page = await readyDashboard();
