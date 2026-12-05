@@ -1,7 +1,8 @@
 name: Bug report
 description: Report reproducible incorrect behavior
 title: "bug: "
-labels: ["bug", "needs-triage"]
+labels: ["needs-triage"]
+type: Bug
 body:
   - type: markdown
     attributes:
