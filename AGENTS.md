@@ -1,3 +1,5 @@
+Read `~/factory/kit/AGENTS.md` first.
+
 # Repository instructions
 
 ## Scope
@@ -34,13 +36,6 @@
 - Change the plugin, package, manifest, assembly, and file versions together.
 - Keep GitHub workflows least-privileged and pin actions to full commit SHAs.
 
-## Agent skills
+## Project labels
 
-- Tickets are units of work hosted as GitHub Issues in this repository. See
-  [issue tracker instructions](docs/agents/issue-tracker.md).
-- Use the [triage label mapping](docs/agents/triage-labels.md). Approved tickets
-  produced by `/to-tickets` do not need another triage pass.
-- Read the [domain glossary](GLOSSARY.md) and
-  [domain documentation instructions](docs/agents/domain.md) before exploring.
-- Follow the [local automation workflow](docs/agents/local-automation.md) when
-  approving or dispatching tickets. Implementation workers never merge. Only the authorized PR completion workflow may merge under its documented gates. Scheduled workers never release.
+- `dependencies` marks dependency updates.
