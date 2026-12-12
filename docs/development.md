@@ -216,13 +216,7 @@ verification. Browser failure diagnostics and screenshots are written under
 `artifacts/dashboard-browser/`.
 
 When a ticket has an approved prototype or design reference, keep the reference
-in ignored `docs/specs/`, `docs/prototypes/`, or `docs/notes/`. Record its local
-path and the approval reference with the ticket's requirements in the local
-review packet under `<git-common-dir>/agent-review/`. The packet must identify
-the compared base and head and provide explicit paths to verification logs and
-browser evidence. See the [local automation workflow](agents/local-automation.md)
-for review handoff requirements. These local references support review without
-becoming public, issue-specific documentation.
+in ignored `docs/specs/`, `docs/prototypes/`, or `docs/notes/`.
 
 The plugin bundles its dashboard layout and styles, scoped to Meta Tagger.
 The four dashboard tabs use charcoal backgrounds, ivory text, cyan actions, slate borders,

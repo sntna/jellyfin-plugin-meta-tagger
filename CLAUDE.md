@@ -3,6 +3,7 @@
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 @AGENTS.md
+@~/factory/kit/AGENTS.md
 
 `AGENTS.md` (imported above) covers scope, safety invariants, compatibility pins, verification and workflow. Read `GLOSSARY.md` before exploring. This file only adds commands and architecture.
 
@@ -26,7 +27,6 @@ Single tests:
 ```bash
 dotnet test Jellyfin.Plugin.MetaTagger.Tests --configuration Release --filter 'FullyQualifiedName~MetaTaggerRunnerTests'
 node --test scripts/tests/dashboard.test.mjs
-python3 -m unittest discover -s scripts/tests -p 'test_agent_dispatch.py'
 ```
 
 Proxy tests bind loopback ports and need local socket access.
