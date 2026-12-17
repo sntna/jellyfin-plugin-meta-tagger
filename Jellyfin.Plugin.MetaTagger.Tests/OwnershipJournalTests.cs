@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Xunit;
 
@@ -81,6 +83,61 @@ public sealed class OwnershipJournalTests : IDisposable
         Assert.Equal(4, repaired.RunCursors["apply"].NextIndex);
         Assert.Equal(["meta:genre:drama"], repaired.Items["fourth"].LastAppliedTags);
         Assert.Equal("other", Next(repaired, "preview"));
+    }
+
+    [Fact]
+    public async Task DashboardSmoke_ReadTagRecordsMatchesLegacyExport()
+    {
+        using var store = new MetaTaggerStateStore(_directory);
+        var state = await SaveFirstAsync(store);
+        state.Items["other"] = Record("other");
+        await store.SaveAsync(state, Token);
+
+        await AdvanceAsync(store, state, "second", 2);
+        state.Items["first"].LastAppliedTags = ["meta:genre:animation"];
+        await store.SaveCheckpointAsync(state, [state.Items["first"]], null, Token);
+        AddZeroFilledTail();
+
+        // Export replaces the journal with JSON, so let the smoke reader replay it first.
+        using var smoke = await ReadTagRecordsAsync();
+        Assert.False(await store.ExportLegacyAsync(Token));
+        using var export = JsonDocument.Parse(await File.ReadAllBytesAsync(Ledger));
+        AssertMatchesExport("items");
+        AssertMatchesExport("runCursors");
+
+        void AssertMatchesExport(string property)
+        {
+            var expected = export.RootElement.GetProperty(property);
+            var actual = smoke.RootElement.GetProperty(property);
+            Assert.True(JsonElement.DeepEquals(expected, actual),
+                $"{property} differ. Legacy export: {expected}\nSmoke reader: {actual}");
+        }
+    }
+
+    private async Task<JsonDocument> ReadTagRecordsAsync([CallerFilePath] string source = "")
+    {
+        var script = Path.Combine(Path.GetDirectoryName(source)!, "..", "scripts", "dashboard-smoke.py");
+        var start = new ProcessStartInfo("python3")
+        {
+            ArgumentList =
+            {
+                "-I", "-c",
+                """
+                import json, pathlib, runpy, sys
+                read_tag_records = runpy.run_path(sys.argv[1])["read_tag_records"]
+                print(json.dumps(read_tag_records(pathlib.Path(sys.argv[2]))))
+                """,
+                script, Ledger
+            },
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        using var python = Process.Start(start)!;
+        var output = python.StandardOutput.ReadToEndAsync();
+        var errors = python.StandardError.ReadToEndAsync();
+        await python.WaitForExitAsync();
+        Assert.True(python.ExitCode == 0, await errors);
+        return JsonDocument.Parse(await output);
     }
 
     [Fact]
