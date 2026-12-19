@@ -3578,7 +3578,7 @@ test('earlier-installation copy names the tasks it applies to and keeps both war
     await page.edit('EarlierInstallationChoice', 'Next');
     assert.match(help(), /daily Generate metadata tags task and post-scan runs/);
     assert.match(help(), /not Apply tags now or Check changes first/);
-    assert.match(help(), /clears after a clean daily run/i);
+    assert.match(help(), /clears when the daily task completes its cycle, even if some items fail/i);
     assert.equal(page.element('TemporaryClaimTagsWarning').hidden, false);
     assert.equal(page.element('ClaimTagsWarning').hidden, true);
     await page.edit('EarlierInstallationChoice', 'Every');
@@ -3618,8 +3618,10 @@ test('Maintenance copy matches when next-run flags take effect and clear', () =>
     assert.doesNotMatch(maintenance, /Nothing here runs automatically/);
     assert.match(maintenance, /take effect on the next scheduled run/);
     const nextRun = maintenance.slice(maintenance.indexOf('id="NextRunActions"'), maintenance.indexOf('id="EarlierInstallationCard"'));
-    assert.match(nextRun, /daily Generate metadata tags task and post-scan runs, not Apply tags now or Check changes first/);
-    assert.match(nextRun, /clears after a clean daily run/);
+    assert.match(nextRun, /only to the daily Generate metadata tags task/);
+    assert.match(nextRun, /Post-scan runs use the saved default/);
+    assert.match(nextRun, /clears when the cycle finishes, even if some items fail/);
+    assert.match(nextRun, /run limit or falls back to preview/i);
 });
 
 test('an unconfirmed installation is surfaced with a recovery action', async () => {

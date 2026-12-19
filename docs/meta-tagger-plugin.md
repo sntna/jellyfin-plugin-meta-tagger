@@ -162,8 +162,8 @@ between post-scan runs is 30 minutes.
 - **Items to check per run** offers **New or changed items** to skip items whose
   metadata, tags, and settings match the plugin records, or **All selected item
   types** to recheck them. Both respect Jellyfin locks, skip tags, and run limits.
-  Generate, Preview, Apply, and runs after library scans use this choice unless
-  a next-run action overrides it.
+  Preview, Apply, and runs after library scans use this choice. A next-run
+  action can override it for the daily Generate metadata tags task.
 - **Preview scheduled and post-scan runs** keeps tags unchanged during Generate metadata tags,
   Check all items for metadata tag changes, and runs after library scans. Clear
   the checkbox to let these runs apply changes. Preview metadata tag changes
@@ -187,10 +187,11 @@ generate. A genre tag can become outdated when you edit the genre in Jellyfin.
 **Include tags from an earlier installation** on the Maintenance tab records tags
 with the current generated prefix and separator that the plugin has no records
 for, including outdated and hand-entered matching tags. They can then be removed
-according to the Outdated tags setting. It applies only to library tagging runs:
-**Next scheduled run** records them on the next daily or post-scan run and clears
-after a clean daily run, and **Every library run** keeps recording them. Tags that
-match the current generated output can become plugin tags without this option.
+according to the Outdated tags setting. **Next scheduled run** records them on
+daily and post-scan runs until the daily task completes its cycle, even if some
+items fail. **Every library run** records them on all library tagging runs.
+Tags that match the current generated output can become plugin tags without
+this option.
 
 ### Remove plugin tags
 
@@ -230,12 +231,17 @@ and counts instead.
 
 ### Maintenance
 
-**Next-run actions** are saved with **Save settings**. They apply to Generate
-metadata tags and runs after library scans. They do not affect **Apply tags now**,
+Use **Save settings** to queue **Next-run actions** for the daily Generate
+metadata tags task. Post-scan runs keep using the saved default mode.
+These actions do not affect **Apply tags now**,
 **Check changes first**, or the separate Preview metadata tag changes, Apply
 metadata tag changes, Check all items for metadata tag changes, or Rebuild plugin
-tag records tasks. An action may apply to several runs; it clears only after
-Generate metadata tags finishes without errors or reaching a run limit.
+tag records tasks.
+
+The daily task clears the action it used when it finishes the cycle, even if
+some items failed. The run summary still reports those failures. The action
+stays on if items remain, the task hits a run limit, or a problem forces it
+to fall back to preview.
 
 - **Recheck all selected item types** also checks unchanged items.
 - **Rebuild plugin tag records** updates the records used to identify removable

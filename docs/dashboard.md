@@ -89,9 +89,11 @@ Maintenance tab are saved the same way.
 Maintenance holds rarely needed choices. Manual tags, locks, and skip controls are
 always respected.
 
-**Next-run actions** apply to the daily Generate metadata tags task and post-scan
-runs, not **Apply tags now** or **Check changes first**. Each clears after a daily
-run that finishes without errors or hitting a run limit.
+**Next-run actions** apply only to the daily Generate metadata tags task.
+Post-scan runs use the saved default mode. The daily task clears the action
+it used when it finishes the cycle, even if some items failed. The summary
+still reports those failures. The action stays on if items remain, the task
+hits a run limit, or a problem forces it to fall back to preview.
 
 - **Recheck all selected item types** also checks unchanged items.
 - **Rebuild plugin tag records** refreshes plugin tag records without changing
@@ -102,8 +104,8 @@ the current generated prefix and separator, including outdated and hand-entered
 ones, so they can be removed according to the Outdated tags setting:
 
 - **Off** manages only recorded tags and tags matching current generated output.
-- **Next scheduled run** records them once, on the next daily or post-scan run.
-  It clears after a clean daily run.
+- **Next scheduled run** records them on daily and post-scan runs until the
+  daily task completes its cycle, even if some items fail.
 - **Every library run** records them on every library tagging run.
 
 **Remove plugin tags** removes only tags recorded as plugin-owned. Choose
