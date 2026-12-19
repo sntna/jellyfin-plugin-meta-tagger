@@ -100,43 +100,34 @@ public sealed class MetaTaggerDashboardController : ControllerBase
         return Runner.PreviewItemAsync(itemId, cancellationToken);
     }
 
-    [HttpPost("Items/{itemId:guid}/Apply")]
-    public async Task<ActionResult<MetaTaggerRunSummary>> ApplyItemAsync(
-        Guid itemId, CancellationToken cancellationToken)
+    [HttpPost("RunHandles/Preview")]
+    public ActionResult<MetaTaggerRunStatus> StartPreview() => Start(RunRequest.DashboardPreview);
+
+    [HttpPost("RunHandles/Apply")]
+    public ActionResult<MetaTaggerRunStatus> StartApply() => Start(RunRequest.DashboardApply);
+
+    [HttpPost("RunHandles/Items/{itemId:guid}/Apply")]
+    public ActionResult<MetaTaggerRunStatus> StartItemApply(Guid itemId) => Start(RunRequest.ItemApply, itemId);
+
+    private ActionResult<MetaTaggerRunStatus> Start(RunRequest request, Guid? itemId = null)
     {
-        try
-        {
-            return await Runner.ApplyItemAsync(itemId, cancellationToken).ConfigureAwait(false);
-        }
-        catch (InvalidOperationException exception)
-        {
-            return Conflict(new ProblemDetails { Title = exception.Message, Status = StatusCodes.Status409Conflict });
-        }
+        try { return Accepted(Runner.StartRun(request, itemId)); }
+        catch (RunBusyException busy) { return Conflict(busy.Current); }
     }
 
-    [HttpPost("Items/{itemId:guid}/ApplyRuns")]
-    public ActionResult<MetaTaggerItemRun> StartItemApply(Guid itemId)
-    {
-        try { return Accepted(Runner.StartItemApply(itemId)); }
-        catch (InvalidOperationException exception)
-        {
-            return Conflict(new ProblemDetails { Title = exception.Message, Status = StatusCodes.Status409Conflict });
-        }
-    }
+    [HttpGet("RunHandles/Current")]
+    public ActionResult<MetaTaggerRunStatus?> GetCurrentRun() => new JsonResult(Runner.GetCurrentRun());
 
-    [HttpGet("ItemRuns/Current")]
-    public ActionResult<MetaTaggerItemRun?> GetCurrentItemRun() => new JsonResult(Runner.GetCurrentItemRun());
-
-    [HttpGet("ItemRuns/{runId:guid}")]
-    public ActionResult<MetaTaggerItemRun> GetItemRun(Guid runId)
+    [HttpGet("RunHandles/{runId:guid}")]
+    public ActionResult<MetaTaggerRunStatus> GetRunStatus(Guid runId)
     {
-        var run = Runner.GetItemRun(runId);
+        var run = Runner.GetRunStatus(runId);
         return run is null ? NotFound() : run;
     }
 
-    [HttpDelete("ItemRuns/{runId:guid}")]
-    public IActionResult CancelItemRun(Guid runId)
-        => Runner.CancelItemRun(runId) ? Accepted() : NotFound();
+    [HttpDelete("RunHandles/{runId:guid}")]
+    public IActionResult CancelRun(Guid runId)
+        => Runner.CancelRun(runId) ? Accepted() : NotFound();
 
     [HttpGet("Cleanup/Items")]
     [ProducesResponseType<IReadOnlyCollection<MetaTaggerCleanupItem>>(StatusCodes.Status200OK)]

@@ -53,7 +53,7 @@ series; breadcrumbs return to its library. Selecting an item does not start a ch
   saved settings without a preview or confirmation.
 - **Check changes first** optionally shows proposed tag changes. While another
   run is in progress it says so instead of waiting; check again afterward.
-- **Stop item run** cancels this request, even while it waits behind another run.
+- **Stop item run** requests cancellation of the active item Apply.
 - **Preview tag removal** opens Maintenance with this item selected and previews
   its removal. **‹ Back to Items** returns to the item.
 
@@ -139,13 +139,18 @@ Checkbox instructions use **select** and **clear**. Saved setting states use
 ## Runs and recovery
 
 Item checks are read-only and expire as evidence whenever metadata or settings change.
-Apply always recalculates current data. Item run IDs identify cancellation and status;
-an old run cannot cancel a newer one. Reloading the page recovers the most recent
-retained item run. After a server restart, use Earlier activity if its live status
-is unavailable. If a write or ownership checkpoint cannot be confirmed, inspect the
-item before retrying.
+Apply always recalculates current data. The dashboard follows each run by ID.
+Reload the page to see an active library or item run. You can also stop a
+scheduled or post-scan run from Activity. If another run starts first, the
+dashboard follows that run. Stopping it leaves confirmed writes in place.
 
-Jellyfin's **Apply metadata tag changes** scheduled task remains available.
+Dashboard library Preview and Apply run directly in Meta Tagger. They do not
+appear in Jellyfin's Scheduled Tasks or change a task's last-run time. You can
+still schedule tasks or start them in Jellyfin.
+
+After a server restart, check Earlier activity. If a write or ownership
+checkpoint cannot be confirmed, inspect the item before retrying.
+
 Recorded checks never authorize writes. Post-scan being Off does not disable
 separate Jellyfin task triggers.
 

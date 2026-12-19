@@ -32,7 +32,7 @@ function redact(text) {
     for (const secret of Object.values(fixture?.credentials || {})) safe = safe.replaceAll(secret, '[credential omitted]');
     return safe.slice(0, 1200);
 }
-function observe(page) {
+function observe(page, expectedConflict = false) {
     currentPage = page;
     page.on('pageerror', error => { if (errors.length < 20) errors.push({ type: 'pageerror', name: error.name }); });
     page.on('console', message => {
@@ -41,7 +41,12 @@ function observe(page) {
         if (message.type() === 'error' && !/\/Items\/[^/]+\/Images\//.test(location) && errors.length < 20) {
             let path;
             try { path = new URL(location).pathname.replace(/\/Users\/.*/, '/Users/[omitted]'); } catch { path = '[no resource path]'; }
-            errors.push({ type: 'console-error', path, status: Number(message.text().match(/status of (\d+)/)?.[1]) || undefined });
+            const status = Number(message.text().match(/status of (\d+)/)?.[1]) || undefined;
+            if (expectedConflict && status === 409 && path === '/MetaTagger/RunHandles/Apply') {
+                expectedConflict = false;
+                return;
+            }
+            errors.push({ type: 'console-error', path, status });
         }
     });
 }
@@ -75,7 +80,7 @@ try {
         await installedScenarios(page, diagnostics);
         await context.close();
     }
-    await developmentContract(browser, diagnostics, observe);
+    await developmentContract(browser, diagnostics, page => observe(page, true));
     if (browser.contexts().length) throw new Error('Dashboard checks left a browser context open');
     if (errors.length) throw new Error('Browser reported script or console errors; see browser-errors.json');
     result.passed = true;
