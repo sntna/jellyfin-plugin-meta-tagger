@@ -180,6 +180,51 @@ public sealed partial class MetaTaggerRunnerTests
         Assert.True(restarted.ClaimExistingGeneratedTagsOnNextRun);
     }
 
+    // A run marks a used action while a save writes, or a save arrives while a run writes. The second
+    // waits for the first, and the stored configuration keeps the save, the run summary and the used action.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SaveSettings_WhileARunPublishes_WaitsAndKeepsBothChanges(bool saveWritesFirst)
+    {
+        var serializer = new PersistedXmlSerializer();
+        var plugin = CreatePersistedPlugin(serializer);
+        var controller = SettingsController(plugin);
+        controller.SaveSettings(new MetaTaggerSettingsSaveRequest
+        {
+            Settings = PluginConfigurationValidator.Sanitize(plugin.Configuration),
+            NextRunActions = new() { ForceFullScanOnNextRun = true }
+        });
+        var runStart = plugin.Configuration;
+        var draft = PluginConfigurationValidator.Sanitize(runStart);
+        draft.MaxItemsPerRun = 5;
+        Action save = () => controller.SaveSettings(new MetaTaggerSettingsSaveRequest { Settings = draft });
+        Action publish = () => plugin.PublishRunConfiguration(
+            new MetaTaggerRunConfigurationPublication(runStart, "run summary", MetaTaggerOneTimeAction.Force));
+        using var writing = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        serializer.OnWrite = () =>
+        {
+            serializer.OnWrite = null;
+            writing.Set();
+            release.Wait(TimeSpan.FromSeconds(10));
+        };
+
+        var first = Task.Run(saveWritesFirst ? save : publish);
+        Assert.True(writing.Wait(TimeSpan.FromSeconds(10)));
+        var second = Task.Run(saveWritesFirst ? publish : save);
+        Assert.NotSame(second, await Task.WhenAny(second, Task.Delay(TimeSpan.FromMilliseconds(500))));
+        release.Set();
+        await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(10));
+
+        var restarted = CreatePersistedPlugin().Configuration;
+        Assert.Equal(5, restarted.MaxItemsPerRun);
+        Assert.False(restarted.ForceFullScanOnNextRun);
+        Assert.Equal("run summary", restarted.LastRunSummaryText);
+        Assert.Equal(restarted.ConfigurationRevision, plugin.Configuration.ConfigurationRevision);
+        Assert.False(plugin.Configuration.ForceFullScanOnNextRun);
+    }
+
     [Fact]
     public void SaveSettings_FailedWrite_KeepsTheCurrentSettings()
     {
