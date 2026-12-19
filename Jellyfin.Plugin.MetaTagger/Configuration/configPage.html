@@ -2986,8 +2986,11 @@
                         followRun(run);
                     }, function () {
                         document.querySelector('#' + feedbackId).textContent = 'Checking for an existing run…';
-                        recoverRun(feedbackId);
-                    }, feedbackId);
+                        recoverRun(feedbackId).then(function (accepted) { if (accepted) { loadRuns(); } });
+                    }, feedbackId).then(function (accepted) {
+                        // runStart blocks history reads until it settles. loadRuns then reads history or shows that it waits for the run.
+                        if (accepted) { loadRuns(); }
+                    });
                 }
                 function startLibraryRun(apply, useSavedDraft) {
                     if (!(useSavedDraft ? active && settingsLoaded && !pendingRequests.settings : settingsReady()) || !field(savedConfiguration, 'isEnabled') || runBusy()) { return; }
@@ -3467,7 +3470,21 @@
                     resumeFeedReads();
                 }
                 function loadRuns() {
-                    if (!active || !settingsLoaded || runBusy()) { return; }
+                    if (!active || !settingsLoaded) { return; }
+                    // History reads wait for the current run. followRun reads history when the run ends.
+                    if (runBusy()) {
+                        if (historyStatus !== 'ready') {
+                            historyStatus = 'waiting';
+                            setFeedbackTone('RunsFeedback', 'neutral');
+                            document.querySelector('#RunsFeedback').textContent = 'Earlier activity loads when the current run ends.';
+                            document.querySelector('#OverviewOutcome').textContent = 'Run in progress';
+                            document.querySelector('#OverviewWhen').textContent = '';
+                            document.querySelector('#OverviewCounts').textContent = 'Results show when the current run ends.';
+                            document.querySelector('#LatestRunDetailsButton').hidden = true;
+                            renderReview();
+                        }
+                        return;
+                    }
                     historyStatus = 'loading';
                     setFeedbackTone('RunsFeedback', 'neutral');
                     document.querySelector('#RunsFeedback').textContent = 'Loading earlier activity…';
@@ -3630,6 +3647,7 @@
                         return;
                     }
                     feedback.textContent = historyStatus === 'loading' ? 'Loading tag preview history…'
+                        : historyStatus === 'waiting' ? 'Tag preview history loads when the current run ends.'
                         : latestPreviewFailed || historyStatus === 'unavailable' ? 'Latest tag preview could not be loaded. Select Reload preview results or open Earlier activity to try again.'
                         : 'No tag preview is available. Select Check changes first to check for tag differences.';
                 }
@@ -4227,7 +4245,7 @@
                             savedConfigurationRevision = field(config, 'configurationRevision');
                             loadLibraries();
                             recovery.then(function () {
-                                if (loadEpoch === sessionEpoch && !runBusy()) { loadRuns(); }
+                                if (loadEpoch === sessionEpoch) { loadRuns(); }
                             });
                             setSettingsFeedback('Settings loaded.', false);
                             updateActivitySettingsFeedback();
