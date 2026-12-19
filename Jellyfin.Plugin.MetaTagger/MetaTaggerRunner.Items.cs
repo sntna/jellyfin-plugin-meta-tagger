@@ -45,12 +45,12 @@ public sealed partial class MetaTaggerRunner
         {
             var configuration = CloneConfiguration(_host.GetConfiguration());
             summary.ConfigurationRevision = configuration.ConfigurationRevision;
-            DescribeGenerationState(summary, configuration.Installation);
+            GenerationPolicy.DescribeGenerationState(summary, configuration.Installation);
             record = CreateRunRecord(summary, "Preview", itemId.ToString("N"), configuration: configuration);
             await PublishHistoryAsync(record).ConfigureAwait(false);
-            if (configuration.IsEnabled && configuration.Installation?.Origin != InstallationOrigin.Uncertain)
+            if (configuration.IsEnabled)
             {
-                await CaptureGenerationBaselineAsync(configuration,
+                await _generation.CaptureAsync(configuration,
                     new MetaTaggerRunBudget(configuration, summary.LastRunUtc!.Value),
                     summary, cancellationToken).ConfigureAwait(false);
             }
@@ -117,7 +117,7 @@ public sealed partial class MetaTaggerRunner
             onStarted?.Invoke();
             var savedConfiguration = _host.GetConfiguration();
             summary.ConfigurationRevision = savedConfiguration.ConfigurationRevision;
-            DescribeGenerationState(summary, savedConfiguration.Installation);
+            GenerationPolicy.DescribeGenerationState(summary, savedConfiguration.Installation);
             summary.ItemsRemaining = 1;
             record = CreateRunRecord(summary, "Apply", itemId.ToString("N"), configuration: CloneConfiguration(savedConfiguration));
             await PublishHistoryAsync(record).ConfigureAwait(false);
@@ -129,20 +129,16 @@ public sealed partial class MetaTaggerRunner
                 throw new InvalidOperationException(plan.Inspection.Reason ?? "This item cannot be updated.");
             }
             var configuration = plan.Configuration!;
-            if (configuration.Installation?.Generation?.BaselineComplete == true && !plan.BaselineVerified)
-            {
-                MarkBaselineUnavailable(summary);
-                return summary;
-            }
+            if (!plan.Eligibility!.CanCaptureOrUseBaseline(summary)) { return summary; }
             var started = summary.LastRunUtc!.Value;
             var budget = new MetaTaggerRunBudget(configuration, started);
             if (budget.ShouldStopBeforeItem(summary, _clock.UtcNow, out var reason))
             {
-                MarkBudgetLimitReached(summary, reason, 1);
+                MetaTaggerRunBudget.MarkBudgetLimitReached(summary, reason, 1);
                 return summary;
             }
             // Optional checking must not change when later additions become eligible.
-            await CaptureGenerationBaselineAsync(configuration, budget, summary, cancellationToken).ConfigureAwait(false);
+            await _generation.CaptureAsync(configuration, budget, summary, cancellationToken).ConfigureAwait(false);
             if (summary.BudgetLimitReached)
             {
                 summary.ItemsRemaining = 1;
@@ -156,12 +152,13 @@ public sealed partial class MetaTaggerRunner
                 record.ItemTypes = GetIncludedItemTypes(preparedConfiguration).Select(type => type.ToString()).ToArray();
                 record.RecordedRules = MetaTaggerRecordedRules.Capture(preparedConfiguration);
             }
-            if (summary.BudgetLimitReached || summary.Outcome == BaselineUnavailableOutcome) { return summary; }
+            if (summary.BudgetLimitReached || summary.Outcome == GenerationPolicy.BaselineUnavailableOutcome) { return summary; }
             if (preparation.Work is null)
             {
                 throw new InvalidOperationException(inspection.Reason ?? "This item cannot be updated.");
             }
-            AuthorizeGenerationScope(preparation.Configuration!, [], inspection.ItemId, summary, cancellationToken);
+            if (!_generation.GrantItem(preparation.Configuration!, preparation.Work.Plan.Eligibility!,
+                inspection.ItemId, summary, cancellationToken)) { return summary; }
             inspection.GenerationEligibility = GenerationItemEligibility.Eligible.ToString();
             execution = await _itemExecution.ExecuteAsync(preparation.Work, cancellationToken).ConfigureAwait(false);
             record.AddItem(execution.Detail!);

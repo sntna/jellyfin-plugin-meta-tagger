@@ -36,6 +36,13 @@ public sealed class MetaTaggerRunBudget
         return false;
     }
 
+    internal static void MarkBudgetLimitReached(MetaTaggerRunSummary summary, string reason, int itemsRemaining)
+    {
+        summary.BudgetLimitReached = true;
+        summary.BudgetLimitReason = reason;
+        summary.ItemsRemaining = Math.Max(0, itemsRemaining);
+    }
+
     public bool CanWrite(MetaTaggerRunSummary summary, out string reason)
     {
         ArgumentNullException.ThrowIfNull(summary);

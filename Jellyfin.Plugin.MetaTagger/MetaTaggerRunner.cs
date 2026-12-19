@@ -14,6 +14,7 @@ namespace Jellyfin.Plugin.MetaTagger;
 public sealed partial class MetaTaggerRunner
 {
     private readonly IMetaTaggerHost _host;
+    private readonly GenerationPolicy _generation;
     private readonly ItemEvaluation _itemEvaluation;
     private readonly ItemExecution _itemExecution;
     private readonly IMetaTaggerStateStore _stateStore;
@@ -51,6 +52,7 @@ public sealed partial class MetaTaggerRunner
         IMetaTaggerClock clock)
     {
         _host = host;
+        _generation = new GenerationPolicy(stateStore, host.SaveGenerationState, () => host.GetItems(SupportedGenerationTypes), clock);
         _itemEvaluation = new ItemEvaluation(host, metadataProjectionService, processor, stateStore, logger, clock);
         _itemExecution = new ItemExecution(host, processor, stateStore, clock, logger, _itemEvaluation);
         _stateStore = stateStore;
@@ -278,7 +280,7 @@ public sealed partial class MetaTaggerRunner
             RunMode = options.ClearGeneratedTags ? "ClearGeneratedTags" : options.RunMode.ToString(),
             PreviewOnly = options.PreviewOnly
         };
-        if (!options.ClearGeneratedTags) { DescribeGenerationState(summary, configuration.Installation); }
+        if (!options.ClearGeneratedTags) { GenerationPolicy.DescribeGenerationState(summary, configuration.Installation); }
 
         var record = CreateRunRecord(summary,
             options.ClearGeneratedTags ? (options.PreviewOnly ? "Cleanup preview" : "Cleanup apply") : (options.PreviewOnly ? "Preview" : "Apply"),
@@ -330,36 +332,17 @@ public sealed partial class MetaTaggerRunner
                 if (ledgerPreparation.ForcePreviewOnly) { summary.Outcome = "Preview fallback"; }
             }
 
-            if (!options.ClearGeneratedTags && !uncertainInstallation)
+            var source = invocation switch
             {
-                await CaptureGenerationBaselineAsync(configuration, budget, summary, cancellationToken).ConfigureAwait(false);
-                if (summary.BudgetLimitReached) { return summary; }
-            }
+                RunInvocation.PostScan => GenerationSource.PostScan,
+                RunInvocation.ApplyTask => GenerationSource.ApplyTask,
+                _ => GenerationSource.Configured
+            };
+            var generation = await _generation.PrepareLibraryAsync(configuration, options,
+                invocation is RunInvocation.ExplicitOptions or RunInvocation.ApplyTask, source,
+                budget, summary, cancellationToken).ConfigureAwait(false);
+            if (generation is null) { return summary; }
 
-            var skipsGeneration = options.ClearGeneratedTags || options.RunMode == MetadataTagRunMode.RebuildTrackingLedger;
-            string[]? baselineItemIds = skipsGeneration
-                ? []
-                : await LoadBaselineItemIdsAsync(_stateStore, configuration.Installation?.Generation, cancellationToken)
-                    .ConfigureAwait(false);
-            var authorizeBackfill = !uncertainInstallation && IsBulkBackfillInvocation(options, invocation);
-            if (authorizeBackfill)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (!HasVerifiedBaseline(configuration.Installation, baselineItemIds))
-                {
-                    MarkBaselineUnavailable(summary);
-                    return summary;
-                }
-                if (budget.ShouldStopBeforeItem(summary, _clock.UtcNow, out var reason))
-                {
-                    MarkBudgetLimitReached(summary, reason, 0);
-                    return summary;
-                }
-            }
-
-            // The summary described the recorded baseline before its item IDs were read, so a
-            // baseline this run cannot verify is still reported as one it can act on.
-            if (!skipsGeneration && baselineItemIds is null) { DescribeUnverifiableBaseline(summary); }
             // Limit the Jellyfin query without changing the saved cleanup cursor's profile.
             var items = _host.GetItems(options.ClearGeneratedTags ? SupportedGenerationTypes : includedItemTypes);
             var scopedItems = options.CleanupItemId is { } cleanupItemId
@@ -378,12 +361,8 @@ public sealed partial class MetaTaggerRunner
 
             var itemsById = ItemsById(scopedItems);
             var scopedItemIds = itemsById.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var itemTypesToAuthorize = authorizeBackfill ? includedItemTypes.Select(type => type.ToString()).ToArray() : [];
-            var authorizedItemTypes = configuration.Installation?.Generation?.AuthorizedItemTypes ?? [];
-            var addsBackfillAuthorization = itemTypesToAuthorize.Except(authorizedItemTypes, StringComparer.Ordinal).Any();
-            // Use the effective scope so a successful grant can resume this cursor later.
-            var runProfileKey = CreateRunProfileKey(configuration, options, includedItemTypes, invocation,
-                addsBackfillAuthorization ? authorizedItemTypes.Union(itemTypesToAuthorize, StringComparer.Ordinal) : authorizedItemTypes);
+            var runProfileKey = CreateRunProfileKey(configuration, options, includedItemTypes, generation);
+            var cursorChanged = false;
             if (options.ApprovedCleanupChanges is not null)
             {
                 // A fresh approval covers its entire preview, even after an earlier cleanup stopped.
@@ -392,7 +371,7 @@ public sealed partial class MetaTaggerRunner
 
             // A retry must capture the current library if an earlier attempt saved a cursor
             // but failed before publishing its new authorization.
-            if (addsBackfillAuthorization || !state.RunCursors.TryGetValue(runProfileKey, out var cursor))
+            if (generation.RestartCycle || !state.RunCursors.TryGetValue(runProfileKey, out var cursor))
             {
                 cursor = new MetaTaggerRunCursor
                 {
@@ -401,25 +380,17 @@ public sealed partial class MetaTaggerRunner
                         .ToArray()
                 };
                 state.RunCursors[runProfileKey] = cursor;
-                if (!ledgerUnreadable) { await _stateStore.SaveAsync(state, cancellationToken).ConfigureAwait(false); }
+                cursorChanged = !ledgerUnreadable;
             }
             else if (cursor!.PendingItemIds.Skip(cursor.NextIndex).Any(id => !scopedItemIds.Contains(id)))
             {
                 cursor.PendingItemIds = cursor.PendingItemIds.Skip(cursor.NextIndex).Where(scopedItemIds.Contains).ToArray();
                 cursor.NextIndex = 0;
-                if (!ledgerUnreadable && !options.PreviewOnly)
-                {
-                    // A checkpoint advances a persisted queue. Publish a changed queue before any writes.
-                    await _stateStore.SaveAsync(state, cancellationToken).ConfigureAwait(false);
-                }
+                cursorChanged = !ledgerUnreadable && !options.PreviewOnly;
             }
 
-            if (authorizeBackfill)
-            {
-                AuthorizeGenerationScope(configuration, itemTypesToAuthorize, null, summary, cancellationToken);
-            }
-            var generationSnapshot = skipsGeneration
-                ? null : new GenerationEligibilitySnapshot(configuration.Installation, invocation, baselineItemIds);
+            var generationSnapshot = await generation.StartAsync(cursorChanged,
+                () => _stateStore.SaveAsync(state, cancellationToken), cancellationToken).ConfigureAwait(false);
             activeCursor = cursor;
             var startingIndex = cursor!.NextIndex;
             var cycleSize = ItemsRemaining(cursor);
@@ -431,7 +402,7 @@ public sealed partial class MetaTaggerRunner
                 cancellationToken.ThrowIfCancellationRequested();
                 if (budget.ShouldStopBeforeItem(summary, _clock.UtcNow, out var budgetReason))
                 {
-                    MarkBudgetLimitReached(summary, budgetReason, ItemsRemaining(cursor));
+                    MetaTaggerRunBudget.MarkBudgetLimitReached(summary, budgetReason, ItemsRemaining(cursor));
                     break;
                 }
 
@@ -589,8 +560,7 @@ public sealed partial class MetaTaggerRunner
         PluginConfiguration configuration,
         MetaTaggerRunOptions options,
         IEnumerable<BaseItemKind> includedItemTypes,
-        RunInvocation invocation,
-        IEnumerable<string> authorizedItemTypes)
+        GenerationPolicy.LibraryPlan generation)
     {
         var canonical = new StringBuilder();
         AppendProfileValue(canonical, "1");
@@ -602,12 +572,9 @@ public sealed partial class MetaTaggerRunner
         AppendProfileValue(canonical, options.Force ? "1" : "0");
         if (!options.ClearGeneratedTags)
         {
-            // Single-item authorizations also advance the revision; they must not restart a library cycle.
-            var generation = configuration.Installation?.Generation;
-            AppendProfileValue(canonical, generation?.BaselineComplete == true ? "1" : "0");
-            AppendProfileValue(canonical, string.Join(',', authorizedItemTypes.Order(StringComparer.Ordinal)));
-            AppendProfileValue(canonical, invocation == RunInvocation.PostScan ? "post-scan"
-                : IsBulkBackfillInvocation(options, invocation) ? "backfill" : "automatic");
+            AppendProfileValue(canonical, generation.BaselineProfile);
+            AppendProfileValue(canonical, generation.AuthorizedTypes);
+            AppendProfileValue(canonical, generation.Mode);
         }
         if (options.ClearGeneratedTags)
         {
@@ -779,13 +746,6 @@ public sealed partial class MetaTaggerRunner
             && options.RunMode is MetadataTagRunMode.FullScan or MetadataTagRunMode.RebuildTrackingLedger;
     }
 
-    private static void MarkBudgetLimitReached(MetaTaggerRunSummary summary, string reason, int itemsRemaining)
-    {
-        summary.BudgetLimitReached = true;
-        summary.BudgetLimitReason = reason;
-        summary.ItemsRemaining = Math.Max(0, itemsRemaining);
-    }
-
     private static MetaTaggerPreviewChange CreatePreviewChange(BaseItem item, TagMergeResult merge, GenerationItemEligibility? eligibility)
     {
         return new MetaTaggerPreviewChange
@@ -807,31 +767,7 @@ public sealed partial class MetaTaggerRunner
     }
 
     private static BaseItemKind[] GetIncludedItemTypes(PluginConfiguration configuration)
-    {
-        var itemTypes = new List<BaseItemKind>();
-
-        if (configuration.IncludeMovies)
-        {
-            itemTypes.Add(BaseItemKind.Movie);
-        }
-
-        if (configuration.IncludeSeries)
-        {
-            itemTypes.Add(BaseItemKind.Series);
-        }
-
-        if (configuration.IncludeEpisodes)
-        {
-            itemTypes.Add(BaseItemKind.Episode);
-        }
-
-        if (configuration.IncludeVideos)
-        {
-            itemTypes.Add(BaseItemKind.Video);
-        }
-
-        return itemTypes.ToArray();
-    }
+        => GenerationPolicy.GetIncludedItemTypes(configuration);
 
     private enum RunInvocation
     {
