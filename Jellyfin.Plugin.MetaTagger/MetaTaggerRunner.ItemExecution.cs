@@ -24,7 +24,7 @@ public sealed partial class MetaTaggerRunner
         string ProfileKey,
         List<MetaTaggerStateItem> PendingRecords,
         MetaTaggerRunOptions Options,
-        GenerationEligibilitySnapshot? Eligibility,
+        GenerationPolicy.Snapshot? Eligibility,
         MetaTaggerRunBudget Budget,
         DateTimeOffset Started,
         MetaTaggerRunSummary Summary);
@@ -62,16 +62,15 @@ public sealed partial class MetaTaggerRunner
             cancellationToken.ThrowIfCancellationRequested();
             if (budget.ShouldStopBeforeItem(new MetaTaggerRunSummary(), clock.UtcNow, out var reason))
             {
-                MarkBudgetLimitReached(summary, reason, 1);
+                MetaTaggerRunBudget.MarkBudgetLimitReached(summary, reason, 1);
                 return new(initial.Inspection, initial.Configuration, null);
             }
 
             var plan = await evaluation.PlanAsync(initial.Inspection.ItemId, null, forApply: true, cancellationToken).ConfigureAwait(false);
             if (plan.Result is null) { return new(plan.Inspection, null, null); }
             var configuration = plan.Configuration!;
-            if (!plan.BaselineVerified)
+            if (!plan.Eligibility!.RequireBaseline(summary))
             {
-                MarkBaselineUnavailable(summary);
                 return new(plan.Inspection, configuration, null);
             }
             budget = new MetaTaggerRunBudget(configuration, summary.LastRunUtc.Value);
@@ -85,7 +84,7 @@ public sealed partial class MetaTaggerRunner
             if (budget.ShouldStopBeforeItem(new MetaTaggerRunSummary(), clock.UtcNow, out reason)
                 || (result.ShouldWriteTags && !budget.CanWrite(summary, out reason)))
             {
-                MarkBudgetLimitReached(summary, reason, 1);
+                MetaTaggerRunBudget.MarkBudgetLimitReached(summary, reason, 1);
                 return new(plan.Inspection, configuration, null);
             }
             return new(plan.Inspection, configuration, new ItemWork.PreparedSingleItem(plan, result, budget, summary));
@@ -174,9 +173,10 @@ public sealed partial class MetaTaggerRunner
                         summary.ItemsSkippedManual++;
                         return Complete("Protected", "Skipped because this item has a manual skip tag or its older lock alias.");
                     }
-                    if (!options.ClearGeneratedTags && options.RunMode != MetadataTagRunMode.RebuildTrackingLedger)
+                    if (library!.Context.Eligibility is { } snapshot)
                     {
-                        eligibility = library!.Context.Eligibility!.Decide(item, state.Items);
+                        state.Items.TryGetValue(cursor!.PendingItemIds[cursor.NextIndex], out var entry);
+                        eligibility = snapshot.Decide(item, entry);
                         if (!options.PreviewOnly && eligibility != GenerationItemEligibility.Eligible)
                         {
                             if (eligibility == GenerationItemEligibility.BackfillRequired) { summary.ItemsSkippedBaseline++; }
@@ -233,7 +233,7 @@ public sealed partial class MetaTaggerRunner
                     && (budget.ShouldStopBeforeItem(new MetaTaggerRunSummary(), clock.UtcNow, out var reason)
                         || (result.ShouldWriteTags && !budget.CanWrite(summary, out reason))))
                 {
-                    MarkBudgetLimitReached(summary, reason, cursor is null ? 1 : ItemsRemaining(cursor));
+                    MetaTaggerRunBudget.MarkBudgetLimitReached(summary, reason, cursor is null ? 1 : ItemsRemaining(cursor));
                     return new(ItemExecutionStatus.Deferred, Describe("Not applied", "Item update or time limit reached."));
                 }
 

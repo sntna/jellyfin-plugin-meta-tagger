@@ -66,17 +66,16 @@ public sealed partial class MetaTaggerRunner
                 state = new MetaTaggerState();
                 lookup.CopyItemTo(item.Id, state);
             }
-            var baselineItemIds = await LoadBaselineItemIdsAsync(
-                _stateStore, configuration.Installation?.Generation, cancellationToken).ConfigureAwait(false);
-            inspection.GenerationEligibility = new GenerationEligibilitySnapshot(
-                configuration.Installation, RunInvocation.ConfiguredDefault, baselineItemIds)
-                .Decide(item, state.Items).ToString();
+            var eligibility = await GenerationPolicy.LoadAsync(_stateStore, configuration.Installation, cancellationToken)
+                .ConfigureAwait(false);
+            state.Items.TryGetValue(item.Id.ToString("N"), out var owned);
+            inspection.GenerationEligibility = eligibility.Decide(item, owned).ToString();
             if (configuration.Installation?.Origin == InstallationOrigin.Uncertain)
             {
                 return Unavailable("InstallationUnavailable", "The saved installation policy is unavailable. Restore the plugin configuration before applying tags.");
             }
             if (!configuration.IsEnabled) { return Unavailable("Disabled", "Tagging is off in these settings. Select Turn on Meta Tagger to generate tags.", SourceExplanationStatus.Disabled); }
-            if (!GetIncludedItemTypes(configuration).Any(type => type.ToString() == GenerationItemType(item)))
+            if (!GetIncludedItemTypes(configuration).Any(type => type.ToString() == GenerationPolicy.GenerationItemType(item)))
             {
                 return Unavailable("OutOfScope", "This item type is not selected in these settings. Select it under Item types to include it.", SourceExplanationStatus.ExcludedItemType);
             }
@@ -104,7 +103,6 @@ public sealed partial class MetaTaggerRunner
             }
             var result = _processor.Process(input, configuration, state, new MetaTaggerRunOptions { Force = true }, _clock.UtcNow);
             var merge = result.Merge;
-            state.Items.TryGetValue(input.ItemId, out var owned);
             inspection.MissingRecordedTags = (owned?.LastAppliedTags ?? [])
                 .Except(input.ExistingTags, StringComparer.OrdinalIgnoreCase).ToArray();
             inspection.MissingTagsWithSourceOff = inspection.MissingRecordedTags.Where(tag =>
@@ -135,8 +133,7 @@ public sealed partial class MetaTaggerRunner
             inspection.PreservedTags = retained.Where(tag => !TagFormat.IsManual(tag, configuration)
                 && !inspection.OwnedTags.Contains(tag, StringComparer.OrdinalIgnoreCase)).ToArray();
             inspection.Status = merge.HasChangesToApply || merge.PreviewRemovedTags.Count > 0 ? "Changes" : "Up to date";
-            return new ItemPlan(inspection, item, configuration, state, result, input, expectedTags,
-                HasVerifiedBaseline(configuration.Installation, baselineItemIds));
+            return new ItemPlan(inspection, item, configuration, state, result, input, expectedTags, eligibility);
         }
 
         internal MetadataTagInput ProjectMetadata(BaseItem item, PluginConfiguration configuration, MetaTaggerState state,
@@ -163,7 +160,7 @@ public sealed partial class MetaTaggerRunner
 
     private sealed record ItemPlan(MetaTaggerItemInspection Inspection, MediaBrowser.Controller.Entities.BaseItem? Item,
         PluginConfiguration? Configuration, MetaTaggerState? State, MetadataTagProcessResult? Result, MetadataTagInput? Input,
-        System.Collections.Immutable.ImmutableArray<string> ExpectedTags, bool BaselineVerified = false);
+        System.Collections.Immutable.ImmutableArray<string> ExpectedTags, GenerationPolicy.Snapshot? Eligibility = null);
 
     private sealed class MediaStreamLookupException(Exception innerException)
         : IOException("Jellyfin media-stream lookup failed.", innerException);
