@@ -204,7 +204,7 @@ internal sealed class JellyfinMetaTaggerHost : IMetaTaggerHost
             TotalCount = result.TotalRecordCount,
             Items = result.Items.Select(item => new MetaTaggerBrowserItem
             {
-                ItemId = item.Id, Name = item.Name, ItemType = item.GetType().Name,
+                ItemId = item.Id, Name = item.Name, ItemType = item.GetType().Name, Path = item.Path,
                 Year = item.ProductionYear, HasPrimaryImage = item.HasImage(ImageType.Primary),
                 ArtworkItemIds = MetaTaggerBrowserItem.GetArtworkItemIds(item)
             }).ToArray()

@@ -76,17 +76,30 @@ public sealed partial class MetaTaggerRunner
             return [];
         }
 
-        return _host.GetItems([])
-            .Where(item => item.Name?.Contains(term, StringComparison.OrdinalIgnoreCase) == true
-                || item.Id.ToString("N").Equals(term.Replace("-", string.Empty, StringComparison.Ordinal), StringComparison.OrdinalIgnoreCase))
+        if (Guid.TryParseExact(term, "N", out var id) || Guid.TryParseExact(term, "D", out id))
+        {
+            var item = _host.GetItem(id);
+            if (item is null || !SupportedGenerationTypes.Any(type => type.ToString() == item.GetType().Name))
+            {
+                return [];
+            }
+
+            return [new MetaTaggerCleanupItem
+            {
+                ItemId = item.Id, Name = item.Name, ItemType = item.GetType().Name, Path = item.Path
+            }];
+        }
+
+        const int limit = 50;
+        return _host.BrowseItems(term, null, 0, limit).Items
             .OrderBy(item => item.Name, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(item => item.Id)
-            .Take(50)
+            .ThenBy(item => item.ItemId)
+            .Take(limit)
             .Select(item => new MetaTaggerCleanupItem
             {
-                ItemId = item.Id,
+                ItemId = item.ItemId,
                 Name = item.Name,
-                ItemType = item.GetType().Name,
+                ItemType = item.ItemType,
                 Path = item.Path
             })
             .ToArray();
@@ -347,7 +360,8 @@ public sealed partial class MetaTaggerRunner
             // The summary described the recorded baseline before its item IDs were read, so a
             // baseline this run cannot verify is still reported as one it can act on.
             if (!skipsGeneration && baselineItemIds is null) { DescribeUnverifiableBaseline(summary); }
-            var items = _host.GetItems(includedItemTypes);
+            // Limit the Jellyfin query without changing the saved cleanup cursor's profile.
+            var items = _host.GetItems(options.ClearGeneratedTags ? SupportedGenerationTypes : includedItemTypes);
             var scopedItems = options.CleanupItemId is { } cleanupItemId
                 ? items.Where(item => item.Id == cleanupItemId)
                 : items;
