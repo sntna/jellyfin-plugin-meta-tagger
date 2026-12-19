@@ -170,31 +170,13 @@ public sealed partial class MetaTaggerRunner
         return (configuration.RunAfterLibraryScan, Math.Max(0, configuration.MinimumMinutesBetweenAutoRuns));
     }
 
-    internal async Task<MetaTaggerRunSummary> RunLibraryAsync(
-        RunRequest request, IProgress<double> progress, CancellationToken cancellationToken)
-    {
-        if (request.SingleItem || request.ClearGeneratedTags)
-        {
-            throw new ArgumentException("Use the item or tag removal entry point.", nameof(request));
-        }
-        await _runGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            _pendingCleanup = null;
-            return await RunCoordinatedAsync(progress, cancellationToken, request).ConfigureAwait(false);
-        }
-        finally
-        {
-            _runGate.Release();
-        }
-    }
-
     private async Task<MetaTaggerRunSummary> RunCoordinatedAsync(
         IProgress<double> progress,
         CancellationToken cancellationToken,
         RunRequest request,
         List<MetaTaggerPreviewChange>? capturedChanges = null,
-        List<string>? missingRecordedTags = null)
+        List<string>? missingRecordedTags = null,
+        MetaTaggerRunSummary? summary = null)
     {
         var started = _clock.UtcNow;
         var stopwatch = Stopwatch.StartNew();
@@ -210,14 +192,12 @@ public sealed partial class MetaTaggerRunner
         var budget = new MetaTaggerRunBudget(configuration, started);
         var previewChanges = new List<MetaTaggerPreviewChange>();
 
-        var summary = new MetaTaggerRunSummary
-        {
-            ConfigurationRevision = configuration.ConfigurationRevision,
-            LastRunUtc = started,
-            Invocation = request.Invocation,
-            RunMode = request.ClearGeneratedTags ? "ClearGeneratedTags" : requested.Mode.ToString(),
-            PreviewOnly = requested.PreviewOnly
-        };
+        summary ??= new MetaTaggerRunSummary();
+        summary.ConfigurationRevision = configuration.ConfigurationRevision;
+        summary.LastRunUtc = started;
+        summary.Invocation = request.Invocation;
+        summary.RunMode = request.ClearGeneratedTags ? "ClearGeneratedTags" : requested.Mode.ToString();
+        summary.PreviewOnly = requested.PreviewOnly;
         if (!request.ClearGeneratedTags) { GenerationPolicy.DescribeGenerationState(summary, configuration.Installation); }
 
         var record = CreateRunRecord(summary,

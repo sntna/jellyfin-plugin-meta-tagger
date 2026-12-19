@@ -93,8 +93,8 @@ function dashboard() {
     };
     const timers = new Map();
     let nextTimer = 0;
-    function request(kind, body) {
-        return new Promise((resolve, reject) => requests.push({ kind, body: structuredClone(body), resolve, reject }));
+    function request(kind, body, method) {
+        return new Promise((resolve, reject) => requests.push({ kind, method, body: structuredClone(body), resolve, reject }));
     }
     vm.runInNewContext(script, {
         setTimeout(callback) { timers.set(++nextTimer, callback); return nextTimer; },
@@ -118,7 +118,7 @@ function dashboard() {
             getUrl(path, params) { return path + (params ? "?" + new URLSearchParams(params) : ""); },
             getJSON(path) { return request(path); },
             ajax(options) {
-                return request(options.url, options.data ? JSON.parse(options.data) : undefined).then(value =>
+                return request(options.url, options.data ? JSON.parse(options.data) : undefined, options.type).then(value =>
                     options.dataType === 'json' && value === undefined ? JSON.parse('') : value);
             },
             getPluginConfiguration() { return request('load-settings'); },
@@ -167,7 +167,7 @@ function dashboard() {
         sent(kind) { return requests.filter(request => request.kind === kind || request.kind.startsWith(kind + "?")); },
         async open(configuration = {}) {
             await this.event('MetaTaggerConfigPage', 'pageshow');
-            await this.respond('MetaTagger/ItemRuns/Current', null);
+            await this.respond('MetaTagger/RunHandles/Current', null);
             await this.respond('load-settings', {
                 GeneratedTagPrefix: 'meta', ManualTagPrefix: 'manual', TagSeparator: ':',
                 IsEnabled: true, ConfigurationRevision: 'revision', IncludeMovies: true, PreviewOnly: true, DefaultRunMode: 'Incremental', StaleTagMode: 'Keep', ...configuration
@@ -302,7 +302,7 @@ async function confirmCleanup(page) {
 }
 
 // Shared ordering only. Each view still supplies its public actions, response
-// fixtures, and visible-state checks. Writes and task polling stay specialized.
+// fixtures, and visible-state checks. Writes and run polling stay specialized.
 async function exerciseObsoleteRead(view, { transition, outcome, arrival }) {
     const old = view.request();
     if (transition === 'replacement') await view.replace();
@@ -347,7 +347,7 @@ async function exerciseObsoleteRead(view, { transition, outcome, arrival }) {
 }
 
 function assertNoReadWrites(page) {
-    for (const kind of ['save-settings', 'MetaTagger/Cleanup/Apply', 'MetaTagger/Items/movie/ApplyRuns', 'ScheduledTasks/Running/apply']) {
+    for (const kind of ['save-settings', 'MetaTagger/Cleanup/Apply', 'MetaTagger/RunHandles/Items/movie/Apply', 'MetaTagger/RunHandles/Apply']) {
         assert.equal(page.sent(kind).length, 0, kind + ' should not be sent by a read retry');
     }
     assert.equal(page.element('ConfirmCleanup').checked, false);
@@ -622,28 +622,24 @@ test('item search uses its library and page, discards stale results, and starts 
     assert.match(page.request('MetaTagger/Items').kind, /startIndex=25/);
 });
 
+const checking = { runId: 'check', state: 'Running', previewOnly: true };
+const checked = { runId: 'check', state: 'Completed', summary: { outcome: 'Completed', previewOnly: true } };
+const applying = { runId: 'saved', state: 'Running' };
+const applied = { runId: 'saved', state: 'Completed', summary: { outcome: 'Completed', writesApplied: 1 } };
+
 for (const previewOnly of [true, false]) {
-    test(`Check changes first always starts only the preview task when scheduled preview is ${previewOnly}`, async () => {
+    test(`Check changes first always starts only a Preview when scheduled preview is ${previewOnly}`, async () => {
         const page = await readyDashboard({ PreviewOnly: previewOnly });
         await page.click('RunPreviewButton');
         await page.click('RunPreviewButton');
-        await page.respond('load-settings', { ConfigurationRevision: 'revision' });
-        await page.respond('ScheduledTasks', [
-            { Id: 'apply-task', Key: 'MetaTaggerApplyTags', State: 'Idle' },
-            { Id: 'default-task', Key: 'MetaTaggerGenerateTags', State: 'Idle' },
-            { Id: 'preview-task', Key: 'MetaTaggerPreviewTags', State: 'Idle' }
-        ]);
-        assert.equal(page.sent('ScheduledTasks/Running/preview-task').length, 1);
-        assert.equal(page.sent('ScheduledTasks/Running/apply-task').length, 0);
-        assert.equal(page.sent('ScheduledTasks/Running/default-task').length, 0);
+        assert.equal(page.sent('MetaTagger/RunHandles/Preview').length, 1);
+        assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 0);
         assert.equal(page.sent('save-settings').length, 0);
-        await page.respond('ScheduledTasks/Running/preview-task', undefined);
+        await page.respond('MetaTagger/RunHandles/Preview', checking);
         await page.tick();
-        await page.respond('ScheduledTasks/preview-task', { State: 'Idle', LastExecutionResult: {
-            StartTimeUtc: '2026-09-13T12:00:00Z', EndTimeUtc: '2026-09-13T12:00:02Z', Status: 'Completed'
-        } });
+        await page.respond('MetaTagger/RunHandles/check', checked);
         await page.respond('MetaTagger/Preview', { status: 'NoChanges', changes: [], summary: {
-            invocation: 'MetaTaggerPreviewTags', configurationRevision: 'revision', previewOnly: true, lastRunUtc: '2026-09-13T12:00:01Z', itemsScanned: 5
+            runId: 'check', invocation: 'Dashboard', configurationRevision: 'revision', previewOnly: true, lastRunUtc: '2026-09-13T12:00:01Z', itemsScanned: 5
         } });
         assert.equal(page.element('PanelReview').hidden, false);
         assert.match(page.element('TaskFeedback').textContent, /Completed/);
@@ -667,11 +663,11 @@ test('item Apply submits no approval and prevents duplicate starts', async () =>
     assert.equal(page.element('ApplyItemButton').disabled, false);
     await page.click('ApplyItemButton');
     await page.click('ApplyItemButton');
-    assert.equal(page.sent('MetaTagger/Items/movie/ApplyRuns').length, 1);
-    assert.deepEqual(page.sent('MetaTagger/Items/movie/ApplyRuns')[0].body, {});
-    await page.respond('MetaTagger/Items/movie/ApplyRuns', { runId: 'item-run', itemId: 'movie', state: 'Queued' });
+    assert.equal(page.sent('MetaTagger/RunHandles/Items/movie/Apply').length, 1);
+    assert.deepEqual(page.sent('MetaTagger/RunHandles/Items/movie/Apply')[0].body, {});
+    await page.respond('MetaTagger/RunHandles/Items/movie/Apply', { runId: 'item-run', itemId: 'movie', state: 'Queued' });
     await page.tick();
-    await page.respond('MetaTagger/ItemRuns/item-run', { runId: 'item-run', itemId: 'movie', state: 'Completed', summary: { outcome: 'Completed', writesApplied: 1 } });
+    await page.respond('MetaTagger/RunHandles/item-run', { runId: 'item-run', itemId: 'movie', state: 'Completed', summary: { outcome: 'Completed', writesApplied: 1 } });
     await page.click('PreviewItemButton');
     assert.equal(page.element('ApplyItemButton').disabled, false);
     await page.respond('MetaTagger/Items/movie/Preview', { name: 'Dune', status: 'Up to date', ownedTags: ['meta:genre:science-fiction'] });
@@ -792,32 +788,28 @@ test('preview counts include an item with only stale tags kept for review withou
     assert.match(page.element('PreviewFeedback').textContent, /1 outdated tag to keep. No tags were changed/);
 });
 
-test('settings edits during an outstanding task poll still show task completion without reviving stale results', async () => {
+test('settings edits during an outstanding run poll still show completion without reviving stale results', async () => {
     const page = await readyDashboard();
     await page.click('RunPreviewButton');
-    await page.respond('load-settings', { ConfigurationRevision: 'revision' });
-    await page.respond('ScheduledTasks', [{ Id: 'task', Key: 'MetaTaggerPreviewTags', State: 'Running' }]);
-    const pending = page.request('ScheduledTasks/task');
+    await page.respond('MetaTagger/RunHandles/Preview', checking);
+    await page.tick();
+    const pending = page.request('MetaTagger/RunHandles/check');
     await page.edit('EnableGenres', false);
-    pending.resolve({ State: 'Idle', LastExecutionResult: { StartTimeUtc: '2026-09-13T12:00:00Z', EndTimeUtc: '2026-09-13T12:00:02Z', Status: 'Completed' } });
+    pending.resolve(checked);
     await page.event('EnableGenres', 'blur');
     assert.match(page.element('TaskFeedback').textContent, /later edits remain unsaved/);
     assert.equal(page.element('StopPreviewButton').disabled, true);
     assert.equal(page.element('PanelReview').hidden, false);
 });
 
-test('editing settings after dispatching a task launch still starts lifecycle polling', async () => {
+test('editing settings after dispatching a run launch still starts lifecycle polling', async () => {
     const page = await readyDashboard();
     await page.click('RunPreviewButton');
-    await page.respond('load-settings', { ConfigurationRevision: 'revision' });
-    await page.respond('ScheduledTasks', [{ Id: 'task', Key: 'MetaTaggerPreviewTags', State: 'Idle' }]);
     await page.edit('EnableGenres', false);
-    await page.respond('ScheduledTasks/Running/task', {});
+    await page.respond('MetaTagger/RunHandles/Preview', checking);
     await page.tick();
-    assert.equal(page.sent('ScheduledTasks/task').length, 1);
-    await page.respond('ScheduledTasks/task', { State: 'Idle', LastExecutionResult: {
-        StartTimeUtc: '2026-09-13T12:00:00Z', EndTimeUtc: '2026-09-13T12:00:02Z', Status: 'Completed'
-    } });
+    assert.equal(page.sent('MetaTagger/RunHandles/check').length, 1);
+    await page.respond('MetaTagger/RunHandles/check', checked);
     assert.match(page.element('TaskFeedback').textContent, /later edits remain unsaved/);
     assert.equal(page.element('StopPreviewButton').disabled, true);
 });
@@ -1110,8 +1102,8 @@ test('saved run action stays explicit and editing settings or opening Scheduled 
     assert.equal(page.element('OpenScheduledTasks').getAttribute('href'), '#/dashboard/tasks');
     await page.click('OpenScheduledTasks');
     assert.equal(page.sent('save-settings').length, 0);
-    assert.equal(page.sent('ScheduledTasks').length, 0);
-    assert.equal(page.sent('MetaTagger/Items/movie/ApplyRuns').length, 0);
+    assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 0);
+    assert.equal(page.sent('MetaTagger/RunHandles/Items/movie/Apply').length, 0);
     await page.edit('IsEnabled', false);
     await page.event('MetaTaggerConfigForm', 'submit');
     await page.respond('load-settings', {});
@@ -1347,7 +1339,7 @@ test('an explicit item check permits token-free Apply', async () => {
     await page.respond('MetaTagger/Items/movie/Preview', { token: 'fresh-review', addedTags: ['meta:genre:drama'] });
     assert.equal(page.element('ApplyItemButton').disabled, false);
     await page.click('ApplyItemButton');
-    assert.deepEqual(page.sent('MetaTagger/Items/movie/ApplyRuns')[0].body, {});
+    assert.deepEqual(page.sent('MetaTagger/RunHandles/Items/movie/Apply')[0].body, {});
 });
 
 test('selecting another item cannot display the previous explicit check', async () => {
@@ -1473,11 +1465,11 @@ test('Inspect groups missing recorded additions inline and refresh removes the e
     assert.match(details.children[0].textContent, /Previously recorded tags are missing.*Applying changes will add them again/);
     assert.equal((details.textContent.match(/Applying changes will add them again/g) || []).length, 1);
     assert.match(details.textContent, /Other tags to keep.*edited-drama/);
-    assert.equal(page.sent('MetaTagger/Items/movie/ApplyRuns').length, 0);
+    assert.equal(page.sent('MetaTagger/RunHandles/Items/movie/Apply').length, 0);
     await page.click('ApplyItemButton');
-    await page.respond('MetaTagger/Items/movie/ApplyRuns', { runId: 'item-run', itemId: 'movie', state: 'Queued' });
+    await page.respond('MetaTagger/RunHandles/Items/movie/Apply', { runId: 'item-run', itemId: 'movie', state: 'Queued' });
     await page.tick();
-    await page.respond('MetaTagger/ItemRuns/item-run', { runId: 'item-run', itemId: 'movie', state: 'Completed', summary: { outcome: 'Completed', writesApplied: 1 } });
+    await page.respond('MetaTagger/RunHandles/item-run', { runId: 'item-run', itemId: 'movie', state: 'Completed', summary: { outcome: 'Completed', writesApplied: 1 } });
     await page.click('PreviewItemButton');
     await page.respond('MetaTagger/Items/movie/Preview', { ownedTags: ['meta:genre:drama', 'meta:year:2024'] });
     assert.doesNotMatch(details.textContent, /missing|add them again/);
@@ -1933,15 +1925,13 @@ test('Earlier activity displays source explanations from the recorded run', asyn
         ] }
     ] });
     assert.match(feedItems(page, 'sources').textContent, /Audio languages.*series has no tracks.*Episode languages are not combined/);
-    assert.equal(page.sent('MetaTagger/Items/movie/Apply').length, 0);
+    assert.equal(page.sent('MetaTagger/RunHandles/Items/movie/Apply').length, 0);
 });
 test('direct library Apply starts once without a check or save', async () => {
     const page = await readyDashboard();
     await page.click('RunApplyButton');
     await page.click('RunApplyButton');
-    await page.respond('load-settings', { ConfigurationRevision: 'revision' });
-    await page.respond('ScheduledTasks', [{ key: 'MetaTaggerApplyTags', id: 'apply', state: 'Idle' }]);
-    assert.equal(page.sent('ScheduledTasks/Running/apply').length, 1);
+    assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 1);
     assert.equal(page.sent('save-settings').length, 0);
     assert.equal(page.sent('MetaTagger/Items/movie/Preview').length, 0);
 });
@@ -1953,13 +1943,11 @@ test('save and Apply submits its draft first and preserves later edits', async (
     await page.click('SaveApplyButton');
     await page.respond('load-settings', {});
     assert.equal(page.sent('save-settings')[0].body.GeneratedTagPrefix, 'submitted');
-    assert.equal(page.sent('ScheduledTasks').length, 0);
+    assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 0);
     await page.edit('GeneratedTagPrefix', 'later');
     await page.respond('save-settings', {});
     assert.equal(page.element('GeneratedTagPrefix').value, 'later');
-    await page.respond('load-settings', { ConfigurationRevision: 'saved' });
-    await page.respond('ScheduledTasks', [{ key: 'MetaTaggerApplyTags', id: 'apply', state: 'Idle' }]);
-    assert.equal(page.sent('ScheduledTasks/Running/apply').length, 1);
+    assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 1);
     assert.equal(page.sent('save-settings').length, 1);
 });
 
@@ -1971,7 +1959,7 @@ for (const invalidBudget of ['-1', '1.5']) {
         await page.click('SaveApplyButton');
         assert.equal(page.sent('load-settings').length, reads, 'invalid settings must not start a save');
         assert.equal(page.sent('save-settings').length, 0);
-        assert.equal(page.sent('ScheduledTasks').length, 0);
+        assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 0);
         assert.equal(page.element('MaxWritesPerRun').value, invalidBudget);
         assert.equal(page.element('CardLimitsBody').hidden, false);
         assert.equal(page.focused(), page.element('MaxWritesPerRun'));
@@ -1981,9 +1969,7 @@ for (const invalidBudget of ['-1', '1.5']) {
         await page.respond('load-settings', {});
         assert.equal(page.sent('save-settings')[0].body.MaxWritesPerRun, 25);
         await page.respond('save-settings', {});
-        await page.respond('load-settings', { ConfigurationRevision: 'saved' });
-        await page.respond('ScheduledTasks', [{ key: 'MetaTaggerApplyTags', id: 'apply', state: 'Idle' }]);
-        assert.equal(page.sent('ScheduledTasks/Running/apply').length, 1);
+        assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 1);
     });
 }
 
@@ -1992,7 +1978,7 @@ test('a failed save prevents save-and-Apply from launching generation', async ()
     await page.click('SaveApplyButton');
     await page.respond('load-settings', {});
     await page.fail('save-settings');
-    assert.equal(page.sent('ScheduledTasks').length, 0);
+    assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 0);
     assert.match(page.element('SettingsFeedback').textContent, /could not be saved/);
 });
 
@@ -2015,13 +2001,13 @@ test('direct item Apply needs no check and can cancel its queued run', async () 
     assert.equal(page.element('ApplyItemButton').disabled, false);
     await page.click('ApplyItemButton');
     await page.click('ApplyItemButton');
-    assert.equal(page.sent('MetaTagger/Items/movie/ApplyRuns').length, 1);
-    await page.respond('MetaTagger/Items/movie/ApplyRuns', { runId: 'queued', itemId: 'movie', state: 'Queued' });
+    assert.equal(page.sent('MetaTagger/RunHandles/Items/movie/Apply').length, 1);
+    await page.respond('MetaTagger/RunHandles/Items/movie/Apply', { runId: 'queued', itemId: 'movie', state: 'Queued' });
     assert.match(page.element('ItemRunFeedback').textContent, /Waiting for another run/);
     await page.click('StopItemButton');
-    await page.respond('MetaTagger/ItemRuns/queued', undefined);
+    await page.respond('MetaTagger/RunHandles/queued', undefined);
     await page.tick();
-    await page.respond('MetaTagger/ItemRuns/queued', { runId: 'queued', itemId: 'movie', state: 'Cancelled', summary: { outcome: 'Cancelled', writesApplied: 0 } });
+    await page.respond('MetaTagger/RunHandles/queued', { runId: 'queued', itemId: 'movie', state: 'Cancelled', summary: { outcome: 'Cancelled', writesApplied: 0 } });
     assert.match(page.element('ItemRunFeedback').textContent, /Stopped.*Items updated: 0/);
     assert.equal(page.element('StopItemButton').disabled, true);
     assert.equal(page.element('ApplyItemButton').disabled, false);
@@ -2034,11 +2020,11 @@ test('Apply ignores an obsolete check and keeps its lifecycle through draft edit
     const oldCheck = page.request('MetaTagger/Items/movie/Preview');
     await page.click('ApplyItemButton');
     await page.edit('GeneratedTagPrefix', 'draft');
-    await page.respond('MetaTagger/Items/movie/ApplyRuns', { runId: 'current', itemId: 'movie', state: 'Running' });
+    await page.respond('MetaTagger/RunHandles/Items/movie/Apply', { runId: 'current', itemId: 'movie', state: 'Running' });
     oldCheck.resolve({ status: 'Changes', addedTags: ['obsolete'] });
     await page.tick();
     assert.doesNotMatch(page.element('InspectorDetails').textContent, /obsolete/);
-    await page.respond('MetaTagger/ItemRuns/current', { runId: 'current', itemId: 'movie', state: 'Completed', summary: { outcome: 'Completed', writesApplied: 1 } });
+    await page.respond('MetaTagger/RunHandles/current', { runId: 'current', itemId: 'movie', state: 'Completed', summary: { outcome: 'Completed', writesApplied: 1 } });
     assert.match(page.element('ItemRunFeedback').textContent, /Items updated: 1/);
     assert.equal(page.element('GeneratedTagPrefix').value, 'draft');
     assert.equal(page.element('ApplyItemButton').disabled, true);
@@ -2049,15 +2035,15 @@ test('reopening recovers a queued item run and obsolete start responses cannot r
     const page = await readyDashboard();
     await page.activate(page.element('PreviewChanges').children[0].children.at(-1));
     await page.click('ApplyItemButton');
-    const obsoleteStart = page.request('MetaTagger/Items/movie/ApplyRuns');
+    const obsoleteStart = page.request('MetaTagger/RunHandles/Items/movie/Apply');
     await page.event('MetaTaggerConfigPage', 'pagehide');
     await page.event('MetaTaggerConfigPage', 'pageshow');
-    await page.respond('MetaTagger/ItemRuns/Current', { runId: 'recovered', itemId: 'movie', state: 'Queued' });
+    await page.respond('MetaTagger/RunHandles/Current', { runId: 'recovered', itemId: 'movie', state: 'Queued' });
     await page.respond('load-settings', { IsEnabled: true, GeneratedTagPrefix: 'meta', ManualTagPrefix: 'manual', TagSeparator: ':' });
     obsoleteStart.resolve({ runId: 'obsolete', itemId: 'movie', state: 'Running' });
     await page.tick();
-    assert.equal(page.sent('MetaTagger/ItemRuns/recovered').length, 1);
-    assert.equal(page.sent('MetaTagger/ItemRuns/obsolete').length, 0);
+    assert.equal(page.sent('MetaTagger/RunHandles/recovered').length, 1);
+    assert.equal(page.sent('MetaTagger/RunHandles/obsolete').length, 0);
     assert.equal(page.element('StopItemButton').disabled, false);
 });
 
@@ -2065,34 +2051,31 @@ test('an uncertain item start recovers server status before allowing retry', asy
     const page = await readyDashboard();
     await page.activate(page.element('PreviewChanges').children[0].children.at(-1));
     await page.click('ApplyItemButton');
-    await page.fail('MetaTagger/Items/movie/ApplyRuns');
+    await page.fail('MetaTagger/RunHandles/Items/movie/Apply');
     assert.equal(page.element('ApplyItemButton').disabled, true);
-    await page.respond('MetaTagger/ItemRuns/Current', null);
+    await page.respond('MetaTagger/RunHandles/Current', null);
     assert.match(page.element('ItemRunFeedback').textContent, /retry Apply/);
     assert.equal(page.element('ApplyItemButton').disabled, false);
 });
 
 
-test('save and Apply survives draft edits during post-save task discovery', async () => {
+test('save and Apply survives draft edits during post-save launch', async () => {
     const page = await readyDashboard();
     await page.click('SaveApplyButton');
     await page.respond('load-settings', {});
     await page.respond('save-settings', {});
-    await page.respond('load-settings', { ConfigurationRevision: 'saved' });
     await page.edit('GeneratedTagPrefix', 'later');
-    await page.respond('ScheduledTasks', [{ key: 'MetaTaggerApplyTags', id: 'apply', state: 'Idle' }]);
-    assert.equal(page.sent('ScheduledTasks/Running/apply').length, 1);
+    assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 1);
     assert.equal(page.element('GeneratedTagPrefix').value, 'later');
 });
 
-test('library Apply renders uncertain writes from matching history after checkpoint failure', async () => {
+test('library Apply renders uncertain writes from the handle after checkpoint failure', async () => {
     const page = await readyDashboard();
     await page.respond('MetaTagger/Runs', []);
     await page.click('RunApplyButton');
-    await page.respond('load-settings', { ConfigurationRevision: 'revision' });
-    await page.respond('ScheduledTasks', [{ key: 'MetaTaggerApplyTags', id: 'apply', state: 'Running' }]);
-    await page.respond('ScheduledTasks/apply', { state: 'Idle', lastExecutionResult: { startTimeUtc: '2026-10-03T12:00:00Z', endTimeUtc: '2026-10-03T12:00:02Z', status: 'Failed' } });
-    await page.respond('MetaTagger/Runs', [{ invocation: 'MetaTaggerApplyTags', configurationRevision: 'revision', startedUtc: '2026-10-03T12:00:01Z', outcome: 'Uncertain', summary: { outcome: 'Uncertain', writesApplied: 1 } }]);
+    await page.respond('MetaTagger/RunHandles/Apply', applying);
+    await page.tick();
+    await page.respond('MetaTagger/RunHandles/saved', { runId: 'saved', state: 'Uncertain', summary: { outcome: 'Uncertain', writesApplied: 1 } });
     assert.match(page.element('TaskFeedback').textContent, /Items updated: 1/);
     assert.match(page.element('TaskFeedback').textContent, /could not be confirmed/);
     assert.equal(page.element('TaskFeedback').getAttribute('data-feedback-tone'), 'error');
@@ -2104,8 +2087,8 @@ test('Save and Apply cannot silently save during a pending or running library ch
     assert.equal(page.element('SaveApplyButton').disabled, true);
     await page.click('SaveApplyButton');
     assert.equal(page.sent('save-settings').length, 0);
-    await page.respond('load-settings', { ConfigurationRevision: 'revision' });
-    await page.respond('ScheduledTasks', [{ key: 'MetaTaggerPreviewTags', id: 'check', state: 'Running' }]);
+    await page.respond('MetaTagger/RunHandles/Preview', checking);
+    await page.tick();
     assert.equal(page.element('SaveApplyButton').disabled, true);
     assert.match(page.element('SaveApplyFeedback').textContent, /Wait for the current library run/);
 });
@@ -2114,11 +2097,11 @@ test('a late Stop failure cannot overwrite confirmed item writes', async () => {
     const page = await readyDashboard();
     await page.activate(page.element('PreviewChanges').children[0].children.at(-1));
     await page.click('ApplyItemButton');
-    await page.respond('MetaTagger/Items/movie/ApplyRuns', { runId: 'run', itemId: 'movie', state: 'Running' });
+    await page.respond('MetaTagger/RunHandles/Items/movie/Apply', { runId: 'run', itemId: 'movie', state: 'Running' });
     await page.click('StopItemButton');
-    const stop = page.request('MetaTagger/ItemRuns/run');
+    const stop = page.request('MetaTagger/RunHandles/run');
     await page.tick();
-    await page.respond('MetaTagger/ItemRuns/run', { runId: 'run', itemId: 'movie', state: 'Completed', summary: { outcome: 'Completed', writesApplied: 1 } });
+    await page.respond('MetaTagger/RunHandles/run', { runId: 'run', itemId: 'movie', state: 'Completed', summary: { outcome: 'Completed', writesApplied: 1 } });
     stop.reject(new Error('delayed stop failure'));
     await page.event('StopItemButton', 'blur');
     assert.match(page.element('ItemRunFeedback').textContent, /Items updated: 1/);
@@ -2129,11 +2112,11 @@ test('a late library Stop failure cannot overwrite confirmed Apply writes', asyn
     const page = await readyDashboard();
     await page.respond('MetaTagger/Runs', []);
     await page.click('RunApplyButton');
-    await page.respond('load-settings', { ConfigurationRevision: 'revision' });
-    await page.respond('ScheduledTasks', [{ key: 'MetaTaggerApplyTags', id: 'apply', state: 'Running' }]);
+    await page.respond('MetaTagger/RunHandles/Apply', applying);
     await page.click('StopPreviewButton');
-    const stop = page.request('ScheduledTasks/Running/apply');
-    await page.respond('ScheduledTasks/apply', { state: 'Idle', lastExecutionResult: { startTimeUtc: '2026-10-03T12:00:00Z', endTimeUtc: '2026-10-03T12:00:02Z', status: 'Completed' } });
+    const stop = page.request('MetaTagger/RunHandles/saved');
+    await page.tick();
+    await page.respond('MetaTagger/RunHandles/saved', applied);
     await page.respond('MetaTagger/Runs', [{ invocation: 'MetaTaggerApplyTags', configurationRevision: 'revision', startedUtc: '2026-10-03T12:00:01Z', outcome: 'Completed', summary: { outcome: 'Completed', writesApplied: 1 } }]);
     stop.reject(new Error('delayed stop failure'));
     await page.event('StopPreviewButton', 'blur');
@@ -2145,9 +2128,9 @@ test('an obsolete library result failure cannot mark a newer run as failed', asy
     const page = await readyDashboard();
     await page.respond('MetaTagger/Runs', []);
     await page.click('RunApplyButton');
-    await page.respond('load-settings', { ConfigurationRevision: 'revision' });
-    await page.respond('ScheduledTasks', [{ key: 'MetaTaggerApplyTags', id: 'apply', state: 'Running' }]);
-    await page.respond('ScheduledTasks/apply', { state: 'Idle', lastExecutionResult: { startTimeUtc: '2026-10-03T12:00:00Z', endTimeUtc: '2026-10-03T12:00:02Z', status: 'Completed' } });
+    await page.respond('MetaTagger/RunHandles/Apply', applying);
+    await page.tick();
+    await page.respond('MetaTagger/RunHandles/saved', applied);
     const result = page.request('MetaTagger/Runs');
     await page.click('RunApplyButton');
     result.reject(new Error('obsolete result failure'));
@@ -2168,61 +2151,48 @@ test('cooldown skips show no generation and explain eligibility in the latest ru
     await page.respond('MetaTagger/Runs/cooldown', { ...skip, detailsAvailable: true, items: [] });
     assert.match(feedStatus(page, 'cooldown').textContent, /No items checked or tags changed/);
 });
-test('lost library Apply response recovers the running task without allowing duplicate starts', async () => {
+test('lost library Apply response recovers the current run without allowing duplicate starts', async () => {
     const page = await readyDashboard();
     await page.respond('MetaTagger/Runs', []);
     await page.click('RunApplyButton');
-    await page.respond('load-settings', { ConfigurationRevision: 'revision' });
-    await page.respond('ScheduledTasks', [{ key: 'MetaTaggerApplyTags', id: 'apply', state: 'Idle' }]);
-    await page.fail('ScheduledTasks/Running/apply');
+    await page.fail('MetaTagger/RunHandles/Apply');
     assert.equal(page.element('RunApplyButton').disabled, true);
     await page.click('RunApplyButton');
-    assert.equal(page.sent('ScheduledTasks/Running/apply').length, 1);
-    await page.respond('ScheduledTasks/apply', { state: 'Running', currentProgressPercentage: 25 });
-    assert.match(page.element('TaskFeedback').textContent, /Applying tags.*25%/);
+    assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 1);
+    await page.respond('MetaTagger/RunHandles/Current', { ...applying, itemsScanned: 25 });
+    assert.match(page.element('TaskFeedback').textContent, /Applying tags.*25/);
     assert.equal(page.element('StopPreviewButton').disabled, false);
     await page.tick();
-    await page.respond('ScheduledTasks/apply', { state: 'Idle', lastExecutionResult: { startTimeUtc: '2026-10-03T12:00:00Z', endTimeUtc: '2026-10-03T12:00:02Z', status: 'Completed' } });
+    await page.respond('MetaTagger/RunHandles/saved', applied);
     await page.respond('MetaTagger/Runs', [{ invocation: 'MetaTaggerApplyTags', configurationRevision: 'revision', startedUtc: '2026-10-03T12:00:01Z', outcome: 'Completed', summary: { outcome: 'Completed', writesApplied: 1 } }]);
     assert.match(page.element('TaskFeedback').textContent, /Items updated: 1/);
 });
 
-test('unconfirmed library launch permits deliberate retry after bounded idle recovery', async () => {
+test('unconfirmed library launch permits deliberate retry after finding no current run', async () => {
     const page = await readyDashboard();
     await page.click('RunApplyButton');
-    await page.respond('load-settings', { ConfigurationRevision: 'revision' });
-    await page.respond('ScheduledTasks', [{ key: 'MetaTaggerApplyTags', id: 'apply', state: 'Idle' }]);
-    await page.fail('ScheduledTasks/Running/apply');
-    for (let index = 0; index < 3; index++) {
-        await page.respond('ScheduledTasks/apply', { state: 'Idle' });
-        if (index < 2) { await page.tick(); }
-    }
-    assert.match(page.element('TaskFeedback').textContent, /Start could not be confirmed.*Check Earlier activity before retrying/);
+    await page.fail('MetaTagger/RunHandles/Apply');
+    await page.respond('MetaTagger/RunHandles/Current', null);
+    assert.match(page.element('TaskFeedback').textContent, /Check Earlier activity/);
     assert.equal(page.element('RunApplyButton').disabled, false);
     await page.click('RunApplyButton');
-    await page.respond('load-settings', { ConfigurationRevision: 'revision' });
-    await page.respond('ScheduledTasks', [{ key: 'MetaTaggerApplyTags', id: 'apply', state: 'Idle' }]);
-    assert.equal(page.sent('ScheduledTasks/Running/apply').length, 2);
+    assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 2);
 });
 
 for (const staleResult of ['success', 'failure']) {
     test('a stale Check ' + staleResult + ' cannot replace a newer Apply lifecycle', async () => {
         const page = await readyDashboard();
         await page.click('RunPreviewButton');
-        await page.respond('load-settings', { ConfigurationRevision: 'revision' });
-        await page.respond('ScheduledTasks', [{ key: 'MetaTaggerPreviewTags', id: 'check', state: 'Running' }]);
-        await page.respond('ScheduledTasks/check', { state: 'Idle', lastExecutionResult: {
-            startTimeUtc: '2026-10-03T12:00:00Z', endTimeUtc: '2026-10-03T12:00:02Z', status: 'Completed'
-        } });
+        await page.respond('MetaTagger/RunHandles/Preview', checking);
+        await page.tick();
+        await page.respond('MetaTagger/RunHandles/check', checked);
         const oldCheck = page.request('MetaTagger/Preview');
         await page.click('RunApplyButton');
-        await page.respond('load-settings', { ConfigurationRevision: 'revision' });
-        await page.respond('ScheduledTasks', [{ key: 'MetaTaggerApplyTags', id: 'apply', state: 'Idle' }]);
-        await page.respond('ScheduledTasks/Running/apply', undefined);
+        await page.respond('MetaTagger/RunHandles/Apply', applying);
         const currentFeedback = page.element('TaskFeedback').textContent;
-        assert.match(currentFeedback, /Apply requested/);
+        assert.match(currentFeedback, /Applying tags/);
         if (staleResult === 'success') {
-            oldCheck.resolve({ status: 'Ready', summary: { invocation: 'MetaTaggerPreviewTags', previewOnly: true,
+            oldCheck.resolve({ status: 'Ready', summary: { runId: 'check', invocation: 'Dashboard', previewOnly: true,
                 configurationRevision: 'revision', lastRunUtc: '2026-10-03T12:00:01Z', writesApplied: 0 }, changes: [] });
         } else {
             oldCheck.reject(new Error('Delayed Check failure'));
@@ -2234,8 +2204,8 @@ for (const staleResult of ['success', 'failure']) {
         assert.equal(page.element('RunApplyButton').disabled, true);
         assert.equal(page.element('StopPreviewButton').disabled, false);
         await page.tick();
-        await page.respond('ScheduledTasks/apply', { state: 'Running', currentProgressPercentage: 25 });
-        assert.match(page.element('TaskFeedback').textContent, /Applying tags.*25%/);
+        await page.respond('MetaTagger/RunHandles/saved', { ...applying, itemsScanned: 25 });
+        assert.match(page.element('TaskFeedback').textContent, /Applying tags.*25/);
     });
 }
 
@@ -2288,17 +2258,16 @@ test('Earlier activity details remain independent of edits while loading and dis
     await page.respond('MetaTagger/Runs/failed-publish', { runId: 'failed-publish', detailsAvailable: false, detailsUnavailableReason: 'Item details could not be published.', items: [{ name: 'Stale success' }] });
     assert.match(feedStatus(page, 'failed-publish').textContent, /unavailable.*could not be published/);
     assert.equal(feedItems(page, 'failed-publish').textContent, '');
-    assert.equal(page.sent('MetaTagger/Items/old/ApplyRuns').length, 0);
+    assert.equal(page.sent('MetaTagger/RunHandles/Items/old/Apply').length, 0);
 });
 test('a finished Apply opens its retained saved outcomes and artwork in Earlier activity with recoverable detail loading', async () => {
     const page = await readyDashboard();
     await page.respond('MetaTagger/Runs', []);
     await page.click('RunApplyButton');
-    await page.respond('load-settings', { ConfigurationRevision: 'revision' });
-    await page.respond('ScheduledTasks', [{ key: 'MetaTaggerApplyTags', id: 'apply', state: 'Running' }]);
-    await page.respond('ScheduledTasks/apply', { state: 'Idle', lastExecutionResult: { startTimeUtc: '2026-10-03T12:00:00Z', endTimeUtc: '2026-10-03T12:00:02Z', status: 'Completed' } });
+    await page.respond('MetaTagger/RunHandles/Apply', applying);
+    await page.tick();
+    await page.respond('MetaTagger/RunHandles/saved', applied);
     const run = { runId: 'saved', invocation: 'MetaTaggerApplyTags', configurationRevision: 'revision', startedUtc: '2026-10-03T12:00:01Z', outcome: 'Partial failure', summary: { writesApplied: 1, failures: 1 } };
-    await page.respond('MetaTagger/Runs', [run]);
     await page.respond('MetaTagger/Runs', [run]);
     assert.equal(feedToggle(page, 'saved').getAttribute('aria-expanded'), 'true');
     await page.fail('MetaTagger/Runs/saved');
@@ -2341,13 +2310,10 @@ for (const obsoleteOutcome of ['success', 'failure']) {
             const page = await readyDashboard();
             await page.respond('MetaTagger/Runs', []);
             await page.click('RunApplyButton');
-            await page.respond('load-settings', { ConfigurationRevision: 'revision' });
-            await page.respond('ScheduledTasks', [{ key: 'MetaTaggerApplyTags', id: 'apply', state: 'Idle' }]);
-            await page.respond('ScheduledTasks/Running/apply', {});
+            await page.respond('MetaTagger/RunHandles/Apply', applying);
             await page.tick();
-            await page.respond('ScheduledTasks/apply', { state: 'Idle', lastExecutionResult: { startTimeUtc: '2026-10-03T12:00:00Z', endTimeUtc: '2026-10-03T12:00:02Z', status: 'Completed' } });
+            await page.respond('MetaTagger/RunHandles/saved', applied);
             const run = { runId: 'saved', invocation: 'MetaTaggerApplyTags', configurationRevision: 'revision', startedUtc: '2026-10-03T12:00:01Z', outcome: 'Completed', summary: { writesApplied: 1 } };
-            await page.respond('MetaTagger/Runs', [run]);
             await page.respond('MetaTagger/Runs', [run]);
             const old = page.request('MetaTagger/Runs/saved');
             const reopen = async () => {
@@ -2367,12 +2333,12 @@ for (const obsoleteOutcome of ['success', 'failure']) {
             if (obsoleteArrival === 'results') assert.match(feedItems(page, 'saved').textContent, /Saved result.*Tag update confirmed/);
             else assert.match(feedStatus(page, 'saved').textContent, /Loading recorded details/);
             assert.equal(feedRetry(page, 'saved'), undefined);
-            assert.equal(page.sent('ScheduledTasks/Running/apply').length, 1);
+            assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 1);
             assert.equal(page.sent('MetaTagger/Runs/saved').length, 2);
             if (obsoleteArrival !== 'results') await page.respond('MetaTagger/Runs/saved', current);
             assert.match(feedItems(page, 'saved').textContent, /Saved result.*Tag update confirmed/);
-            assert.equal(page.sent('MetaTagger/Items/movie/ApplyRuns').length, 0);
-            assert.equal(page.sent('ScheduledTasks/Running/apply').length, 1);
+            assert.equal(page.sent('MetaTagger/RunHandles/Items/movie/Apply').length, 0);
+            assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 1);
         });
     }
 }
@@ -2647,7 +2613,7 @@ for (const obsoleteOutcome of ['success', 'failure']) {
         await page.click('PreviewItemButton');
         await page.respond('MetaTagger/Items/movie/Preview', { addedTags: ['current'], removedTags: [] });
         assert.match(page.element('InspectorDetails').textContent, /current/);
-        assert.equal(page.sent('MetaTagger/Items/movie/ApplyRuns').length, 0);
+        assert.equal(page.sent('MetaTagger/RunHandles/Items/movie/Apply').length, 0);
         assert.equal(page.sent('MetaTagger/Cleanup/Apply').length, 0);
     });
 }
@@ -2679,20 +2645,18 @@ test('leaving Maintenance for Items drops late removal searches so they cannot r
     assert.equal(page.element('EarlierInstallationChoice').value, 'Next');
     assert.equal(page.sent('save-settings').length, 0);
     assert.equal(page.sent('MetaTagger/Cleanup/Apply').length, 0);
-    assert.equal(page.sent('MetaTagger/Items/current/Apply').length, 0);
+    assert.equal(page.sent('MetaTagger/RunHandles/Items/current/Apply').length, 0);
 });
 
 test('a completed background check keeps the current tab and focus', async () => {
     const page = await readyDashboard();
     await page.click('RunPreviewButton');
-    await page.respond('load-settings', { ConfigurationRevision: 'revision' });
-    await page.respond('ScheduledTasks', [{ Id: 'task', Key: 'MetaTaggerPreviewTags', State: 'Running' }]);
+    await page.respond('MetaTagger/RunHandles/Preview', checking);
+    await page.tick();
     await page.go('Maintenance');
-    await page.respond('ScheduledTasks/task', { State: 'Idle', LastExecutionResult: {
-        StartTimeUtc: '2026-09-13T12:00:00Z', EndTimeUtc: '2026-09-13T12:00:02Z', Status: 'Completed'
-    } });
+    await page.respond('MetaTagger/RunHandles/check', checked);
     await page.respond('MetaTagger/Preview', { status: 'Ready', changes: [], summary: {
-        invocation: 'MetaTaggerPreviewTags', configurationRevision: 'revision', previewOnly: true, lastRunUtc: '2026-09-13T12:00:01Z'
+        runId: 'check', invocation: 'Dashboard', configurationRevision: 'revision', previewOnly: true, lastRunUtc: '2026-09-13T12:00:01Z'
     } });
     assert.equal(page.element('PanelMaintenance').hidden, false);
     assert.equal(page.focused(), page.element('TabMaintenance'));
@@ -3158,9 +3122,8 @@ test('Check again starts a saved-settings check from the outdated notice', async
         lastRunUtc: '2026-09-14T12:00:00Z' }, changes: [] });
     await page.respond('MetaTagger/Runs', []);
     await page.click('CheckAgainButton');
-    await page.respond('load-settings', { ConfigurationRevision: 'revision' });
-    await page.respond('ScheduledTasks', [{ Key: 'MetaTaggerPreviewTags', Id: 'preview', State: 'Idle' }]);
-    assert.equal(page.sent('ScheduledTasks/Running/preview').length, 1);
+    assert.equal(page.sent('MetaTagger/RunHandles/Preview').length, 1);
+    await page.respond('MetaTagger/RunHandles/Preview', checking);
     assert.equal(page.element('StopPreviewButton').disabled, false);
 });
 
@@ -3485,7 +3448,7 @@ test('Check changes first and Apply tags now stay unavailable until draft edits 
     await page.click('RunPreviewButton');
     await page.click('RunApplyButton');
     assert.equal(page.sent('save-settings').length, 0);
-    assert.equal(page.sent('ScheduledTasks').length, 0);
+    assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 0);
 });
 
 test('Save & apply saves first, then selects Activity so progress is visible', async () => {
@@ -3498,9 +3461,7 @@ test('Save & apply saves first, then selects Activity so progress is visible', a
     await page.respond('save-settings', {});
     assert.equal(page.element('PanelActivity').hidden, false);
     assert.equal(page.element('TabActivity').getAttribute('aria-selected'), 'true');
-    await page.respond('load-settings', { ConfigurationRevision: 'saved' });
-    await page.respond('ScheduledTasks', [{ key: 'MetaTaggerApplyTags', id: 'apply', state: 'Idle' }]);
-    assert.equal(page.sent('ScheduledTasks/Running/apply').length, 1);
+    assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 1);
 });
 
 test('a failed Save & apply stays on its tab and never launches Apply', async () => {
@@ -3511,7 +3472,7 @@ test('a failed Save & apply stays on its tab and never launches Apply', async ()
     await page.respond('load-settings', {});
     await page.fail('save-settings');
     assert.equal(page.element('PanelSettings').hidden, false);
-    assert.equal(page.sent('ScheduledTasks').length, 0);
+    assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 0);
 });
 
 test('Try unsaved settings is always visible beside the cards while Settings is selected', async () => {
@@ -3668,4 +3629,107 @@ test('a failed installation confirmation keeps the notice and allows another att
     assert.equal(page.element('ConfirmInstallationButton').disabled, false);
     assert.match(page.element('InstallationRecoveryFeedback').textContent, /try again/);
     assert.equal(page.element('InstallationRecoveryFeedback').getAttribute('data-feedback-tone'), 'error');
+});
+
+test('library Apply follows the returned run handle and reads history only after completion', async () => {
+    const page = await readyDashboard();
+    await page.respond('MetaTagger/Runs', []);
+    await page.click('RunApplyButton');
+    await page.respond('MetaTagger/RunHandles/Apply', { RunId: 'library', State: 'Queued' });
+    await page.tick();
+    await page.respond('MetaTagger/RunHandles/library', { RunId: 'library', State: 'Running', ItemsScanned: 7, WritesApplied: 2 });
+    assert.match(page.element('TaskFeedback').textContent, /Items checked: 7.*Items updated: 2/);
+    await page.click('RefreshRunsButton');
+    assert.equal(page.sent('MetaTagger/Runs').length, 1);
+    await page.tick();
+    await page.respond('MetaTagger/RunHandles/library', { RunId: 'library', State: 'Completed', Summary: { Outcome: 'Completed', WritesApplied: 3 } });
+    assert.match(page.element('TaskFeedback').textContent, /Completed.*Items updated: 3/);
+    assert.equal(page.sent('MetaTagger/Runs').length, 2);
+});
+
+test('reload recovers a library run handle before settings arrive without loading history', async () => {
+    const page = dashboard();
+    await page.event('MetaTaggerConfigPage', 'pageshow');
+    await page.respond('MetaTagger/RunHandles/Current', { ...applying, itemsScanned: 6 });
+    await page.respond('load-settings', { IsEnabled: true });
+    assert.match(page.element('TaskFeedback').textContent, /Items checked: 6/);
+    assert.equal(page.sent('MetaTagger/Runs').length, 0);
+    await page.tick();
+    assert.equal(page.sent('MetaTagger/RunHandles/saved').length, 1);
+});
+
+test('stop targets the scheduled run handle returned by Current', async () => {
+    const page = dashboard();
+    await page.event('MetaTaggerConfigPage', 'pageshow');
+    await page.respond('load-settings', { IsEnabled: true });
+    assert.equal(page.sent('MetaTagger/Runs').length, 0);
+    await page.respond('MetaTagger/RunHandles/Current', { runId: 'scheduled', invocation: 'DefaultScheduled', state: 'Running' });
+    await page.click('StopPreviewButton');
+    assert.equal(page.request('MetaTagger/RunHandles/scheduled').method, 'DELETE');
+    await page.tick();
+    await page.respond('MetaTagger/RunHandles/scheduled', { runId: 'scheduled', summary: { outcome: 'Cancelled', writesApplied: 2 } });
+    assert.match(page.element('TaskFeedback').textContent, /Stopped.*Items updated: 2/);
+});
+
+test('a 409 follows the busy run handle without issuing another Apply', async () => {
+    const page = await readyDashboard();
+    await page.click('RunApplyButton');
+    page.request('MetaTagger/RunHandles/Apply').reject({ status: 409, json: async () => ({ RunId: 'busy', State: 'Running', ItemsScanned: 11 }) });
+    await page.tick();
+    assert.match(page.element('TaskFeedback').textContent, /Items checked: 11/);
+    await page.click('RunApplyButton');
+    assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 1);
+    await page.tick();
+    assert.equal(page.sent('MetaTagger/RunHandles/busy').length, 1);
+});
+
+test('reopening after item Apply finishes replaces the old running message with confirmed writes', async () => {
+    const page = await readyDashboard();
+    await page.activate(page.element('PreviewChanges').children[0].children.at(-1));
+    await page.click('ApplyItemButton');
+    await page.respond('MetaTagger/RunHandles/Items/movie/Apply', { runId: 'single', itemId: 'movie', state: 'Running' });
+    await page.event('MetaTaggerConfigPage', 'pagehide');
+    await page.event('MetaTaggerConfigPage', 'pageshow');
+    await page.respond('MetaTagger/RunHandles/Current', { runId: 'single', itemId: 'movie', summary: { outcome: 'Completed', writesApplied: 1 } });
+    assert.match(page.element('ItemRunFeedback').textContent, /Completed.*Items updated: 1/);
+    assert.equal(page.element('StopItemButton').disabled, true);
+});
+
+test('Activity shows saved settings after a recovered item Apply finishes', async () => {
+    const page = dashboard();
+    await page.event('MetaTaggerConfigPage', 'pageshow');
+    await page.respond('MetaTagger/RunHandles/Current', { RunId: 'single', ItemId: 'movie', State: 'Running' });
+    await page.respond('load-settings', { IsEnabled: true });
+    assert.equal(page.element('SettingsFeedback').textContent, 'Settings loaded.');
+    await page.tick();
+    await page.respond('MetaTagger/RunHandles/single', { RunId: 'single', ItemId: 'movie', Summary: { Outcome: 'Completed', WritesApplied: 1 } });
+    assert.match(page.element('ItemRunFeedback').textContent, /Completed.*Items updated: 1/);
+    assert.equal(page.element('TaskFeedback').textContent, 'Ready to preview with saved settings.');
+});
+
+test('Activity shows tagging off while a recovered item Apply is queued', async () => {
+    const page = dashboard();
+    await page.event('MetaTaggerConfigPage', 'pageshow');
+    await page.respond('MetaTagger/RunHandles/Current', { runId: 'single', itemId: 'movie', state: 'Queued' });
+    await page.respond('load-settings', { IsEnabled: false });
+    assert.equal(page.element('TaskFeedback').textContent, 'Tagging is off. Turn it on in Settings and save to run a preview.');
+    assert.equal(page.element('StopItemButton').disabled, false);
+});
+
+test('Activity follows edits, discard and save when item recovery arrives after settings', async () => {
+    const page = dashboard();
+    await page.event('MetaTaggerConfigPage', 'pageshow');
+    await page.respond('load-settings', { IsEnabled: true, GeneratedTagPrefix: 'meta', ManualTagPrefix: 'manual', TagSeparator: ':' });
+    await page.respond('MetaTagger/RunHandles/Current', { runId: 'single', itemId: 'movie', state: 'Running' });
+    assert.equal(page.element('TaskFeedback').textContent, 'Ready to preview with saved settings.');
+    await page.edit('IsEnabled', false);
+    assert.equal(page.element('TaskFeedback').textContent, 'Save settings before running a preview.');
+    await page.click('DiscardSettingsButton');
+    assert.equal(page.element('TaskFeedback').textContent, 'Ready to preview with saved settings.');
+    await page.edit('IsEnabled', false);
+    await page.click('SaveSettingsButton');
+    await page.respond('load-settings', {});
+    await page.respond('save-settings', {});
+    assert.equal(page.element('TaskFeedback').textContent, 'Tagging is off. Turn it on in Settings and save to run a preview.');
+    assert.equal(page.element('StopItemButton').disabled, false);
 });

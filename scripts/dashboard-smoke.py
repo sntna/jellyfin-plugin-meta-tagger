@@ -76,6 +76,12 @@ def recorded_audio_fixture(server, item):
     assert destination.is_relative_to(media) and destination.is_file()
     original = server.api(f"/Users/{server.user_id}/Items/{item['Id']}")
     codes = audio_codes(server, item["Id"])
+    expected = ["eng", "spa", "eng", "und"]
+    # The current seed already has these tracks. An unnecessary asynchronous
+    # refresh can restore the NFO tags after the test has set its own tags.
+    if codes == expected:
+        yield
+        return
     temporary = destination.with_name(destination.stem + ".track-check.mp4")
     backup = destination.with_suffix(destination.suffix + ".track-check-backup")
     assert not backup.exists() and not temporary.exists(), "Preserve unfinished fixture recovery files"
@@ -83,7 +89,7 @@ def recorded_audio_fixture(server, item):
         fixture.generate_track_sample(server.directory, temporary, server.meta["image"], labelled=True)
         destination.rename(backup)
         temporary.rename(destination)
-        refresh_tracks(server, item["Id"], ["eng", "spa", "eng", "und"])
+        refresh_tracks(server, item["Id"], expected)
         server.api(f"/Items/{item['Id']}", original)
         yield
     finally:
@@ -92,6 +98,26 @@ def recorded_audio_fixture(server, item):
             refresh_tracks(server, item["Id"], codes)
             server.api(f"/Items/{item['Id']}", original)
         temporary.unlink(missing_ok=True)
+
+
+def wait_for_run(server, job):
+    path = "/MetaTagger/RunHandles/" + job["RunId"]
+    deadline = time.monotonic() + 60
+    while True:
+        status = server.api(path)
+        assert status["RunId"] == job["RunId"]
+        if status.get("Summary") is not None:
+            assert status["Summary"]["RunId"] == job["RunId"]
+            return status
+        assert time.monotonic() < deadline, "Run did not finish"
+        time.sleep(1)
+
+
+def apply_item(server, item_id, expected="Completed"):
+    job = server.api(f"/MetaTagger/RunHandles/Items/{item_id}/Apply", {})
+    status = wait_for_run(server, job)
+    assert status["State"] == expected, status["State"]
+    return status["Summary"]
 
 
 def check_recorded_audio(server, movie, episode, series, passed):
@@ -109,7 +135,7 @@ def check_recorded_audio(server, movie, episode, series, passed):
         assert preview["GeneratedTags"] == ["track-check:audio-language:eng", "track-check:audio-language:spa"], preview
         assert server.tags() == before
         assert next(s for s in preview["SourceExplanations"] if s["Source"] == "audio-language")["Status"] == "Generated"
-        applied = server.api(f"/MetaTagger/Items/{movie['Id']}/Apply", {})
+        applied = apply_item(server, movie["Id"])
         assert applied["WritesApplied"] == 1
         assert set(server.tags()[movie["Id"]]) == {"Favorites", "manual:keep", *preview["GeneratedTags"]}
         detail = server.api("/MetaTagger/Runs/" + applied["RunId"])
@@ -207,11 +233,12 @@ def main():
                      ("/MetaTagger/Runs", None, "GET"), (f"/MetaTagger/Items/{movie_id}", None, "GET"),
                      ("/MetaTagger/Example", {"ItemId": movie_id, "Configuration": original_config}, "POST"),
                      (f"/MetaTagger/Items/{movie_id}/Preview", {}, "POST"),
-                     (f"/MetaTagger/Items/{movie_id}/Apply", {}, "POST"),
-                     (f"/MetaTagger/Items/{movie_id}/ApplyRuns", {}, "POST"),
-                     ("/MetaTagger/ItemRuns/Current", None, "GET"),
-                     ("/MetaTagger/ItemRuns/00000000-0000-0000-0000-000000000000", None, "GET"),
-                     ("/MetaTagger/ItemRuns/00000000-0000-0000-0000-000000000000", None, "DELETE"),
+                     ("/MetaTagger/RunHandles/Preview", {}, "POST"),
+                     ("/MetaTagger/RunHandles/Apply", {}, "POST"),
+                     (f"/MetaTagger/RunHandles/Items/{movie_id}/Apply", {}, "POST"),
+                     ("/MetaTagger/RunHandles/Current", None, "GET"),
+                     ("/MetaTagger/RunHandles/00000000-0000-0000-0000-000000000000", None, "GET"),
+                     ("/MetaTagger/RunHandles/00000000-0000-0000-0000-000000000000", None, "DELETE"),
                      ("/MetaTagger/Cleanup/Preview", {"ItemId": movie_id}, "POST"),
                      ("/MetaTagger/Cleanup/Apply", {"Token": "invalid"}, "POST")]
         task = next(task for task in server.api("/ScheduledTasks") if task["Key"] == "MetaTaggerPreviewTags")
@@ -229,6 +256,10 @@ def main():
         server.token = admin_token
         passed("anonymous and non-admin callers denied", endpoints=len(endpoints), anonymous=401, non_admin=403)
 
+        server.denied(f"/MetaTagger/Items/{movie_id}/Apply", {}, status=404)
+        server.denied(f"/MetaTagger/Items/{movie_id}/ApplyRuns", {}, status=404)
+        server.denied("/MetaTagger/ItemRuns/Current", status=404)
+        passed("retired item endpoints return 404")
         check_recorded_audio(server, movie, episode, series, passed)
         config = server.configure(IsEnabled=True, RunAfterLibraryScan=False, EnableAudioLanguages=False, EnableSubtitleLanguages=False, GeneratedTagPrefix="ui-check", TagSeparator=":",
                                   ManualTagPrefix="manual", IncludeMovies=True, EnableGenres=False, EnableParentalRating=False,
@@ -244,7 +275,7 @@ def main():
         assert not server.api(config_path)["EnableGenres"] and server.tags() == before
         preview = server.api(f"/MetaTagger/Items/{movie_id}/Preview", {})
         assert not preview.get("Token") and server.tags() == before
-        server.api(f"/MetaTagger/Items/{movie_id}/Apply", {})
+        apply_item(server, movie_id)
         server.update_item(movie_id, Name="Dune <literal text>", Genres=["Science Fiction"], OfficialRating="PG-13", CustomRating=None,
                            ProductionYear=2024, Tags=["Favorites", "manual:tagger:force", "ui-check:year:2023"])
         config = server.configure(EnableGenres=True, EnableParentalRating=True, StaleTagMode="Remove")
@@ -257,9 +288,9 @@ def main():
         assert server.tags() == before
         other_id = next(key for key in before if key != movie_id)
         preview = server.api(f"/MetaTagger/Items/{movie_id}/Preview", {})
-        applied = server.api(f"/MetaTagger/Items/{movie_id}/Apply", {})
+        applied = apply_item(server, movie_id)
         assert applied["WritesApplied"] == 1
-        assert server.api(f"/MetaTagger/Items/{movie_id}/Apply", {})["WritesApplied"] == 0
+        assert apply_item(server, movie_id)["WritesApplied"] == 0
         after = server.tags()
         assert after[movie_id] == sorted(["Favorites", "manual:tagger:force"] + preview["AddedTags"])
         assert all(after[key] == tags for key, tags in before.items() if key != movie_id)
@@ -276,7 +307,7 @@ def main():
         assert restoration["AddedTags"] == [missing_tag]
         assert "edited-genre" in restoration["PreservedTags"]
         assert server.tags() == before_restore
-        server.api(f"/MetaTagger/Items/{movie_id}/Apply", {})
+        apply_item(server, movie_id)
         assert not server.api(f"/MetaTagger/Items/{movie_id}")["MissingRecordedTags"]
         server.update_item(movie_id, Tags=after[movie_id])
         passed("missing recorded tag preview is read-only, Apply restores it, and inspection refreshes")
@@ -284,13 +315,13 @@ def main():
         server.update_item(movie_id, ProductionYear=2025)
         preview = server.api(f"/MetaTagger/Items/{movie_id}/Preview", {})
         server.update_item(movie_id, ProductionYear=2026)
-        assert server.api(f"/MetaTagger/Items/{movie_id}/Apply", {})["WritesApplied"] == 1
+        assert apply_item(server, movie_id)["WritesApplied"] == 1
         assert "ui-check:year:2026" in server.tags()[movie_id]
         assert "ui-check:year:2025" not in server.tags()[movie_id]
         server.update_item(movie_id, LockData=True)
         locked = server.api(f"/MetaTagger/Items/{movie_id}/Preview", {})
         assert locked["Status"] == "Protected" and not locked.get("Token")
-        server.denied(f"/MetaTagger/Items/{movie_id}/Apply", {}, status=409)
+        assert apply_item(server, movie_id, "Failed")["WritesApplied"] == 0
         server.update_item(movie_id, LockData=False)
         passed("Apply recalculates current metadata and full metadata locks reject item writes")
 
@@ -298,23 +329,17 @@ def main():
         server.update_item(movie_id, ProductionYear=2027)
         before_job = server.tags()
         authorization = server.api("/MetaTagger/GenerationStatus")
-        job = server.api(f"/MetaTagger/Items/{movie_id}/ApplyRuns", {})
-        run_path = "/MetaTagger/ItemRuns/" + job["RunId"]
-        server.denied(f"/MetaTagger/Items/{movie_id}/ApplyRuns", {}, status=409)
+        job = server.api(f"/MetaTagger/RunHandles/Items/{movie_id}/Apply", {})
+        run_path = "/MetaTagger/RunHandles/" + job["RunId"]
+        server.denied(f"/MetaTagger/RunHandles/Items/{movie_id}/Apply", {}, status=409)
         deadline = time.monotonic() + 5
         while "ui-check:year:2027" not in server.tags()[movie_id]:
             assert time.monotonic() < deadline, "Item generation did not write within its smoke-test bound"
             time.sleep(0.05)
         server.api(run_path, method="DELETE")
-        deadline = time.monotonic() + 5
-        while True:
-            final = server.api(run_path)
-            if final.get("Summary") is not None:
-                break
-            assert time.monotonic() < deadline, "Item generation did not finish cancellation"
-            time.sleep(0.05)
+        final = wait_for_run(server, job)
         assert final["State"] == "Cancelled" and final["Summary"]["WritesApplied"] == 1
-        assert server.api("/MetaTagger/ItemRuns/Current")["RunId"] == job["RunId"]
+        assert server.api("/MetaTagger/RunHandles/Current")["RunId"] == job["RunId"]
         server.denied(run_path, method="DELETE", status=404)
         after_job = server.tags()
         assert all(after_job[key] == tags for key, tags in before_job.items() if key != movie_id)
@@ -323,6 +348,12 @@ def main():
         assert set(after_authorization["AuthorizedItemIds"]) - set(authorization["AuthorizedItemIds"]) <= {movie_id.replace("-", "")}
         server.configure(WriteDelayMilliseconds=0)
         passed("item run rejects duplicate starts, cancels after a confirmed write, and preserves target-only authorization")
+
+        preview_job = server.api("/MetaTagger/RunHandles/Preview", {})
+        checked = wait_for_run(server, preview_job)
+        assert checked["Summary"]["PreviewOnly"] and checked["WritesApplied"] == 0
+        assert server.tags() == after_job
+        passed("dashboard library Preview finishes by ID without changing tags")
 
         for preview_only in (True, False):
             server.configure(PreviewOnly=preview_only)
@@ -353,6 +384,13 @@ def main():
         server.api("/MetaTagger/Cleanup/Apply", {"Token": cleanup["Token"]})
         assert server.tags()[movie_id] == ["Favorites", "manual:tagger:force"]
         passed("separate item cleanup removes only owned generated tags")
+
+        server.configure(IncludeSeries=False, IncludeEpisodes=False, IncludeVideos=False)
+        apply_job = server.api("/MetaTagger/RunHandles/Apply", {})
+        result = wait_for_run(server, apply_job)
+        assert result["Summary"]["Invocation"] == "Dashboard"
+        assert result["WritesApplied"] == 1 and "ui-check:year:2027" in server.tags()[movie_id]
+        passed("dashboard library Apply finishes by ID with one confirmed write")
     finally:
         server.token = admin_token
         if viewer_id:

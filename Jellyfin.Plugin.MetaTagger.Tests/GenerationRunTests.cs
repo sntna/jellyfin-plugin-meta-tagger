@@ -79,7 +79,7 @@ public sealed partial class MetaTaggerRunnerTests
             Assert.Equal(["manual:keep", "Favorites"], target.Tags);
         }
         target.Genres = ["Adventure"];
-        var run = await WaitForItemRun(runner, runner.StartItemApply(target.Id).RunId);
+        var run = await WaitForRun(runner, runner.StartItemApply(target.Id).RunId);
         Assert.Equal("Completed", run.State);
         Assert.Equal(1, run.Summary!.WritesApplied);
         Assert.Equal(["Favorites", "manual:keep", "meta:genre:adventure"], target.Tags.Order());
@@ -320,7 +320,7 @@ public sealed partial class MetaTaggerRunnerTests
         Assert.Equal("AuthorizationUnavailable",
             (await runner.InspectItemAsync(movie.Id, null, CancellationToken.None)).GenerationEligibility);
 
-        var run = await WaitForItemRun(runner, runner.StartItemApply(movie.Id).RunId);
+        var run = await WaitForRun(runner, runner.StartItemApply(movie.Id).RunId);
 
         Assert.Equal(0, run.Summary!.WritesApplied);
         Assert.Equal("Baseline unavailable", run.State);
