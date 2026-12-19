@@ -234,15 +234,16 @@ public sealed partial class MetaTaggerRunnerTests
         var plugin = CreateFreshGenerationPlugin();
         var movie = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] };
         var episode = new Episode { Id = Guid.NewGuid(), Genres = ["Comedy"] };
-        var store = new BlockingLoadMetaTaggerStateStore();
+        var pause = new PauseIO();
+        var store = new MetaTaggerStateStore(_directory) { BeforeIO = pause.WaitAsync };
         var runner = CreateRunner(new PersistedConfigurationHost(plugin, [movie, episode]), store);
         var automatic = new ScheduledTagTask(runner).ExecuteAsync(new NoOpProgress(), CancellationToken.None);
-        await store.FirstLoadEntered.WaitAsync(AsyncTestTimeout);
+        await pause.Entered.WaitAsync(AsyncTestTimeout);
         var apply = new ApplyMetadataTagTask(runner).ExecuteAsync(new NoOpProgress(), CancellationToken.None);
         plugin.Configuration.IncludeMovies = false;
         plugin.Configuration.IncludeEpisodes = true;
         plugin.SaveConfiguration();
-        store.ReleaseLoads();
+        pause.Release();
         await automatic.WaitAsync(AsyncTestTimeout);
         await apply.WaitAsync(AsyncTestTimeout);
 
@@ -342,13 +343,10 @@ public sealed partial class MetaTaggerRunnerTests
         var movie = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"], Tags = ["Favorites"] };
         var baseline = Path.Combine(_directory, "meta-tagger-baseline.json");
         var displaced = Path.Combine(_directory, "displaced-baseline.json");
-        // Read from disk so the save's cached baseline cannot stand in for a missing file.
         var reader = new MetaTaggerStateStore(_directory);
-        var store = new ItemStateBoundary(new MetaTaggerStateStore(_directory), loadBaseline: (count, checksum, token) =>
-        {
-            if (File.Exists(baseline)) { File.Move(baseline, displaced); }
-            return reader.LoadBaselineAsync(count, checksum, token);
-        });
+        await CreateRunner(new PersistedConfigurationHost(plugin, [movie])).PreviewItemAsync(movie.Id, CancellationToken.None);
+        File.Move(baseline, displaced);
+        var store = new MetaTaggerStateStore(_directory);
         var runner = CreateRunner(new PersistedConfigurationHost(plugin, [movie]), store);
 
         var summary = await runner.ApplyItemAsync(movie.Id, CancellationToken.None);
@@ -534,15 +532,16 @@ public sealed partial class MetaTaggerRunnerTests
     {
         var plugin = CreateFreshGenerationPlugin();
         var movie = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] };
-        var store = new BlockingLoadMetaTaggerStateStore();
+        var pause = new PauseIO();
+        var store = new MetaTaggerStateStore(_directory) { BeforeIO = pause.WaitAsync };
         var runner = CreateRunner(new PersistedConfigurationHost(plugin, [movie]), store);
         var automatic = new ScheduledTagTask(runner).ExecuteAsync(new NoOpProgress(), CancellationToken.None);
-        await store.FirstLoadEntered.WaitAsync(AsyncTestTimeout);
+        await pause.Entered.WaitAsync(AsyncTestTimeout);
         using var cancellation = new CancellationTokenSource();
         var waiting = runner.RunLibraryAsync(RunRequest.Apply, new NoOpProgress(), cancellation.Token);
         cancellation.Cancel();
         try { await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting); }
-        finally { store.ReleaseLoads(); }
+        finally { pause.Release(); }
         await automatic.WaitAsync(AsyncTestTimeout);
         Assert.Empty(movie.Tags);
         Assert.Empty((await runner.GetGenerationStatusAsync(CancellationToken.None)).AuthorizedItemTypes);
@@ -717,8 +716,8 @@ public sealed partial class MetaTaggerRunnerTests
             "no recorded tags" => RecordedWriteLedger(movie, []),
             _ => RecordedWriteLedger(movie, ["meta:genre:drama"], recordedWrite)
         };
-        var store = new InMemoryMetaTaggerStateStore(ledger);
-        var configuration = BaselineConfiguration([movie], store);
+        var store = await SeedStoreAsync(ledger);
+        var configuration = await BaselineConfigurationAsync([movie], store);
         var host = new InMemoryMetaTaggerHost(configuration, [movie]);
         var runner = CreateRunner(host, store);
 
@@ -731,7 +730,7 @@ public sealed partial class MetaTaggerRunnerTests
         Assert.Equal(recordedWrite ? ["Favorites", "meta:genre:drama"] : ["Favorites"], movie.Tags);
         if (recordedWrite)
         {
-            Assert.Equal(["meta:genre:drama"], store.SavedState!.Items[movie.Id.ToString("N")].LastAppliedTags);
+            Assert.Equal(["meta:genre:drama"], (await store.LoadAsync(CancellationToken.None)).Items[movie.Id.ToString("N")].LastAppliedTags);
         }
         else { Assert.Empty(host.UpdateAttempts); }
     }
@@ -783,8 +782,8 @@ public sealed partial class MetaTaggerRunnerTests
     public async Task Generation_PreviewAndRebuildPreserveConfirmedWritesForRestoration(bool rebuild)
     {
         var movie = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"], Tags = ["Favorites"] };
-        var store = new InMemoryMetaTaggerStateStore(RecordedWriteLedger(movie, ["meta:genre:drama"]));
-        var configuration = BaselineConfiguration([movie], store);
+        var store = await SeedStoreAsync(RecordedWriteLedger(movie, ["meta:genre:drama"]));
+        var configuration = await BaselineConfigurationAsync([movie], store);
         var host = new InMemoryMetaTaggerHost(configuration, [movie]);
         var runner = CreateRunner(host, store);
 
@@ -800,7 +799,7 @@ public sealed partial class MetaTaggerRunnerTests
 
         Assert.Empty(host.UpdateAttempts);
         Assert.Equal(["Favorites"], movie.Tags);
-        var recorded = store.SavedState!.Items[movie.Id.ToString("N")];
+        var recorded = (await store.LoadAsync(CancellationToken.None)).Items[movie.Id.ToString("N")];
         Assert.Equal(["meta:genre:drama"], recorded.LastAppliedTags);
         Assert.NotNull(recorded.LastWriteUtc);
         var status = await runner.GetGenerationStatusAsync(CancellationToken.None);
@@ -818,16 +817,16 @@ public sealed partial class MetaTaggerRunnerTests
     public async Task Generation_RecordRebuild_StillDropsRecordsOfTagsItNoLongerGenerates()
     {
         var movie = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"], Tags = ["Favorites"] };
-        var store = new InMemoryMetaTaggerStateStore(
+        var store = await SeedStoreAsync(
             RecordedWriteLedger(movie, ["meta:genre:drama", "meta:genre:retired"]));
-        var configuration = BaselineConfiguration([movie], store);
+        var configuration = await BaselineConfigurationAsync([movie], store);
         var host = new InMemoryMetaTaggerHost(configuration, [movie]);
         var runner = CreateRunner(host, store);
 
         await new RebuildMetadataTagLedgerTask(runner).ExecuteAsync(new NoOpProgress(), CancellationToken.None);
 
         // A record of a tag that is both absent and no longer generated is stale, not a repair.
-        Assert.Equal(["meta:genre:drama"], store.SavedState!.Items[movie.Id.ToString("N")].LastAppliedTags);
+        Assert.Equal(["meta:genre:drama"], (await store.LoadAsync(CancellationToken.None)).Items[movie.Id.ToString("N")].LastAppliedTags);
     }
 
     [Theory]
@@ -896,11 +895,11 @@ public sealed partial class MetaTaggerRunnerTests
         };
     }
 
-    private static PluginConfiguration BaselineConfiguration(IReadOnlyList<BaseItem> items,
-        InMemoryMetaTaggerStateStore store)
+    private static async Task<PluginConfiguration> BaselineConfigurationAsync(IReadOnlyList<BaseItem> items,
+        MetaTaggerStateStore store)
     {
         var baselineItemIds = items.Select(item => item.Id.ToString("N").ToUpperInvariant()).ToArray();
-        store.Baseline.ItemIds = baselineItemIds;
+        await store.SaveBaselineAsync(baselineItemIds, CancellationToken.None);
         var configuration = ConfigurationWithNoItemTypes();
         configuration.IncludeMovies = true;
         configuration.PreviewOnly = false;

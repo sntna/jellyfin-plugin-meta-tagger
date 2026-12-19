@@ -70,13 +70,12 @@ public sealed partial class MetaTaggerRunnerTests
         var movie = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"], Tags = ["Favorites"] };
         await CreateRunner(new PersistedConfigurationHost(plugin, [movie])).RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
         var clock = new ItemApprovalClock();
-        var disk = new MetaTaggerStateStore(_directory);
-        var store = new ItemStateBoundary(disk, loadBaseline: async (count, checksum, token) =>
+        var store = new MetaTaggerStateStore(_directory);
+        store.BeforeIO = (operation, _) =>
         {
-            var itemIds = await disk.LoadBaselineAsync(count, checksum, token);
-            clock.UtcNow += TimeSpan.FromMinutes(2);
-            return itemIds;
-        });
+            if (operation == StoreOperation.LoadBaseline) { clock.UtcNow += TimeSpan.FromMinutes(2); }
+            return Task.CompletedTask;
+        };
         var runner = CreateRunner(new PersistedConfigurationHost(CreatePersistedPlugin(), [movie]), store, clock);
 
         var summary = await runner.RunLibraryAsync(RunRequest.Apply, new NoOpProgress(), CancellationToken.None);

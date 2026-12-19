@@ -22,7 +22,7 @@ public sealed partial class MetaTaggerRunnerTests
             new(), CancellationToken.None);
         var before = await Preview();
         Assert.Empty(before!.AuthorizedTypes);
-        var snapshot = await before.StartAsync(false, () => Task.CompletedTask, CancellationToken.None);
+        var snapshot = await before.StartAsync(() => Task.CompletedTask, CancellationToken.None);
         Assert.Equal(GenerationItemEligibility.BackfillRequired, snapshot!.Decide(movie, null));
 
         if (libraryApply) { await LibraryAsync(plugin, [movie], new(), explicitApply: true); }
@@ -65,7 +65,7 @@ public sealed partial class MetaTaggerRunnerTests
         var plan = await policy.PrepareLibraryAsync(config, new() { PreviewOnly = false }, true,
             GenerationSource.ApplyTask, new(config, DateTimeOffset.UtcNow), new(), cancellation.Token);
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => plan!.StartAsync(false,
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => plan!.StartAsync(
             cancellation.CancelAsync, cancellation.Token));
 
         var reopened = CreatePersistedPlugin();
@@ -279,7 +279,7 @@ public sealed partial class MetaTaggerRunnerTests
         var plan = await policy.PrepareLibraryAsync(config, new() { PreviewOnly = false },
             true, source, new(config, DateTimeOffset.UtcNow), summary, CancellationToken.None);
         Assert.True(plan!.RestartCycle);
-        var snapshot = await plan.StartAsync(false, () => Task.CompletedTask, CancellationToken.None);
+        var snapshot = await plan.StartAsync(() => Task.CompletedTask, CancellationToken.None);
         Assert.Equal("Item types", summary.BackfillAuthorization);
         Assert.Equal(["Movie"], summary.AuthorizedItemTypes);
         Assert.Equal(GenerationItemEligibility.Eligible, snapshot!.Decide(first, null));
@@ -291,7 +291,7 @@ public sealed partial class MetaTaggerRunnerTests
             true, source, new(config, DateTimeOffset.UtcNow), new(), CancellationToken.None);
         Assert.False(retry!.RestartCycle);
         Assert.Equal(plan.AuthorizedTypes, retry.AuthorizedTypes);
-        await retry.StartAsync(false, () => Task.CompletedTask, CancellationToken.None);
+        await retry.StartAsync(() => Task.CompletedTask, CancellationToken.None);
         var saved = await StatusAsync(CreatePersistedPlugin());
         Assert.Equal(summary.EligibilityRevision, saved.EligibilityRevision);
         Assert.Equal(["Movie"], saved.AuthorizedItemTypes);
@@ -391,7 +391,7 @@ public sealed partial class MetaTaggerRunnerTests
             explicitApply: true, GenerationSource.Configured, new(plugin.Configuration, DateTimeOffset.UtcNow),
             summary, CancellationToken.None);
 
-        await Assert.ThrowsAsync<IOException>(() => plan!.StartAsync(cursorChanged: false,
+        await Assert.ThrowsAsync<IOException>(() => plan!.StartAsync(
             () => throw new IOException(), CancellationToken.None));
 
         Assert.Equal("None", summary.BackfillAuthorization);
@@ -617,6 +617,6 @@ public sealed partial class MetaTaggerRunnerTests
         var config = plugin.Configuration;
         var plan = await Policy(plugin, items).PrepareLibraryAsync(config, options ?? new() { PreviewOnly = false },
             explicitApply, source, new(config, DateTimeOffset.UtcNow), summary, CancellationToken.None);
-        return plan is null ? null : await plan.StartAsync(false, () => Task.CompletedTask, CancellationToken.None);
+        return plan is null ? null : await plan.StartAsync(() => Task.CompletedTask, CancellationToken.None);
     }
 }

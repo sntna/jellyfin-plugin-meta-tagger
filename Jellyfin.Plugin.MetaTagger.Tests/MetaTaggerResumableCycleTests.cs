@@ -1,4 +1,3 @@
-using System.Text.Json;
 using Jellyfin.Data.Enums;
 using Jellyfin.Plugin.MetaTagger.Configuration;
 using MediaBrowser.Controller.Entities;
@@ -8,9 +7,11 @@ using Xunit;
 
 namespace Jellyfin.Plugin.MetaTagger.Tests;
 
-public sealed class MetaTaggerResumableCycleTests
+public sealed class MetaTaggerResumableCycleTests : IDisposable
 {
-    private static readonly JsonSerializerOptions StateJsonOptions = new(JsonSerializerDefaults.Web);
+    private readonly string _directory = Directory.CreateTempSubdirectory().FullName;
+
+    public void Dispose() => Directory.Delete(_directory, recursive: true);
 
     [Fact]
     public async Task RunLibraryAsync_ItemBudget_VisitsEntireStableCycleAcrossInvocations()
@@ -25,7 +26,7 @@ public sealed class MetaTaggerResumableCycleTests
                 Movie("33333333-3333-3333-3333-333333333333", "Mystery"),
                 Movie("44444444-4444-4444-4444-444444444444", "Thriller")
             ]);
-        var stateStore = new InMemoryStateStore();
+        var stateStore = new MetaTaggerStateStore(_directory);
         var runner = CreateRunner(host, stateStore);
         var request = RunRequest.Apply;
 
@@ -45,7 +46,7 @@ public sealed class MetaTaggerResumableCycleTests
                 "44444444444444444444444444444444"
             ],
             host.UpdateAttempts);
-        Assert.Empty(stateStore.State.RunCursors);
+        Assert.Empty((await stateStore.LoadAsync(CancellationToken.None)).RunCursors);
     }
 
     [Fact]
@@ -61,7 +62,7 @@ public sealed class MetaTaggerResumableCycleTests
                 Movie("33333333-3333-3333-3333-333333333333", "Mystery"),
                 Movie("44444444-4444-4444-4444-444444444444", "Thriller")
             ]);
-        var stateStore = new InMemoryStateStore();
+        var stateStore = new MetaTaggerStateStore(_directory);
         var runner = CreateRunner(host, stateStore);
         var request = RunRequest.Apply;
 
@@ -81,7 +82,7 @@ public sealed class MetaTaggerResumableCycleTests
                 "33333333333333333333333333333333"
             ],
             host.UpdateAttempts);
-        Assert.Empty(stateStore.State.RunCursors);
+        Assert.Empty((await stateStore.LoadAsync(CancellationToken.None)).RunCursors);
     }
 
     [Fact]
@@ -96,7 +97,7 @@ public sealed class MetaTaggerResumableCycleTests
                 Movie("22222222-2222-2222-2222-222222222222", "Comedy"),
                 Movie("33333333-3333-3333-3333-333333333333", "Mystery")
             ]);
-        var stateStore = new InMemoryStateStore();
+        var stateStore = new MetaTaggerStateStore(_directory);
         var clock = new ManualClock();
         var runner = CreateRunner(host, stateStore, clock);
         var request = RunRequest.Apply;
@@ -109,7 +110,7 @@ public sealed class MetaTaggerResumableCycleTests
         Assert.Equal(2, first.ItemsRemaining);
         Assert.Equal(
             ["22222222222222222222222222222222", "33333333333333333333333333333333"],
-            PendingIds(Assert.Single(stateStore.State.RunCursors).Value));
+            PendingIds(Assert.Single((await stateStore.LoadAsync(CancellationToken.None)).RunCursors).Value));
 
         configuration.MaxRunMinutes = 0;
         var second = await runner.RunLibraryAsync(request, new NoOpProgress(), CancellationToken.None);
@@ -124,7 +125,7 @@ public sealed class MetaTaggerResumableCycleTests
                 "33333333333333333333333333333333"
             ],
             host.UpdateAttempts);
-        Assert.Empty(stateStore.State.RunCursors);
+        Assert.Empty((await stateStore.LoadAsync(CancellationToken.None)).RunCursors);
     }
 
     [Fact]
@@ -139,7 +140,7 @@ public sealed class MetaTaggerResumableCycleTests
                 Movie("22222222-2222-2222-2222-222222222222", "Comedy"),
                 Movie("33333333-3333-3333-3333-333333333333", "Mystery")
             ]);
-        var stateStore = new InMemoryStateStore();
+        var stateStore = new MetaTaggerStateStore(_directory);
         var runner = CreateRunner(host, stateStore);
         var request = RunRequest.Apply;
 
@@ -152,7 +153,7 @@ public sealed class MetaTaggerResumableCycleTests
         Assert.Equal(["11111111111111111111111111111111"], host.UpdateAttempts);
         Assert.Equal(
             ["22222222222222222222222222222222", "33333333333333333333333333333333"],
-            PendingIds(Assert.Single(stateStore.State.RunCursors).Value));
+            PendingIds(Assert.Single((await stateStore.LoadAsync(CancellationToken.None)).RunCursors).Value));
 
         configuration.MaxWritesPerRun = 2;
         var second = await runner.RunLibraryAsync(request, new NoOpProgress(), CancellationToken.None);
@@ -166,7 +167,7 @@ public sealed class MetaTaggerResumableCycleTests
                 "33333333333333333333333333333333"
             ],
             host.UpdateAttempts);
-        Assert.Empty(stateStore.State.RunCursors);
+        Assert.Empty((await stateStore.LoadAsync(CancellationToken.None)).RunCursors);
     }
 
     [Fact]
@@ -175,7 +176,7 @@ public sealed class MetaTaggerResumableCycleTests
         var configuration = MovieConfiguration();
         var firstMovie = Movie("11111111-1111-1111-1111-111111111111", "Drama");
         var host = new InMemoryHost(configuration, [firstMovie]);
-        var stateStore = new InMemoryStateStore();
+        var stateStore = new MetaTaggerStateStore(_directory);
         var runner = CreateRunner(host, stateStore);
         var request = RunRequest.Apply;
 
@@ -207,7 +208,7 @@ public sealed class MetaTaggerResumableCycleTests
                 "44444444444444444444444444444444"
             ],
             host.UpdateAttempts);
-        Assert.Empty(stateStore.State.RunCursors);
+        Assert.Empty((await stateStore.LoadAsync(CancellationToken.None)).RunCursors);
     }
 
     [Theory]
@@ -229,7 +230,7 @@ public sealed class MetaTaggerResumableCycleTests
                 Movie("11111111-1111-1111-1111-111111111111", "Drama"),
                 Movie("22222222-2222-2222-2222-222222222222", "Comedy")
             ]);
-        var stateStore = new InMemoryStateStore();
+        var stateStore = new MetaTaggerStateStore(_directory);
         var runner = CreateRunner(host, stateStore);
         var baseline = RunRequest.Apply;
 
@@ -250,9 +251,10 @@ public sealed class MetaTaggerResumableCycleTests
 
         await runner.RunLibraryAsync(distinct, new NoOpProgress(), CancellationToken.None);
 
-        Assert.Equal(2, stateStore.State.RunCursors.Count);
+        var cursors = (await stateStore.LoadAsync(CancellationToken.None)).RunCursors;
+        Assert.Equal(2, cursors.Count);
         Assert.All(
-            stateStore.State.RunCursors.Values,
+            cursors.Values,
             cursor => Assert.Equal(["22222222222222222222222222222222"], PendingIds(cursor)));
 
         configuration.DefaultRunMode = MetadataTagRunMode.Incremental;
@@ -262,7 +264,7 @@ public sealed class MetaTaggerResumableCycleTests
         configuration.EnableSubtitleLanguages = false;
         await runner.RunLibraryAsync(baseline, new NoOpProgress(), CancellationToken.None);
 
-        var remainingCursor = Assert.Single(stateStore.State.RunCursors).Value;
+        var remainingCursor = Assert.Single((await stateStore.LoadAsync(CancellationToken.None)).RunCursors).Value;
         Assert.Equal(["22222222222222222222222222222222"], PendingIds(remainingCursor));
         Assert.Equal(
             ["11111111111111111111111111111111", "22222222222222222222222222222222"],
@@ -285,7 +287,8 @@ public sealed class MetaTaggerResumableCycleTests
         var host = new InMemoryHost(
             configuration,
             [firstMovie, secondMovie]);
-        var stateStore = new InMemoryStateStore(new MetaTaggerState
+        var stateStore = new MetaTaggerStateStore(_directory);
+        await stateStore.SaveAsync(new MetaTaggerState
         {
             Items =
             {
@@ -301,7 +304,7 @@ public sealed class MetaTaggerResumableCycleTests
                     LastMetadataFingerprint = newlyScopedFingerprint
                 }
             }
-        });
+        }, CancellationToken.None);
         var runner = CreateRunner(host, stateStore);
         var request = runMode == MetadataTagRunMode.FullScan ? RunRequest.CheckAll : RunRequest.Rebuild;
 
@@ -309,8 +312,9 @@ public sealed class MetaTaggerResumableCycleTests
 
         Assert.True(first.BudgetLimitReached);
         Assert.Equal(0, first.LedgerEntriesPruned);
-        Assert.Contains(missingMovieId, stateStore.State.Items.Keys);
-        Assert.Single(stateStore.State.RunCursors);
+        var interrupted = await stateStore.LoadAsync(CancellationToken.None);
+        Assert.Contains(missingMovieId, interrupted.Items.Keys);
+        Assert.Single(interrupted.RunCursors);
 
         host.Items =
         [
@@ -323,11 +327,12 @@ public sealed class MetaTaggerResumableCycleTests
         Assert.False(second.BudgetLimitReached);
         Assert.Equal(1, second.ItemsScanned);
         Assert.Equal(1, second.LedgerEntriesPruned);
-        Assert.DoesNotContain(missingMovieId, stateStore.State.Items.Keys);
+        var completed = await stateStore.LoadAsync(CancellationToken.None);
+        Assert.DoesNotContain(missingMovieId, completed.Items.Keys);
         Assert.Equal(
             newlyScopedFingerprint,
-            stateStore.State.Items[newlyScopedMovieId].LastMetadataFingerprint);
-        Assert.Empty(stateStore.State.RunCursors);
+            completed.Items[newlyScopedMovieId].LastMetadataFingerprint);
+        Assert.Empty(completed.RunCursors);
     }
 
     [Fact]
@@ -345,7 +350,7 @@ public sealed class MetaTaggerResumableCycleTests
                 Movie("11111111-1111-1111-1111-111111111111", "Drama"),
                 Movie(duplicateId, "Comedy")
             ]);
-        var stateStore = new InMemoryStateStore();
+        var stateStore = new MetaTaggerStateStore(_directory);
         var runner = CreateRunner(host, stateStore);
         var request = RunRequest.Apply;
 
@@ -375,7 +380,7 @@ public sealed class MetaTaggerResumableCycleTests
                 "33333333333333333333333333333333"
             ],
             host.UpdateAttempts);
-        Assert.Empty(stateStore.State.RunCursors);
+        Assert.Empty((await stateStore.LoadAsync(CancellationToken.None)).RunCursors);
 
         await runner.RunLibraryAsync(request, new NoOpProgress(), CancellationToken.None);
 
@@ -395,7 +400,7 @@ public sealed class MetaTaggerResumableCycleTests
                 Movie("22222222-2222-2222-2222-222222222222", "Comedy")
             ]);
         host.FailingWriteItemIds.Add(firstId);
-        var stateStore = new InMemoryStateStore();
+        var stateStore = new MetaTaggerStateStore(_directory);
         var runner = CreateRunner(host, stateStore);
         var request = RunRequest.Apply;
 
@@ -407,7 +412,7 @@ public sealed class MetaTaggerResumableCycleTests
         Assert.Equal(
             [firstId, "22222222222222222222222222222222"],
             host.UpdateAttempts);
-        Assert.Empty(stateStore.State.RunCursors);
+        Assert.Empty((await stateStore.LoadAsync(CancellationToken.None)).RunCursors);
     }
 
     private static MetaTaggerRunner CreateRunner(
@@ -475,20 +480,6 @@ public sealed class MetaTaggerResumableCycleTests
         return cursor.PendingItemIds.Skip(cursor.NextIndex).ToArray();
     }
 
-    private static MetaTaggerState Snapshot(MetaTaggerState state)
-    {
-        var json = JsonSerializer.SerializeToUtf8Bytes(state, StateJsonOptions);
-        var snapshot = JsonSerializer.Deserialize<MetaTaggerState>(json, StateJsonOptions)
-            ?? throw new InvalidOperationException("Could not clone in-memory metadata tagger state.");
-        snapshot.Items = new Dictionary<string, MetaTaggerStateItem>(
-            snapshot.Items,
-            StringComparer.OrdinalIgnoreCase);
-        snapshot.RunCursors = new Dictionary<string, MetaTaggerRunCursor>(
-            snapshot.RunCursors,
-            StringComparer.Ordinal);
-        return snapshot;
-    }
-
     private sealed class InMemoryHost(
         PluginConfiguration configuration,
         IReadOnlyList<BaseItem> items) : IMetaTaggerHost
@@ -543,49 +534,6 @@ public sealed class MetaTaggerResumableCycleTests
         {
             _configuration.Installation!.Generation = generation.Copy();
             return _configuration.Installation.Copy();
-        }
-    }
-
-    private sealed class InMemoryStateStore : IMetaTaggerStateStore
-    {
-
-        public TestBaseline Baseline { get; } = new();
-
-        public Task SaveBaselineAsync(IReadOnlyCollection<string> itemIds, CancellationToken cancellationToken)
-            => Baseline.SaveAsync(itemIds);
-
-        public Task<string[]?> LoadBaselineAsync(int? expectedCount, string? expectedChecksum, CancellationToken cancellationToken)
-            => Baseline.LoadAsync(expectedCount, expectedChecksum);
-        private MetaTaggerState _state;
-
-        public InMemoryStateStore(MetaTaggerState? state = null)
-        {
-            _state = Snapshot(state ?? new MetaTaggerState());
-        }
-
-        public MetaTaggerState State => Snapshot(_state);
-
-        public Task<MetaTaggerState> LoadAsync(CancellationToken cancellationToken)
-        {
-            return Task.FromResult(Snapshot(_state));
-        }
-
-        public Task SaveAsync(MetaTaggerState state, CancellationToken cancellationToken)
-        {
-            _state = Snapshot(state);
-            return Task.CompletedTask;
-        }
-
-        public Task SaveSummaryAsync(MetaTaggerRunSummary summary, CancellationToken cancellationToken)
-        {
-            return Task.CompletedTask;
-        }
-
-        public Task<string> SavePreviewChangesAsync(
-            IReadOnlyCollection<MetaTaggerPreviewChange> changes,
-            CancellationToken cancellationToken)
-        {
-            return Task.FromResult(string.Empty);
         }
     }
 

@@ -10,17 +10,17 @@ namespace Jellyfin.Plugin.MetaTagger;
 [Route("MetaTagger")]
 public sealed class MetaTaggerDashboardController : ControllerBase
 {
-    private readonly MetaTaggerStateStore _stateStore;
+    private readonly IMetaTaggerStateStore _stateStore;
     private readonly Func<PluginConfiguration?> _getConfiguration;
     private readonly MetaTaggerRunner? _runner;
 
-    public MetaTaggerDashboardController(MetaTaggerStateStore stateStore, MetaTaggerRunner runner)
+    public MetaTaggerDashboardController(IMetaTaggerStateStore stateStore, MetaTaggerRunner runner)
         : this(stateStore, () => Plugin.Instance?.Configuration, runner)
     {
     }
 
     internal MetaTaggerDashboardController(
-        MetaTaggerStateStore stateStore,
+        IMetaTaggerStateStore stateStore,
         Func<PluginConfiguration?> getConfiguration,
         MetaTaggerRunner? runner = null)
     {

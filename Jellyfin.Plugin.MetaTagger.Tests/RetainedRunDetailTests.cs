@@ -8,47 +8,51 @@ namespace Jellyfin.Plugin.MetaTagger.Tests;
 
 public sealed partial class MetaTaggerRunnerTests
 {
-    [Fact]
-    public async Task History_CappedPreviewKeepsLateTotalsExportsAndOwnershipWithLessAllocation()
+    [Collection(nameof(RunHistoryAllocationTests))]
+    public sealed class PreviewAllocationTests
     {
-        var name = new string('x', 1024);
-        var movies = Enumerable.Range(1, 1100).Select(i => (BaseItem)new Movie
+        [Fact]
+        public async Task History_CappedPreviewKeepsLateTotalsExportsAndOwnershipWithLessAllocation()
         {
-            Id = Guid.Parse(i.ToString("x32")), Name = name,
-            Genres = ["Drama", "Comedy"], Tags = ["meta:genre:drama", "manual:keep"]
-        }).ToArray();
-        var host = new InMemoryMetaTaggerHost(new PluginConfiguration { EnableAudioLanguages = false }, movies);
-        var disk = new MetaTaggerStateStore(_directory);
-        await disk.SaveBaselineAsync([], CancellationToken.None);
+            using var fixture = new MetaTaggerRunnerTests();
+            var name = new string('x', 1024);
+            var movies = Enumerable.Range(1, 1100).Select(i => (BaseItem)new Movie
+            {
+                Id = Guid.Parse(i.ToString("x32")), Name = name,
+                Genres = ["Drama", "Comedy"], Tags = ["meta:genre:drama", "manual:keep"]
+            }).ToArray();
+            var host = new InMemoryMetaTaggerHost(new PluginConfiguration { EnableAudioLanguages = false }, movies);
+            var disk = new MetaTaggerStateStore(fixture._directory);
+            await disk.SaveBaselineAsync([], CancellationToken.None);
 
-        // The fixed clock prevents progress publication during the two measurement windows.
-        // Preview processes these items on one thread and reports after each item.
-        var allocations = new List<long>(movies.Length);
-        var progress = new GenerationProgress(() => allocations.Add(GC.GetAllocatedBytesForCurrentThread()));
-        var summary = await CreateRunner(host, disk, new ItemApprovalClock()).RunLibraryAsync(RunRequest.Daily, progress, CancellationToken.None);
+            // The fixed clock prevents progress publication during the two measurement windows.
+            var allocations = new List<long>(movies.Length);
+            var progress = new GenerationProgress(() => allocations.Add(GC.GetTotalAllocatedBytes(precise: true)));
+            var summary = await fixture.CreateRunner(host, disk, new ItemApprovalClock()).RunLibraryAsync(RunRequest.Daily, progress, CancellationToken.None);
 
-        var reopened = new MetaTaggerStateStore(_directory);
-        var detail = (await reopened.LoadRunAsync(summary.RunId, CancellationToken.None))!;
-        var lateItemId = movies[^1].Id.ToString("N");
-        Assert.Equal(1100, detail.Summary.ItemsScanned);
-        Assert.Equal(1100, detail.Summary.ItemsChanged);
-        Assert.Equal(1100, detail.Summary.TagsAdded);
-        Assert.Equal(1100, detail.Summary.PreviewChangesExported);
-        Assert.Equal(1000, detail.Items.Count);
-        Assert.True(detail.DetailsTruncated);
-        Assert.DoesNotContain(detail.Items, item => item.ItemId == lateItemId);
-        Assert.Equal(["meta:genre:comedy", "meta:genre:drama"],
-            Assert.Single(detail.Items[0].SourceExplanations, source => source.Source == "genre").Tags.Order());
-        var changes = await reopened.LoadPreviewChangesAsync(CancellationToken.None);
-        Assert.Equal(1100, changes.Count);
-        Assert.Equal(["meta:genre:comedy"], Assert.Single(changes, change => change.ItemId == lateItemId).AddedTags);
-        Assert.Equal(["meta:genre:drama"], (await reopened.LoadAsync(CancellationToken.None)).Items[lateItemId].LastAppliedTags);
-        Assert.Empty(host.UpdateAttempts);
+            var reopened = new MetaTaggerStateStore(fixture._directory);
+            var detail = (await reopened.LoadRunAsync(summary.RunId, CancellationToken.None))!;
+            var lateItemId = movies[^1].Id.ToString("N");
+            Assert.Equal(1100, detail.Summary.ItemsScanned);
+            Assert.Equal(1100, detail.Summary.ItemsChanged);
+            Assert.Equal(1100, detail.Summary.TagsAdded);
+            Assert.Equal(1100, detail.Summary.PreviewChangesExported);
+            Assert.Equal(1000, detail.Items.Count);
+            Assert.True(detail.DetailsTruncated);
+            Assert.DoesNotContain(detail.Items, item => item.ItemId == lateItemId);
+            Assert.Equal(["meta:genre:comedy", "meta:genre:drama"],
+                Assert.Single(detail.Items[0].SourceExplanations, source => source.Source == "genre").Tags.Order());
+            var changes = await reopened.LoadPreviewChangesAsync(CancellationToken.None);
+            Assert.Equal(1100, changes.Count);
+            Assert.Equal(["meta:genre:comedy"], Assert.Single(changes, change => change.ItemId == lateItemId).AddedTags);
+            Assert.Equal(["meta:genre:drama"], (await reopened.LoadAsync(CancellationToken.None)).Items[lateItemId].LastAppliedTags);
+            Assert.Empty(host.UpdateAttempts);
 
-        var retained = allocations[999] - allocations[899];
-        var omitted = allocations[1099] - allocations[999];
-        Assert.True(omitted > 0 && omitted < retained * 0.8,
-            $"100 rows allocated {retained:N0} bytes before the cap and {omitted:N0} after it.");
+            var retained = allocations[999] - allocations[899];
+            var omitted = allocations[1099] - allocations[999];
+            Assert.True(omitted > 0 && omitted < retained * 0.8,
+                $"100 rows allocated {retained:N0} bytes before the cap and {omitted:N0} after it.");
+        }
     }
 
     [Theory]
@@ -152,21 +156,16 @@ public sealed partial class MetaTaggerRunnerTests
         var movie = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] };
         var config = new PluginConfiguration { ConfigurationRevision = "initial", EnableAudioLanguages = false };
         var host = new InMemoryMetaTaggerHost(config, [movie]);
-        var disk = new MetaTaggerStateStore(_directory);
-        var loads = 0;
-        var store = new ItemStateBoundary(disk, () =>
+        var store = new MetaTaggerStateStore(_directory, new StateSavedAction(() =>
         {
-            if (++loads == 2)
-            {
-                config.ConfigurationRevision = "actual";
-                config.GeneratedTagPrefix = "actual";
-                config.IncludeSeries = false;
-            }
-        });
+            config.ConfigurationRevision = "actual";
+            config.GeneratedTagPrefix = "actual";
+            config.IncludeSeries = false;
+        }));
         var runner = CreateRunner(host, store);
         await runner.PreviewItemAsync(movie.Id, CancellationToken.None);
         var summary = await runner.ApplyItemAsync(movie.Id, CancellationToken.None);
-        var detail = (await disk.LoadRunAsync(summary.RunId, CancellationToken.None))!;
+        var detail = (await store.LoadRunAsync(summary.RunId, CancellationToken.None))!;
         Assert.Equal("actual", detail.ConfigurationRevision);
         Assert.Equal("actual", detail.RecordedRules!["Generated tag prefix"]);
         Assert.Equal(["Movie"], detail.ItemTypes);

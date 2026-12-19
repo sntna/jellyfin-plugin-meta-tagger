@@ -24,7 +24,7 @@ public sealed partial class MetaTaggerRunner
         private readonly IMetaTaggerClock _clock = clock;
 
         internal async Task<ItemPlan> PlanAsync(Guid itemId, PluginConfiguration? draft, bool forApply, CancellationToken cancellationToken,
-            DateTimeOffset? started = null)
+            DateTimeOffset? started = null, MetaTaggerStateStore.LedgerCycle? cycle = null)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var item = _host.GetItem(itemId);
@@ -62,7 +62,8 @@ public sealed partial class MetaTaggerRunner
             MetaTaggerState state;
             if (forApply)
             {
-                state = await _stateStore.LoadAsync(cancellationToken).ConfigureAwait(false);
+                cycle ??= await _stateStore.BeginCycleAsync(false, cancellationToken).ConfigureAwait(false);
+                state = cycle.Records;
             }
             else
             {
@@ -95,7 +96,7 @@ public sealed partial class MetaTaggerRunner
             }
 
             // Item inspection and approval never claim untracked tags or consume maintenance actions.
-            var run = requested.Resolve(LedgerAccess.Available);
+            var run = requested.Resolve(cycle?.Access ?? LedgerAccess.Available);
             MetadataTagInput input;
             try { input = ProjectMetadata(item, configuration, state, cancellationToken, lookup); }
             catch (MediaStreamLookupException exception)
@@ -136,7 +137,7 @@ public sealed partial class MetaTaggerRunner
             inspection.PreservedTags = retained.Where(tag => !format.IsManual(tag)
                 && !inspection.OwnedTags.Contains(tag, StringComparer.OrdinalIgnoreCase)).ToArray();
             inspection.Status = merge.HasChangesToApply || merge.PreviewRemovedTags.Count > 0 ? "Changes" : "Up to date";
-            return new ItemPlan(inspection, item, configuration, state, result, input, expectedTags, eligibility, run);
+            return new ItemPlan(inspection, item, configuration, cycle, result, input, expectedTags, eligibility, run);
         }
 
         internal MetadataTagInput ProjectMetadata(BaseItem item, PluginConfiguration configuration, MetaTaggerState state,
@@ -162,7 +163,7 @@ public sealed partial class MetaTaggerRunner
     }
 
     private sealed record ItemPlan(MetaTaggerItemInspection Inspection, MediaBrowser.Controller.Entities.BaseItem? Item,
-        PluginConfiguration? Configuration, MetaTaggerState? State, MetadataTagProcessResult? Result, MetadataTagInput? Input,
+        PluginConfiguration? Configuration, MetaTaggerStateStore.LedgerCycle? Cycle, MetadataTagProcessResult? Result, MetadataTagInput? Input,
         System.Collections.Immutable.ImmutableArray<string> ExpectedTags, GenerationPolicy.Snapshot? Eligibility = null, RunPlan? Run = null);
 
     private sealed class MediaStreamLookupException(Exception innerException)

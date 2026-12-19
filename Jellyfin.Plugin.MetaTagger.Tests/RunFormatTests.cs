@@ -20,7 +20,7 @@ public sealed partial class MetaTaggerRunnerTests
             var settings = new PluginConfiguration { GeneratedTagPrefix = "", TagSeparator = "a" };
             var movies = new[] { new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] },
                 new Movie { Id = Guid.NewGuid(), Genres = ["Comedy"] } };
-            var store = new InMemoryMetaTaggerStateStore(new());
+            var store = new MetaTaggerStateStore(fixture._directory);
             var runner = fixture.CreateRunner(new InMemoryMetaTaggerHost(settings, movies), store);
 
             await new PreviewMetadataTagTask(runner).ExecuteAsync(new NoOpProgress(), CancellationToken.None);
@@ -40,7 +40,7 @@ public sealed partial class MetaTaggerRunnerTests
                 Id = Guid.NewGuid(), Genres = ["Drama", "Comedy", "Adventure"],
                 Tags = ["favorite", "classic", "manual:keep", "meta:genre:music"]
             }).ToArray();
-            var store = new InMemoryMetaTaggerStateStore(new());
+            var store = new MetaTaggerStateStore(fixture._directory);
             var runner = fixture.CreateRunner(new InMemoryMetaTaggerHost(settings, movies), store);
             var task = new PreviewMetadataTagTask(runner);
             var progress = new NoOpProgress();

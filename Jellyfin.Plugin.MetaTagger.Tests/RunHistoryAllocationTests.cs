@@ -86,7 +86,7 @@ public sealed class RunHistoryAllocationTests(ITestOutputHelper output) : IDispo
 
     private static long MeasureAllocations(MetaTaggerRunRecord[] runs, MetaTaggerRunItem item, int count)
     {
-        var start = GC.GetAllocatedBytesForCurrentThread();
+        var start = GC.GetTotalAllocatedBytes(precise: true);
         foreach (var run in runs)
         {
             for (var index = 0; index < count; index++)
@@ -94,7 +94,7 @@ public sealed class RunHistoryAllocationTests(ITestOutputHelper output) : IDispo
                 run.AddItem(item);
             }
         }
-        return GC.GetAllocatedBytesForCurrentThread() - start;
+        return GC.GetTotalAllocatedBytes(precise: true) - start;
     }
 
     public void Dispose()

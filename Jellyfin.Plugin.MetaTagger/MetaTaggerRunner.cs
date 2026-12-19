@@ -27,7 +27,7 @@ public sealed partial class MetaTaggerRunner
         IMediaSourceManager mediaSourceManager,
         MetadataProjectionService metadataProjectionService,
         MetadataTagProcessor processor,
-        MetaTaggerStateStore stateStore,
+        IMetaTaggerStateStore stateStore,
         ILogger<MetaTaggerRunner> logger,
         IMetaTaggerClock clock)
         : this(
@@ -51,7 +51,7 @@ public sealed partial class MetaTaggerRunner
         _host = host;
         _generation = new GenerationPolicy(stateStore, host.SaveGenerationState, () => host.GetItems(SupportedGenerationTypes), clock);
         _itemEvaluation = new ItemEvaluation(host, metadataProjectionService, processor, stateStore, logger, clock);
-        _itemExecution = new ItemExecution(host, processor, stateStore, clock, logger, _itemEvaluation);
+        _itemExecution = new ItemExecution(host, processor, clock, logger, _itemEvaluation);
         _stateStore = stateStore;
         _logger = logger;
         _clock = clock;
@@ -224,7 +224,7 @@ public sealed partial class MetaTaggerRunner
             request.ClearGeneratedTags ? (requested.PreviewOnly ? "Cleanup preview" : "Cleanup apply") : (requested.PreviewOnly ? "Preview" : "Apply"),
             request.CleanupItemId?.ToString("N") ?? (request.ClearGeneratedTags ? "Entire library" : "Configured item types across all libraries"),
             summary.Invocation, includedItemTypes.Select(type => type.ToString()).ToArray(), configuration, requested.Rules);
-        MetaTaggerRunCursor? activeCursor = null;
+        MetaTaggerStateStore.LedgerCycle? activeCycle = null;
         await PublishHistoryAsync(record).ConfigureAwait(false);
         try
         {
@@ -242,8 +242,13 @@ public sealed partial class MetaTaggerRunner
                 return summary;
             }
 
-            var (state, ledger) = await PrepareLedgerAsync(requested, cancellationToken).ConfigureAwait(false);
-            var plan = requested.Resolve(ledger);
+            var cycle = await _stateStore.BeginCycleAsync(requested.NeedsWriteProbe, cancellationToken).ConfigureAwait(false);
+            if (cycle.Error is { } error)
+            {
+                _logger.LogError(error, "Meta Tagger could not prepare its tracking ledger. Falling back to Preview.");
+            }
+            var state = cycle.Records;
+            var plan = requested.Resolve(cycle.Access);
             var options = plan.Options;
             summary.PreviewOnly = options.PreviewOnly;
             if (plan.PreviewFallback) { summary.Outcome = "Preview fallback"; }
@@ -271,37 +276,12 @@ public sealed partial class MetaTaggerRunner
             var itemsById = ItemsById(scopedItems);
             var scopedItemIds = itemsById.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
             var runProfileKey = plan.ProfileKey(generation);
-            var cursorChanged = false;
-            if (options.ApprovedCleanupChanges is not null)
-            {
-                // A fresh approval covers its entire preview, even after an earlier cleanup stopped.
-                state.RunCursors.Remove(runProfileKey);
-            }
-
-            // A retry must capture the current library if an earlier attempt saved a cursor
-            // but failed before publishing its new authorization.
-            if (generation.RestartCycle || !state.RunCursors.TryGetValue(runProfileKey, out var cursor))
-            {
-                cursor = new MetaTaggerRunCursor
-                {
-                    PendingItemIds = itemsById.Keys
-                        .Order(StringComparer.Ordinal)
-                        .ToArray()
-                };
-                state.RunCursors[runProfileKey] = cursor;
-                cursorChanged = ledger != LedgerAccess.Unreadable;
-            }
-            else if (cursor!.PendingItemIds.Skip(cursor.NextIndex).Any(id => !scopedItemIds.Contains(id)))
-            {
-                cursor.PendingItemIds = cursor.PendingItemIds.Skip(cursor.NextIndex).Where(scopedItemIds.Contains).ToArray();
-                cursor.NextIndex = 0;
-                cursorChanged = ledger != LedgerAccess.Unreadable && !options.PreviewOnly;
-            }
-
-            var generationSnapshot = await generation.StartAsync(cursorChanged,
-                () => _stateStore.SaveAsync(state, cancellationToken), cancellationToken).ConfigureAwait(false);
-            activeCursor = cursor;
-            var itemContext = new LibraryItemContext(configuration, state, cursor, runProfileKey, [], plan, generationSnapshot, budget, started, summary);
+            var generationSnapshot = await generation.StartAsync(
+                () => cycle.StartLibraryAsync(runProfileKey, scopedItemIds,
+                    generation.RestartCycle || options.ApprovedCleanupChanges is not null, cancellationToken),
+                cancellationToken).ConfigureAwait(false);
+            activeCycle = cycle;
+            var itemContext = new LibraryItemContext(configuration, cycle, plan, generationSnapshot, budget, started, summary);
             await ProcessLibraryItemsAsync(itemContext, itemsById, record, previewChanges, missingRecordedTags,
                 progress, cancellationToken).ConfigureAwait(false);
             if (summary.ItemsRemaining == 0)
@@ -313,14 +293,6 @@ public sealed partial class MetaTaggerRunner
                         scopedItemIds,
                         includedItemTypes.Select(itemType => itemType.ToString()));
                 }
-
-                state.RunCursors.Remove(runProfileKey);
-            }
-
-            if (options.ApprovedCleanupChanges is not null)
-            {
-                // The consumed approval cannot resume. Remaining work needs another preview.
-                state.RunCursors.Remove(runProfileKey);
             }
 
             if (options.PreviewOnly && previewChanges.Count > 0)
@@ -332,7 +304,8 @@ public sealed partial class MetaTaggerRunner
                 summary.PreviewChangesExported = previewChanges.Count;
             }
 
-            if (ledger != LedgerAccess.Unreadable) { await _stateStore.SaveAsync(state, cancellationToken).ConfigureAwait(false); }
+            // A consumed cleanup approval cannot resume without another preview.
+            await cycle.FinishAsync(options.ApprovedCleanupChanges is not null, cancellationToken).ConfigureAwait(false);
             stopwatch.Stop();
             summary.ElapsedMilliseconds = stopwatch.Elapsed.TotalMilliseconds;
 
@@ -387,7 +360,7 @@ public sealed partial class MetaTaggerRunner
         {
             stopwatch.Stop();
             summary.ElapsedMilliseconds = stopwatch.Elapsed.TotalMilliseconds;
-            if (activeCursor is not null) { summary.ItemsRemaining = ItemsRemaining(activeCursor); }
+            if (activeCycle is not null) { summary.ItemsRemaining = activeCycle.Remaining; }
             await PublishHistoryAsync(record, finished: true).ConfigureAwait(false);
         }
     }
@@ -396,23 +369,21 @@ public sealed partial class MetaTaggerRunner
         Dictionary<string, BaseItem> itemsById, MetaTaggerRunRecord record, List<MetaTaggerPreviewChange> previewChanges,
         List<string>? missingRecordedTags, IProgress<double> progress, CancellationToken cancellationToken)
     {
-        var cursor = itemContext.Cursor;
+        var cycle = itemContext.Cycle;
         var budget = itemContext.Budget;
         var summary = itemContext.Summary;
-        var startingIndex = cursor.NextIndex;
-        var cycleSize = ItemsRemaining(cursor);
+        var cycleSize = cycle.Remaining;
         summary.ItemsRemaining = cycleSize;
         var historyPublished = _clock.UtcNow;
-        while (cursor.NextIndex < cursor.PendingItemIds.Length)
+        while (cycle.Current is { } itemId)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (budget.ShouldStopBeforeItem(summary, _clock.UtcNow, out var budgetReason))
             {
-                MetaTaggerRunBudget.MarkBudgetLimitReached(summary, budgetReason, ItemsRemaining(cursor));
+                MetaTaggerRunBudget.MarkBudgetLimitReached(summary, budgetReason, cycle.Remaining);
                 break;
             }
 
-            var itemId = cursor.PendingItemIds[cursor.NextIndex];
             var item = itemsById[itemId];
             summary.ItemsScanned++;
             try
@@ -434,16 +405,16 @@ public sealed partial class MetaTaggerRunner
             }
             finally
             {
-                summary.ItemsRemaining = ItemsRemaining(cursor);
+                summary.ItemsRemaining = cycle.Remaining;
                 historyPublished = await PublishHistoryProgressAsync(record, historyPublished).ConfigureAwait(false);
                 if (cycleSize > 0)
                 {
-                    progress.Report((cursor.NextIndex - startingIndex) * 100d / cycleSize);
+                    progress.Report((cycleSize - cycle.Remaining) * 100d / cycleSize);
                 }
             }
         }
 
-        summary.ItemsRemaining = ItemsRemaining(cursor);
+        summary.ItemsRemaining = cycle.Remaining;
     }
 
     private static Dictionary<string, BaseItem> ItemsById(IEnumerable<BaseItem> items)
@@ -455,25 +426,6 @@ public sealed partial class MetaTaggerRunner
         }
 
         return itemsById;
-    }
-
-    private static void AdvanceCursor(MetaTaggerRunCursor cursor, string itemId)
-    {
-        if (cursor.NextIndex >= cursor.PendingItemIds.Length
-            || !string.Equals(
-                cursor.PendingItemIds[cursor.NextIndex],
-                itemId,
-                StringComparison.OrdinalIgnoreCase))
-        {
-            throw new InvalidOperationException("The run cursor can advance only its current pending item.");
-        }
-
-        cursor.NextIndex++;
-    }
-
-    private static int ItemsRemaining(MetaTaggerRunCursor cursor)
-    {
-        return Math.Max(0, cursor.PendingItemIds.Length - cursor.NextIndex);
     }
 
     private static void AddCounts(MetaTaggerRunSummary summary, TagMergeResult merge, TagFormat format)
@@ -496,36 +448,6 @@ public sealed partial class MetaTaggerRunner
                 ? count + 1
                 : 1;
         }
-    }
-
-    private async Task<(MetaTaggerState State, LedgerAccess Access)> PrepareLedgerAsync(
-        BoundRun requested, CancellationToken cancellationToken)
-    {
-        MetaTaggerState state;
-        try
-        {
-            state = await _stateStore.LoadAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception exception) when (exception is not OperationCanceledException)
-        {
-            _logger.LogError(exception, "Meta Tagger could not read its tracking ledger; forcing preview-safe cleanup.");
-            return (new MetaTaggerState(), LedgerAccess.Unreadable);
-        }
-
-        if (requested.NeedsWriteProbe)
-        {
-            try
-            {
-                await _stateStore.SaveAsync(state, cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception exception) when (exception is not OperationCanceledException)
-            {
-                _logger.LogError(exception, "Meta Tagger could not write its tracking ledger; forcing preview-only cleanup.");
-                return (state, LedgerAccess.WriteFailed);
-            }
-        }
-
-        return (state, LedgerAccess.Available);
     }
 
     private static bool ShouldPruneLedger(MetaTaggerRunOptions options)
