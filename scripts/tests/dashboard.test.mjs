@@ -3694,3 +3694,42 @@ test('reopening after item Apply finishes replaces the old running message with 
     assert.match(page.element('ItemRunFeedback').textContent, /Completed.*Items updated: 1/);
     assert.equal(page.element('StopItemButton').disabled, true);
 });
+
+test('Activity shows saved settings after a recovered item Apply finishes', async () => {
+    const page = dashboard();
+    await page.event('MetaTaggerConfigPage', 'pageshow');
+    await page.respond('MetaTagger/RunHandles/Current', { RunId: 'single', ItemId: 'movie', State: 'Running' });
+    await page.respond('load-settings', { IsEnabled: true });
+    assert.equal(page.element('SettingsFeedback').textContent, 'Settings loaded.');
+    await page.tick();
+    await page.respond('MetaTagger/RunHandles/single', { RunId: 'single', ItemId: 'movie', Summary: { Outcome: 'Completed', WritesApplied: 1 } });
+    assert.match(page.element('ItemRunFeedback').textContent, /Completed.*Items updated: 1/);
+    assert.equal(page.element('TaskFeedback').textContent, 'Ready to preview with saved settings.');
+});
+
+test('Activity shows tagging off while a recovered item Apply is queued', async () => {
+    const page = dashboard();
+    await page.event('MetaTaggerConfigPage', 'pageshow');
+    await page.respond('MetaTagger/RunHandles/Current', { runId: 'single', itemId: 'movie', state: 'Queued' });
+    await page.respond('load-settings', { IsEnabled: false });
+    assert.equal(page.element('TaskFeedback').textContent, 'Tagging is off. Turn it on in Settings and save to run a preview.');
+    assert.equal(page.element('StopItemButton').disabled, false);
+});
+
+test('Activity follows edits, discard and save when item recovery arrives after settings', async () => {
+    const page = dashboard();
+    await page.event('MetaTaggerConfigPage', 'pageshow');
+    await page.respond('load-settings', { IsEnabled: true, GeneratedTagPrefix: 'meta', ManualTagPrefix: 'manual', TagSeparator: ':' });
+    await page.respond('MetaTagger/RunHandles/Current', { runId: 'single', itemId: 'movie', state: 'Running' });
+    assert.equal(page.element('TaskFeedback').textContent, 'Ready to preview with saved settings.');
+    await page.edit('IsEnabled', false);
+    assert.equal(page.element('TaskFeedback').textContent, 'Save settings before running a preview.');
+    await page.click('DiscardSettingsButton');
+    assert.equal(page.element('TaskFeedback').textContent, 'Ready to preview with saved settings.');
+    await page.edit('IsEnabled', false);
+    await page.click('SaveSettingsButton');
+    await page.respond('load-settings', {});
+    await page.respond('save-settings', {});
+    assert.equal(page.element('TaskFeedback').textContent, 'Tagging is off. Turn it on in Settings and save to run a preview.');
+    assert.equal(page.element('StopItemButton').disabled, false);
+});

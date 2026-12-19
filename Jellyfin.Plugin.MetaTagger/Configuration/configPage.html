@@ -3955,6 +3955,16 @@
                     document.querySelector('#ReviewAllItemsButton').hidden = true;
                 }
 
+                function updateActivitySettingsFeedback() {
+                    // Only library progress shares Activity's status with settings.
+                    if (following && !field(following, 'itemId')) { return; }
+                    setFeedbackTone('TaskFeedback', hasUnsavedChanges ? 'warning' : 'neutral');
+                    document.querySelector('#TaskFeedback').textContent = hasUnsavedChanges
+                        ? 'Save settings before running a preview.'
+                        : field(savedConfiguration, 'isEnabled') ? 'Ready to preview with saved settings.'
+                        : 'Tagging is off. Turn it on in Settings and save to run a preview.';
+                }
+
                 function markSettingsChanged(event) {
                     // The form also holds removal controls and the example search. Only settings are drafts.
                     if (event && event.target && !isSettingsControl(event.target.id)) { return; }
@@ -3963,10 +3973,7 @@
                     hasUnsavedChanges = true;
                     setSettingsFeedback(unsavedMessage, false);
                     setFeedbackTone('SettingsFeedback', 'warning');
-                    if (!following) {
-                        document.querySelector('#TaskFeedback').textContent = 'Save settings before running a preview.';
-                        setFeedbackTone('TaskFeedback', 'warning');
-                    }
+                    updateActivitySettingsFeedback();
                     markPreviewOutOfDate();
                     renderRecordedStatus();
                 }
@@ -4223,10 +4230,7 @@
                                 if (loadEpoch === sessionEpoch && !runBusy()) { loadRuns(); }
                             });
                             setSettingsFeedback('Settings loaded.', false);
-                            if (!following) {
-                                document.querySelector('#TaskFeedback').textContent = field(config, 'isEnabled')
-                                    ? 'Ready to preview with saved settings.' : 'Tagging is off. Turn it on in Settings and save to run a preview.';
-                            }
+                            updateActivitySettingsFeedback();
                         }, function () {
                             document.querySelector('#PageLoadError').hidden = false;
                             document.querySelector('#TaskFeedback').textContent = 'Settings unavailable. Reload the page to enable previews.';
@@ -4319,7 +4323,7 @@
                             hasUnsavedChanges = false;
                             savedConfigurationRevision = null;
                             setSettingsFeedback(field(draft, 'isEnabled') ? 'Settings saved. Select Check changes first to check for tag differences.' : 'Settings saved. Tagging is off. Maintenance is still available.', false);
-                            if (!following) { setFeedbackTone('TaskFeedback', 'neutral'); document.querySelector('#TaskFeedback').textContent = field(draft, 'isEnabled') ? 'Ready to preview with saved settings.' : 'Tagging is off. Turn it on in Settings and save to run a preview.'; }
+                            updateActivitySettingsFeedback();
                             markPreviewOutOfDate(true);
                             runRequest('configurationRevision', function () {
                                 return ApiClient.getJSON(ApiClient.getUrl('MetaTagger/ConfigurationRevision'));
@@ -4350,10 +4354,7 @@
                     invalidateItem('Unsaved settings discarded. Preview this item again.');
                     invalidateCleanup('Unsaved settings discarded. Preview tag removal again.');
                     scheduleExample();
-                    if (!following) {
-                        setFeedbackTone('TaskFeedback', 'neutral');
-                        document.querySelector('#TaskFeedback').textContent = field(savedConfiguration, 'isEnabled') ? 'Ready to preview with saved settings.' : 'Tagging is off. Turn it on in Settings and save to run a preview.';
-                    }
+                    updateActivitySettingsFeedback();
                     setSettingsFeedback('Unsaved settings discarded.', false);
                     setFeedbackTone('SettingsFeedback', 'neutral');
                     renderRecordedStatus();
