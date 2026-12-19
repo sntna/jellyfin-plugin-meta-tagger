@@ -224,6 +224,7 @@ public sealed class JellyfinMetaTaggerHostTests
         public BaseItem? CurrentItem { get; set; }
         public Guid LibraryId { get; set; }
         public InternalItemsQuery? BrowseQuery { get; set; }
+        public InternalItemsQuery? ListQuery { get; private set; }
         public BaseItem[]? BrowseItems { get; set; }
 
         protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
@@ -244,6 +245,7 @@ public sealed class JellyfinMetaTaggerHostTests
             if (targetMethod?.Name == nameof(ILibraryManager.GetItemList)
                 && args is [InternalItemsQuery query])
             {
+                ListQuery = query;
                 return CurrentItem is { } item && query.ItemIds.Contains(item.Id) ? new BaseItem[] { item } : [];
             }
 

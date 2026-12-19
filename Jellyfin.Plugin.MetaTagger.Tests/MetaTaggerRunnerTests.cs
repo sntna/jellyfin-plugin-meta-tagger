@@ -1,9 +1,11 @@
+using System.Reflection;
 using System.Text.Json;
 using Jellyfin.Data.Enums;
 using Jellyfin.Plugin.MetaTagger;
 using Jellyfin.Plugin.MetaTagger.Configuration;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Entities;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -820,7 +822,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
     }
 
     [Fact]
-    public async Task Cleanup_PreviewThenApply_RemovesOwnedTagsAcrossAllTypesWhileTaggingIsDisabled()
+    public async Task Cleanup_PreviewThenApply_QueriesOnlySupportedTypesWhileTaggingIsDisabled()
     {
         var configuration = ConfigurationWithNoItemTypes();
         configuration.IsEnabled = false;
@@ -831,7 +833,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
             Genres = ["Animation"],
             Tags = ["meta:genre:animation", "custom:old-tag", "meta:unowned", "Favorite", "manual:note"]
         };
-        var audio = new MediaBrowser.Controller.Entities.Audio.Audio
+        var video = new Video
         {
             Id = Guid.Parse("02020202-0202-0202-0202-020202020202"),
             Tags = ["old:genre:rock", "Music"]
@@ -842,13 +844,13 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
             ItemId = movie.Id.ToString("N"), ItemType = "Movie",
             LastAppliedTags = ["meta:genre:animation", "custom:old-tag", "manual:note"]
         };
-        state.Items[audio.Id.ToString("N")] = new MetaTaggerStateItem
+        state.Items[video.Id.ToString("N")] = new MetaTaggerStateItem
         {
-            ItemId = audio.Id.ToString("N"), ItemType = "Audio", LastAppliedTags = ["old:genre:rock"]
+            ItemId = video.Id.ToString("N"), ItemType = "Video", LastAppliedTags = ["old:genre:rock"]
         };
         var store = new MetaTaggerStateStore(_directory);
         await store.SaveAsync(state, CancellationToken.None);
-        var host = new InMemoryMetaTaggerHost(configuration, [movie, audio]);
+        var host = new InMemoryMetaTaggerHost(configuration, [movie, video]);
         var runner = CreateRunner(host, store);
 
         var preview = await runner.PreviewCleanupAsync(null, new NoOpProgress(), CancellationToken.None);
@@ -856,15 +858,18 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         Assert.Equal(2, preview.Changes.Count);
         Assert.All(preview.Changes, change => Assert.Empty(change.AddedTags));
         Assert.Empty(host.UpdateAttempts);
-        Assert.All(host.Queries, Assert.Empty);
+        BaseItemKind[] supported = [BaseItemKind.Movie, BaseItemKind.Series, BaseItemKind.Episode, BaseItemKind.Video];
+        Assert.Equal(supported, Assert.Single(host.Queries));
+        host.Queries.Clear();
         Assert.NotNull(preview.Token);
 
         var summary = await runner.ApplyCleanupAsync(preview.Token!, new NoOpProgress(), CancellationToken.None);
 
+        Assert.Equal(supported, Assert.Single(host.Queries));
         Assert.Equal(2, summary.WritesApplied);
         Assert.Equal(["meta:unowned", "Favorite", "manual:note"], movie.Tags);
-        Assert.Equal(["Music"], audio.Tags);
-        Assert.Empty((await store.LoadAsync(CancellationToken.None)).Items[audio.Id.ToString("N")].LastAppliedTags);
+        Assert.Equal(["Music"], video.Tags);
+        Assert.Empty((await store.LoadAsync(CancellationToken.None)).Items[video.Id.ToString("N")].LastAppliedTags);
     }
 
     [Fact]
@@ -905,6 +910,70 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         Assert.Equal(["meta:genre:drama"], state.Items[other.Id.ToString("N")].LastAppliedTags);
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             runner.ApplyCleanupAsync(preview.Token!, new NoOpProgress(), CancellationToken.None));
+    }
+
+    [Fact]
+    public void SearchCleanupItems_RequestsOnlyFirstFiftySupportedMatchesAndOrdersResults()
+    {
+        var manager = DispatchProxy.Create<ILibraryManager, JellyfinMetaTaggerHostTests.LibraryManagerProxy>();
+        var library = (JellyfinMetaTaggerHostTests.LibraryManagerProxy)(object)manager;
+        var first = new Movie
+        {
+            Id = Guid.Parse("00000000-0000-0000-0000-000000000001"), Name = "dune", Path = "/movies/dune.mkv"
+        };
+        var second = new Movie { Id = Guid.Parse("00000000-0000-0000-0000-000000000002"), Name = "Dune" };
+        library.BrowseItems =
+        [
+            .. Enumerable.Range(1, 49).Select(i => new Movie { Id = Guid.NewGuid(), Name = $"Dune {i:D2}" }),
+            second, first
+        ];
+        var runner = CreateRunner(new JellyfinMetaTaggerHost(manager));
+
+        var results = runner.SearchCleanupItems("  Dune  ").ToArray();
+
+        Assert.Null(library.ListQuery);
+        var query = Assert.IsType<InternalItemsQuery>(library.BrowseQuery);
+        Assert.Equal("Dune", query.SearchTerm);
+        Assert.Equal(0, query.StartIndex);
+        Assert.Equal(50, query.Limit);
+        Assert.Equal([BaseItemKind.Movie, BaseItemKind.Series, BaseItemKind.Episode, BaseItemKind.Video], query.IncludeItemTypes);
+        Assert.Equal(50, results.Length);
+        Assert.Equal(first.Id, results[0].ItemId);
+        Assert.Equal("dune", results[0].Name);
+        Assert.Equal("Movie", results[0].ItemType);
+        Assert.Equal("/movies/dune.mkv", results[0].Path);
+        Assert.Equal(second.Id, results[1].ItemId);
+        Assert.Equal("Dune 48", results[^1].Name);
+    }
+
+    [Theory]
+    [InlineData("abcdef01-2345-6789-abcd-ef0123456789")]
+    [InlineData(" ABCDEF0123456789ABCDEF0123456789 ")]
+    public void SearchCleanupItems_LooksUpOnlyTheRequestedId(string term)
+    {
+        var manager = DispatchProxy.Create<ILibraryManager, JellyfinMetaTaggerHostTests.LibraryManagerProxy>();
+        var library = (JellyfinMetaTaggerHostTests.LibraryManagerProxy)(object)manager;
+        var id = Guid.Parse("abcdef01-2345-6789-abcd-ef0123456789");
+        library.CurrentItem = new Movie { Id = id, Name = "Dune", Path = "/movies/dune.mkv" };
+        var runner = CreateRunner(new JellyfinMetaTaggerHost(manager));
+
+        var match = Assert.Single(runner.SearchCleanupItems(term));
+
+        Assert.Equal(id, match.ItemId);
+        Assert.Equal("Dune", match.Name);
+        Assert.Equal("Movie", match.ItemType);
+        Assert.Equal("/movies/dune.mkv", match.Path);
+        Assert.Null(library.BrowseQuery);
+        Assert.Equal([id], library.ListQuery!.ItemIds);
+    }
+
+    [Fact]
+    public void SearchCleanupItems_ExcludesUnsupportedItemsEvenById()
+    {
+        var audio = new MediaBrowser.Controller.Entities.Audio.Audio { Id = Guid.NewGuid(), Name = "Song" };
+        var runner = CreateRunner(new InMemoryMetaTaggerHost(ConfigurationWithNoItemTypes(), [audio]));
+
+        Assert.Empty(runner.SearchCleanupItems(audio.Id.ToString("N")));
     }
 
     [Fact]
@@ -2601,6 +2670,16 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         {
             return CurrentItems.FirstOrDefault(item => item.Id == itemId);
         }
+
+        public MetaTaggerItemPage BrowseItems(
+            string searchTerm, Guid? libraryId, int startIndex, int limit, Guid? parentId = null, bool hierarchical = false)
+            => new()
+            {
+                Items = CurrentItems.Where(item => item.Name.Contains(searchTerm, StringComparison.OrdinalIgnoreCase))
+                    .Skip(startIndex).Take(limit)
+                    .Select(item => new MetaTaggerBrowserItem { ItemId = item.Id, Name = item.Name, ItemType = item.GetType().Name })
+                    .ToArray()
+            };
 
         public Task UpdateItemTagsAsync(
             BaseItem item,

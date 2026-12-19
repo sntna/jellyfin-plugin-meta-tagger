@@ -16,6 +16,7 @@ public sealed class MetaTaggerBrowserItem
     public Guid ItemId { get; init; }
     public string Name { get; init; } = string.Empty;
     public string ItemType { get; init; } = string.Empty;
+    internal string? Path { get; init; }
     public int? Year { get; init; }
     public bool HasPrimaryImage { get; init; }
     public IReadOnlyList<Guid> ArtworkItemIds { get; init; } = [];
