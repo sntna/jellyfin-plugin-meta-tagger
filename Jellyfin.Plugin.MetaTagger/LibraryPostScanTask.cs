@@ -37,6 +37,14 @@ public sealed class LibraryPostScanTask : ILibraryPostScanTask
             }
         }
 
-        await _runner.RunLibraryAsync(RunRequest.PostScan, progress, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await _runner.RunLibraryAsync(RunRequest.PostScan, progress, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // The dashboard stopped this run. Jellyfin rethrows cancellation from a post-scan task,
+            // which would skip its later post-scan tasks and mark the whole library scan cancelled.
+        }
     }
 }

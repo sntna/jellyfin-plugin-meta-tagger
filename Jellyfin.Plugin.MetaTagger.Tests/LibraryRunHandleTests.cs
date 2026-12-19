@@ -69,4 +69,71 @@ public sealed partial class MetaTaggerRunnerTests
         var record = Assert.Single(await store.LoadRunsAsync(CancellationToken.None));
         Assert.Equal(record.RunId, runner.GetCurrentRun()?.RunId);
     }
+
+    [Fact]
+    public async Task PostScan_StoppedFromDashboard_ReturnsToJellyfinAndRecordsCancelled()
+    {
+        var config = new PluginConfiguration { RunAfterLibraryScan = true, MinimumMinutesBetweenAutoRuns = 0 };
+        var pause = new PauseIO();
+        var store = new MetaTaggerStateStore(_directory) { BeforeIO = pause.WaitAsync };
+        var clock = new ItemApprovalClock();
+        var runner = CreateRunner(new InMemoryMetaTaggerHost(config, [new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] }]), store, clock);
+        var controller = new MetaTaggerDashboardController(store, () => config, runner);
+        // Jellyfin's scan token is never cancelled. Only the dashboard stops the run.
+        var scan = new LibraryPostScanTask(runner, store, clock).Run(new NoOpProgress(), CancellationToken.None);
+        await pause.Entered.WaitAsync(AsyncTestTimeout);
+        var running = runner.GetCurrentRun()!;
+        Assert.Equal("Running", running.State);
+
+        Assert.IsType<AcceptedResult>(controller.CancelRun(running.RunId));
+        pause.Release();
+
+        // Jellyfin 12 rethrows OperationCanceledException from a post-scan task and abandons the scan.
+        Assert.Null(await Record.ExceptionAsync(() => scan.WaitAsync(AsyncTestTimeout)));
+        Assert.Equal("Cancelled", controller.GetRunStatus(running.RunId).Value!.State);
+        Assert.Equal("Cancelled", (await controller.GetRunAsync(running.RunId, CancellationToken.None)).Value!.Outcome);
+    }
+
+    [Fact]
+    public async Task PostScan_StoppedFromDashboardWhileQueued_ReturnsToJellyfin()
+    {
+        var config = new PluginConfiguration { RunAfterLibraryScan = true, MinimumMinutesBetweenAutoRuns = 0 };
+        var pause = new PauseIO();
+        var store = new MetaTaggerStateStore(_directory) { BeforeIO = pause.WaitAsync };
+        var clock = new ItemApprovalClock();
+        var runner = CreateRunner(new InMemoryMetaTaggerHost(config, [new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] }]), store, clock);
+        var controller = new MetaTaggerDashboardController(store, () => config, runner);
+        var removalPreview = runner.PreviewCleanupAsync(null, new NoOpProgress(), CancellationToken.None);
+        await pause.Entered.WaitAsync(AsyncTestTimeout);
+        try
+        {
+            var scan = new LibraryPostScanTask(runner, store, clock).Run(new NoOpProgress(), CancellationToken.None);
+            var queued = runner.GetCurrentRun()!;
+            Assert.Equal("Queued", queued.State);
+
+            Assert.IsType<AcceptedResult>(controller.CancelRun(queued.RunId));
+
+            Assert.Null(await Record.ExceptionAsync(() => scan.WaitAsync(AsyncTestTimeout)));
+            Assert.Equal("Cancelled", controller.GetRunStatus(queued.RunId).Value!.State);
+        }
+        finally { pause.Release(); }
+        await removalPreview.WaitAsync(AsyncTestTimeout);
+    }
+
+    [Fact]
+    public async Task PostScan_CancelledByJellyfin_StillThrowsSoJellyfinStopsTheScan()
+    {
+        var config = new PluginConfiguration { RunAfterLibraryScan = true, MinimumMinutesBetweenAutoRuns = 0 };
+        var pause = new PauseIO();
+        var store = new MetaTaggerStateStore(_directory) { BeforeIO = pause.WaitAsync };
+        var clock = new ItemApprovalClock();
+        var runner = CreateRunner(new InMemoryMetaTaggerHost(config, [new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] }]), store, clock);
+        using var libraryScan = new CancellationTokenSource();
+        var scan = new LibraryPostScanTask(runner, store, clock).Run(new NoOpProgress(), libraryScan.Token);
+        await pause.Entered.WaitAsync(AsyncTestTimeout);
+
+        await libraryScan.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => scan.WaitAsync(AsyncTestTimeout));
+    }
 }
