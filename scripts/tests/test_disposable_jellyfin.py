@@ -1,4 +1,4 @@
-"""Lifecycle tests substitute only Docker and the HTTP readiness check."""
+"""Tests for disposable Jellyfin lifecycle and timing commands."""
 import argparse
 import contextlib
 import importlib.util
@@ -9,11 +9,122 @@ import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
+import xml.etree.ElementTree as ET
 from unittest.mock import Mock, patch
 
 spec = importlib.util.spec_from_file_location('disposable', pathlib.Path(__file__).parents[1] / 'disposable-jellyfin.py')
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
+
+
+class LibraryTimingTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = pathlib.Path(temp.name).resolve()
+        dll = self.root / 'Jellyfin.Plugin.MetaTagger/bin/Release/net10.0/Jellyfin.Plugin.MetaTagger.dll'
+        dll.parent.mkdir(parents=True)
+        dll.write_bytes(b'build')
+        self.movies = 2
+        self.scanned = 2
+        self.writes = 2
+        self.enterContext(patch('subprocess.run', self.docker))
+        self.enterContext(patch('urllib.request.urlopen', self.jellyfin))
+
+    def command(self, *args):
+        output = io.StringIO()
+        self.stderr = io.StringIO()
+        with patch.object(module, 'ROOT', self.root), patch('sys.argv', ['disposable', 'time-library', *args]), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(self.stderr):
+            try:
+                module.main()
+            except SystemExit as error:
+                return error.code, output.getvalue()
+        return 0, output.getvalue()
+
+    def docker(self, command, **kwargs):
+        if '/usr/lib/jellyfin-ffmpeg/ffmpeg' in command:
+            media = pathlib.Path(command[command.index('-v') + 1].removesuffix(':/media'))
+            (media / 'generated-sample.mp4').write_bytes(b'generated movie')
+        if 'inspect' in command:
+            directory, = (self.root / '.jellyfin-test').iterdir()
+            meta = json.loads((directory / 'disposable.json').read_text())
+            inspection = {'Config': {'Labels': {module.LABEL: meta['id']}},
+                          'HostConfig': {'PortBindings': {'8096/tcp': [{'HostIp': '127.0.0.1', 'HostPort': '8097'}]}},
+                          'Mounts': [{'Source': str(directory / 'config'), 'Destination': '/config'}]}
+            return SimpleNamespace(stdout=json.dumps([inspection]))
+        return SimpleNamespace(stdout='container-id')
+
+    def jellyfin(self, request, **kwargs):
+        path = request.selector.split('?')[0]
+        data = None
+        if path == '/System/Info/Public':
+            data = {'Version': '12.0.0'}
+        elif path == '/Users/AuthenticateByName':
+            data = {'AccessToken': 'local', 'User': {'Id': 'admin'}}
+        elif path.endswith('/Configuration'):
+            data = {}
+        elif path == '/ScheduledTasks':
+            data = [{'Key': key, 'Id': key} for key in
+                    ('RefreshLibrary', 'MetaTaggerPreviewTags', 'MetaTaggerApplyTags')]
+        elif path.startswith('/ScheduledTasks/Running/'):
+            self.running = path.split('/')[-1]
+        elif path.startswith('/ScheduledTasks/'):
+            data = {'State': 'Idle', 'LastExecutionResult': {'Status': 'Completed'}}
+        elif path == '/Items':
+            data = {'TotalRecordCount': self.movies}
+        elif path == '/MetaTagger/Preview':
+            preview = self.running == 'MetaTaggerPreviewTags'
+            data = {'Summary': {'PreviewOnly': preview, 'Outcome': 'Completed', 'Invocation': self.running,
+                                'ItemsScanned': self.scanned,
+                                'ElapsedMilliseconds': 12.5 if preview else 91.25,
+                                'EstimatedWrites': 2, 'WritesApplied': 0 if preview else self.writes}}
+        return io.BytesIO(json.dumps(data).encode())
+
+    def test_reports_the_count_and_elapsed_time_of_each_run(self):
+        status, output = self.command('--size=2')
+        self.assertEqual(0, status)
+        self.assertEqual(['Synthetic library: 2 movies', 'Preview: 2 items scanned in 12.5 ms',
+                          'Apply: 2 items scanned in 91.25 ms'], output.splitlines()[-3:])
+
+    def test_incomplete_import_stops_before_preview(self):
+        self.movies = 1
+        with self.assertRaises(RuntimeError):
+            self.command('--size', '2')
+        self.assertEqual('RefreshLibrary', self.running)
+
+    def test_incomplete_preview_stops_before_apply(self):
+        self.scanned = 1
+        with self.assertRaises(RuntimeError):
+            self.command('--size', '2')
+        self.assertEqual('MetaTaggerPreviewTags', self.running)
+
+    def test_partial_apply_cannot_pass_as_a_full_timing_run(self):
+        self.writes = 1
+        with self.assertRaises(RuntimeError):
+            self.command('--size', '2')
+        self.assertEqual('MetaTaggerApplyTags', self.running)
+
+    def test_nonpositive_size_exits_before_creating_state(self):
+        self.assertEqual((2, ''), self.command('--size=0'))
+        self.assertIn('--size', self.stderr.getvalue())
+        self.assertEqual((2, ''), self.command('--size', '-1'))
+        self.assertFalse((self.root / '.jellyfin-test').exists())
+
+    def test_requested_movies_have_local_media_and_tag_sources(self):
+        self.command('--size', '2')
+        movies = sorted(self.root.glob('.jellyfin-test/*/media/**/*.nfo'))
+        self.assertEqual(2, len(movies))
+        first = ET.parse(movies[0])
+        self.assertEqual('Adventure', first.findtext('genre'))
+        self.assertEqual('PG', first.findtext('mpaa'))
+        self.assertEqual('2024', first.findtext('year'))
+        self.assertEqual('Workshop Pictures', first.findtext('studio'))
+        self.assertNotEqual(first.findtext('title'), ET.parse(movies[1]).findtext('title'))
+        clips = sorted(movies[0].parent.glob('*.mp4'))
+        self.assertEqual([movies[0].stem, movies[1].stem], [clip.stem for clip in clips])
+        self.assertEqual(b'generated movie', clips[0].read_bytes())
+        self.assertTrue(clips[0].samefile(clips[1]))
 
 
 class ReusableServerTests(unittest.TestCase):

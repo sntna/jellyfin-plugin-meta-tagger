@@ -143,12 +143,20 @@ class Server:
         return task, before
 
     def finish_task(self, task, before):
-        for _ in range(240):
+        self.wait_task(task, before)
+        return self.api("/MetaTagger/Preview")["Summary"]
+
+    def wait_task(self, task, before, *, allow_long_run=False):
+        remaining = 240
+        while remaining:
             current = self.api(f"/ScheduledTasks/{task['Id']}")
             result = current.get("LastExecutionResult")
             if current["State"] == "Idle" and result and result != before:
-                assert result["Status"] == "Completed", current
-                return self.api("/MetaTagger/Preview")["Summary"]
+                if result["Status"] != "Completed":
+                    raise RuntimeError(f"Task {task['Key']} ended with status {result['Status']}")
+                return
+            if not allow_long_run or current["State"] != "Running":
+                remaining -= 1
             time.sleep(.25)
         raise RuntimeError(f"Task {task['Key']} did not complete within 60 seconds")
 
@@ -230,7 +238,7 @@ def generate_track_sample(directory, destination, image, labelled=False):
            "/media/" + relative.as_posix())
 
 
-def create_generated(args, container_name=None):
+def prepare_generated(args, container_name=None):
     identity = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(3)
     directory = ROOT / ".jellyfin-test" / ("v12-" + identity)
     directory.mkdir(parents=True, exist_ok=False)
@@ -247,6 +255,71 @@ def create_generated(args, container_name=None):
     secret_path.write_text(json.dumps(credentials, indent=2) + "\n")
     secret_path.chmod(0o600)
     generate_track_sample(directory, directory / "media/generated-sample.mp4", meta["image"])
+    return directory, meta
+
+
+def start_generated(args, directory, meta, *lifetime):
+    return docker("run", "-d", "--name", meta["container"], *lifetime, *docker_host_args(),
+                  "--label", f"{LABEL}={meta['id']}",
+                  "-p", f"127.0.0.1:{args.port}:8096", "-v", f"{directory / 'config'}:/config",
+                  "-v", f"{directory / 'cache'}:/cache", "-v", f"{directory / 'media'}:/media:ro", meta["image"]).strip()
+
+
+def generate_movies(directory, size):
+    movies = directory / "media/Synthetic"
+    movies.mkdir()
+    # Linux protects root-owned files from hard links. Copy Docker's clip once as the caller.
+    sample = directory / "sample.mp4"
+    shutil.copyfile(directory / "media/generated-sample.mp4", sample)
+    sources = [("Adventure", "PG", 2024, "Workshop Pictures"),
+               ("Animation", "G", 2025, "Paper Moon Animation")]
+    for index in range(size):
+        genre, rating, year, studio = sources[index % len(sources)]
+        title = f"Synthetic Movie {index + 1}"
+        stem = movies / f"{title} ({year})"
+        stem.with_suffix(".mp4").hardlink_to(sample)
+        nfo(stem.with_suffix(".nfo"), "movie", title=title, year=year,
+            genre=genre, mpaa=rating, studio=studio)
+
+
+def time_library(args):
+    dll = ROOT / "Jellyfin.Plugin.MetaTagger/bin/Release/net10.0/Jellyfin.Plugin.MetaTagger.dll"
+    directory, meta = prepare_generated(args)
+    plugin = directory / "config/plugins/Meta Tagger"
+    plugin.mkdir(parents=True)
+    shutil.copyfile(dll, plugin / dll.name)
+    generate_movies(directory, args.size)
+    print(f"Timing server: {directory}", flush=True)
+    container = start_generated(args, directory, meta, "--rm")
+    try:
+        server = Server(directory)
+        setup_server(server)
+        server.configure(RunAfterLibraryScan=False, EnableStudios=True, EnableProductionYear=True)
+        add_libraries(server, [("Synthetic", "movies")])
+        server.wait_task(*server.start_task("RefreshLibrary"), allow_long_run=True)
+        count = server.api("/Items?Recursive=true&IncludeItemTypes=Movie&Limit=1")["TotalRecordCount"]
+        if count != args.size:
+            raise RuntimeError(f"Expected {args.size} synthetic movies, Jellyfin reported {count}")
+        print(f"Synthetic library: {count} movies", flush=True)
+        for mode in ("Preview", "Apply"):
+            key = f"MetaTagger{mode}Tags"
+            server.wait_task(*server.start_task(key), allow_long_run=True)
+            summary = server.api("/MetaTagger/Preview")["Summary"]
+            server.evidence(mode.lower(), summary)
+            if summary["Invocation"] != key or summary["Outcome"] != "Completed":
+                raise RuntimeError(f"Expected {key}, got {summary['Invocation']}: {summary['Outcome']}")
+            if summary["ItemsScanned"] != count:
+                raise RuntimeError(f"{mode} scanned {summary['ItemsScanned']} of {count} movies")
+            writes = summary["EstimatedWrites" if mode == "Preview" else "WritesApplied"]
+            if writes != count:
+                raise RuntimeError(f"{mode} reported {writes} writes for {count} movies")
+            print(f"{mode}: {summary['ItemsScanned']} items scanned in {summary['ElapsedMilliseconds']} ms", flush=True)
+    finally:
+        docker("stop", container)
+
+
+def create_generated(args, container_name=None):
+    directory, meta = prepare_generated(args, container_name)
     media = directory / "media"
     movie = media / "Movies" / "Paper Satellites (2024)"
     movie.mkdir(parents=True)
@@ -270,21 +343,15 @@ def create_generated(args, container_name=None):
                 aired=f"2025-01-{number:02}", plot="Generated local acceptance-test episode.",
                 tag=["teamwork", "manual:collection:episode"])
     (media / "generated-sample.mp4").unlink()
-    docker("run", "-d", "--name", meta["container"], "--restart", "unless-stopped", *docker_host_args(),
-           "--label", f"{LABEL}={identity}",
-           "-p", f"127.0.0.1:{args.port}:8096", "-v", f"{directory / 'config'}:/config",
-           "-v", f"{directory / 'cache'}:/cache", "-v", f"{media}:/media:ro", meta["image"])
+    start_generated(args, directory, meta, "--restart", "unless-stopped")
     server = Server(directory)
     server.evidence("image", json.loads(docker("image", "inspect", meta["image"])))
     setup(argparse.Namespace(directory=directory))
     return directory
 
 
-def setup(args):
-    server = Server(args.directory)
-    directory = server.directory
-    secret_path = directory / "credentials.json"
-    credentials = json.loads(secret_path.read_text())
+def setup_server(server):
+    credentials = json.loads((server.directory / "credentials.json").read_text())
     server.evidence("server-initial", server.wait_ready())
     server.api("/Startup/Configuration", {"UICulture": "en-US", "MetadataCountryCode": "US",
                                         "PreferredMetadataLanguage": "en"}, auth=False)
@@ -293,8 +360,11 @@ def setup(args):
     server.api("/Startup/RemoteAccess", {"EnableRemoteAccess": False, "EnableAutomaticPortMapping": False}, auth=False)
     server.api("/Startup/Complete", method="POST", auth=False)
     server.login()
+
+
+def add_libraries(server, libraries):
     providers = ["TheMovieDb", "The Open Movie Database", "TheTVDB", "TMDb", "OMDb", "AniDB", "AniList"]
-    for name, collection in [("Movies", "movies"), ("Series", "tvshows"), ("Anime", "tvshows")]:
+    for name, collection in libraries:
         options = {"EnableRealtimeMonitor": False, "EnableChapterImageExtraction": False,
                    "ExtractChapterImagesDuringLibraryScan": False, "EnableInternetProviders": False,
                    "SaveLocalMetadata": False, "EnableAutomaticSeriesGrouping": False,
@@ -304,6 +374,14 @@ def setup(args):
                                    for kind in ["Movie", "Series", "Season", "Episode"]]}
         server.api("/Library/VirtualFolders?" + urllib.parse.urlencode({"name": name,
                    "collectionType": collection, "refreshLibrary": "false"}), {"LibraryOptions": options})
+
+
+def setup(args):
+    server = Server(args.directory)
+    directory = server.directory
+    secret_path = directory / "credentials.json"
+    setup_server(server)
+    add_libraries(server, [("Movies", "movies"), ("Series", "tvshows"), ("Anime", "tvshows")])
     server.api("/Library/Refresh", method="POST")
     for _ in range(120):
         items = server.api("/Items?Recursive=true&IncludeItemTypes=Movie,Series,Episode&Fields=Tags,Genres,Studios,ProductionYear,OfficialRating,CustomRating,Path,ProviderIds,LockedFields")
@@ -1087,6 +1165,9 @@ def main():
     creation = commands.add_parser("create")
     creation.add_argument("--port", type=int, default=8097)
     creation.add_argument("--server-version", choices=["10.11.10", "12.0.0"], default="12.0.0")
+    timing = commands.add_parser("time-library", help="Time Preview and Apply on a fresh synthetic movie library")
+    timing.add_argument("--size", type=int, default=5000, help="Number of movies (default: 5000)")
+    timing.add_argument("--port", type=int, default=8097)
     setup_command = commands.add_parser("setup")
     setup_command.add_argument("directory")
     installation = commands.add_parser("install")
@@ -1122,7 +1203,9 @@ def main():
     cleanup_filters = commands.add_parser("test-cleanup-filters")
     cleanup_filters.add_argument("directory")
     args = parser.parse_args()
-    {"create": create, "setup": setup, "install": install, "test-basic": test_basic,
+    if args.command == "time-library" and args.size < 1:
+        timing.error("--size must be a positive movie count")
+    {"create": create, "time-library": time_library, "setup": setup, "install": install, "test-basic": test_basic,
      "test-cleanup": test_cleanup, "test-lifecycle": test_lifecycle,
      "test-release-lifecycle": test_release_lifecycle,
      "reset-fixtures": reset_fixtures, "test-recovery": test_recovery,

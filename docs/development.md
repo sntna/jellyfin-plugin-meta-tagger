@@ -169,6 +169,39 @@ tree: a tag holding the tree's own version would install both plugins into the
 same versioned directory, so the upgrade and its retention assertions would
 pass without testing anything. Both are refused with exit 2.
 
+## Time Preview and Apply on a synthetic library
+
+Build the revision you want to measure. Then run the timing command from the repository root.
+
+```sh
+# On Linux Docker, run this first. Omit it on OrbStack.
+export META_TAGGER_DOCKER_CONTEXT=
+
+./scripts/build.sh
+python3 scripts/disposable-jellyfin.py time-library --size 5000
+```
+
+Omit `--size` for 5,000 movies or supply a positive count for a smaller or larger run.
+Use `--port 18099` if the ordinary Jellyfin already uses port 8097.
+
+Each call starts a fresh, loopback-only Jellyfin 12 with the local Release DLL.
+Library runs cover all selected movies, so this server contains only the synthetic library.
+The movies share one generated MP4 through hard links. Each has its own NFO
+with a genre, parental rating, production year, and studio. The command enables
+all four sources and turns off post-scan tagging before the library scan.
+
+The command prints the Jellyfin movie count, then `ItemsScanned` and
+`ElapsedMilliseconds` from each plugin summary. The times exclude setup and
+the Jellyfin scan. The command fails if the counts differ or if Preview and Apply
+do not propose and save one update per movie.
+For a before-and-after comparison, repeat both commands at the other revision
+on the same machine with the same size.
+
+The command stops and removes its container. The printed directory under
+`.jellyfin-test/` keeps the media, server state, and summaries in
+`evidence/preview.json` and `evidence/apply.json`. Share the timing lines only.
+The directory includes generated credentials.
+
 ## Dashboard development
 
 Start dashboard iteration with `./scripts/dev.sh` and open the development
