@@ -11,10 +11,12 @@ Tag format is controlled by generated prefix, manual prefix, and separator
 settings. Defaults are generated prefix `meta`, manual prefix `manual`, and
 separator `:`, enter `meta` without the separator in Generated tag prefix.
 
-Prefix and separator values are normalized before use. Empty values, whitespace
-or control characters, excessive length, and equal generated/manual namespaces
-fall back to safe effective defaults. The dashboard shows effective tag
-examples before saving.
+Prefix and separator values are trimmed, and a prefix loses a trailing
+separator. Saving from the dashboard rejects empty values, whitespace or
+control characters, excessive length, and equal generated/manual namespaces:
+nothing is saved, and the dashboard names the fields to fix. Settings saved
+another way, such as a hand-edited file, fall back to safe effective defaults
+for those values. The dashboard's tag examples follow the draft as typed.
 
 The plugin does not generate interpreted policy tags such as `audience:kids`,
 `tone:intense`, or `risk:high`.

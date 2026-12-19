@@ -3,12 +3,13 @@ namespace Jellyfin.Plugin.MetaTagger.Configuration;
 public sealed class PluginConfigurationValidationResult
 {
     public PluginConfigurationValidationResult(
-        IReadOnlyCollection<string> errors,
+        IReadOnlyList<PluginConfigurationFieldError> fieldErrors,
         string effectiveGeneratedNamespace,
         string effectiveManualNamespace,
         string effectiveSeparator)
     {
-        Errors = errors;
+        FieldErrors = fieldErrors;
+        Errors = fieldErrors.Select(error => error.Message).Distinct(StringComparer.Ordinal).ToArray();
         EffectiveGeneratedNamespace = effectiveGeneratedNamespace;
         EffectiveManualNamespace = effectiveManualNamespace;
         EffectiveSeparator = effectiveSeparator;
@@ -19,6 +20,9 @@ public sealed class PluginConfigurationValidationResult
     public bool IsValid => Errors.Count == 0;
 
     public IReadOnlyCollection<string> Errors { get; }
+
+    // One entry per invalid field. A problem that spans two fields, such as equal prefixes, names both.
+    public IReadOnlyList<PluginConfigurationFieldError> FieldErrors { get; }
 
     public string EffectiveGeneratedNamespace { get; }
 

@@ -23,9 +23,7 @@ internal readonly record struct MetaTaggerRunConfigurationPublication(
 {
     public MetaTaggerRunConfigurationMutation ApplyTo(PluginConfiguration currentConfiguration)
     {
-        var acknowledgedActions = ReferenceEquals(currentConfiguration, RunStartConfiguration)
-            ? AcknowledgedActions
-            : MetaTaggerOneTimeAction.None;
+        var acknowledgedActions = AcknowledgedActions & UnchangedRequests(currentConfiguration);
         var mutation = new MetaTaggerRunConfigurationMutation(
             currentConfiguration,
             acknowledgedActions,
@@ -49,6 +47,27 @@ internal readonly record struct MetaTaggerRunConfigurationPublication(
         }
 
         return mutation;
+    }
+
+    private MetaTaggerOneTimeAction UnchangedRequests(PluginConfiguration currentConfiguration)
+    {
+        var unchanged = MetaTaggerOneTimeAction.None;
+        if (ReferenceEquals(currentConfiguration.ForceFullScanRequest, RunStartConfiguration.ForceFullScanRequest))
+        {
+            unchanged |= MetaTaggerOneTimeAction.Force;
+        }
+
+        if (ReferenceEquals(currentConfiguration.RebuildTrackingLedgerRequest, RunStartConfiguration.RebuildTrackingLedgerRequest))
+        {
+            unchanged |= MetaTaggerOneTimeAction.Rebuild;
+        }
+
+        if (ReferenceEquals(currentConfiguration.ClaimExistingGeneratedTagsRequest, RunStartConfiguration.ClaimExistingGeneratedTagsRequest))
+        {
+            unchanged |= MetaTaggerOneTimeAction.Claim;
+        }
+
+        return unchanged;
     }
 }
 
@@ -251,23 +270,5 @@ internal sealed class JellyfinMetaTaggerHost : IMetaTaggerHost
     }
 
     public void PublishRunConfiguration(MetaTaggerRunConfigurationPublication publication)
-    {
-        var plugin = Plugin.Instance;
-        if (plugin is null)
-        {
-            return;
-        }
-
-        var configuration = plugin.Configuration;
-        var mutation = publication.ApplyTo(configuration);
-        try
-        {
-            plugin.SaveConfiguration();
-        }
-        catch
-        {
-            mutation.RestoreAcknowledgedActions();
-            throw;
-        }
-    }
+        => Plugin.Instance?.PublishRunConfiguration(publication);
 }

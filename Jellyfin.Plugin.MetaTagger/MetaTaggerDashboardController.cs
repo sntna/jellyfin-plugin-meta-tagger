@@ -13,25 +13,34 @@ public sealed class MetaTaggerDashboardController : ControllerBase
     private readonly IMetaTaggerStateStore _stateStore;
     private readonly Func<PluginConfiguration?> _getConfiguration;
     private readonly MetaTaggerRunner? _runner;
+    private readonly Plugin? _plugin;
 
     public MetaTaggerDashboardController(IMetaTaggerStateStore stateStore, MetaTaggerRunner runner)
-        : this(stateStore, () => Plugin.Instance?.Configuration, runner)
+        : this(stateStore, () => Plugin.Instance?.Configuration, runner, Plugin.Instance)
     {
     }
 
     internal MetaTaggerDashboardController(
         IMetaTaggerStateStore stateStore,
         Func<PluginConfiguration?> getConfiguration,
-        MetaTaggerRunner? runner = null)
+        MetaTaggerRunner? runner = null,
+        Plugin? plugin = null)
     {
         _stateStore = stateStore;
         _getConfiguration = getConfiguration;
         _runner = runner;
+        _plugin = plugin;
     }
 
-    [HttpGet("ConfigurationRevision")]
-    public ActionResult<string> GetConfigurationRevision()
-        => new JsonResult(_getConfiguration()?.ConfigurationRevision);
+    [HttpPost("Settings")]
+    [ProducesResponseType<MetaTaggerSettingsSaveResult>(StatusCodes.Status200OK)]
+    [ProducesResponseType<MetaTaggerSettingsSaveResult>(StatusCodes.Status400BadRequest)]
+    public ActionResult<MetaTaggerSettingsSaveResult> SaveSettings([FromBody] MetaTaggerSettingsSaveRequest request)
+    {
+        var plugin = _plugin ?? throw new InvalidOperationException("Meta Tagger settings are unavailable.");
+        var result = plugin.SaveSettings(request.Settings, request.NextRunActions);
+        return result.Errors.Count > 0 ? BadRequest(result) : result;
+    }
 
     [HttpGet("GenerationStatus")]
     public Task<MetaTaggerGenerationStatus> GetGenerationStatusAsync(CancellationToken cancellationToken)

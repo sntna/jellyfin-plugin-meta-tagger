@@ -12,16 +12,18 @@ public static class PluginConfigurationValidator
     {
         ArgumentNullException.ThrowIfNull(configuration);
 
-        var errors = new List<string>();
+        var errors = new List<PluginConfigurationFieldError>();
         var separator = NormalizeSeparator(configuration.TagSeparator, errors);
         var generatedPrefix = NormalizePrefix(
             configuration.GeneratedTagPrefix,
+            nameof(PluginConfiguration.GeneratedTagPrefix),
             "Generated tag prefix",
             DefaultGeneratedPrefix,
             separator,
             errors);
         var manualPrefix = NormalizePrefix(
             configuration.ManualTagPrefix,
+            nameof(PluginConfiguration.ManualTagPrefix),
             "Manual tag prefix",
             DefaultManualPrefix,
             separator,
@@ -31,7 +33,9 @@ public static class PluginConfigurationValidator
         var manualNamespace = manualPrefix + separator;
         if (string.Equals(generatedNamespace, manualNamespace, StringComparison.OrdinalIgnoreCase))
         {
-            errors.Add("The generated and manual prefixes must be different.");
+            const string Conflict = "The generated and manual prefixes must be different.";
+            errors.Add(new(nameof(PluginConfiguration.GeneratedTagPrefix), Conflict));
+            errors.Add(new(nameof(PluginConfiguration.ManualTagPrefix), Conflict));
             generatedNamespace = DefaultGeneratedPrefix + separator;
             manualNamespace = DefaultManualPrefix + separator;
         }
@@ -104,18 +108,19 @@ public static class PluginConfigurationValidator
             .ToArray();
     }
 
-    private static string NormalizeSeparator(string? value, ICollection<string> errors)
+    private static string NormalizeSeparator(string? value, ICollection<PluginConfigurationFieldError> errors)
     {
+        const string Field = nameof(PluginConfiguration.TagSeparator);
         var separator = value?.Trim() ?? string.Empty;
         if (separator.Length == 0)
         {
-            errors.Add("Tag separator must not be empty.");
+            errors.Add(new(Field, "Tag separator must not be empty."));
             return DefaultSeparator;
         }
 
         if (separator.Length > MaxSeparatorLength || separator.Any(IsUnsafeNamespaceCharacter))
         {
-            errors.Add($"Tag separator must be {MaxSeparatorLength} characters or fewer and cannot contain spaces or invisible characters.");
+            errors.Add(new(Field, $"Tag separator must be {MaxSeparatorLength} characters or fewer and cannot contain spaces or invisible characters."));
             return DefaultSeparator;
         }
 
@@ -124,10 +129,11 @@ public static class PluginConfigurationValidator
 
     private static string NormalizePrefix(
         string? value,
+        string field,
         string fieldName,
         string defaultPrefix,
         string separator,
-        ICollection<string> errors)
+        ICollection<PluginConfigurationFieldError> errors)
     {
         var prefix = value?.Trim() ?? string.Empty;
         while (prefix.EndsWith(separator, StringComparison.Ordinal))
@@ -137,13 +143,13 @@ public static class PluginConfigurationValidator
 
         if (prefix.Length == 0)
         {
-            errors.Add($"{fieldName} must not be empty.");
+            errors.Add(new(field, $"{fieldName} must not be empty."));
             return defaultPrefix;
         }
 
         if (prefix.Length > MaxPrefixLength || prefix.Any(IsUnsafeNamespaceCharacter))
         {
-            errors.Add($"{fieldName} must be {MaxPrefixLength} characters or fewer and cannot contain spaces or invisible characters.");
+            errors.Add(new(field, $"{fieldName} must be {MaxPrefixLength} characters or fewer and cannot contain spaces or invisible characters."));
             return defaultPrefix;
         }
 

@@ -2097,111 +2097,24 @@
                 }
             }
 
-            function hasUnsafeNamespaceCharacter(value) {
-                return /[\s\x00-\x1F\x7F]/.test(value);
-            }
-
-            function normalizeSeparator(value, errors) {
-                var separator = (value || '').trim();
-                if (!separator.length) {
-                    errors.push('Enter a separator between tag parts.');
-                    return ':';
-                }
-
-                if (separator.length > 8 || hasUnsafeNamespaceCharacter(separator)) {
-                    errors.push('The separator must be 8 characters or fewer and cannot contain spaces or invisible characters.');
-                    return ':';
-                }
-
-                return separator;
-            }
-
-            function normalizePrefix(value, label, defaultValue, separator, errors) {
-                var prefix = (value || '').trim();
-                while (prefix.endsWith(separator)) {
-                    prefix = prefix.substring(0, prefix.length - separator.length);
-                }
-
-                if (!prefix.length) {
-                    errors.push('Enter a ' + label + '.');
-                    return defaultValue;
-                }
-
-                if (prefix.length > 32 || hasUnsafeNamespaceCharacter(prefix)) {
-                    errors.push('The ' + label + ' must be 32 characters or fewer and cannot contain spaces or invisible characters.');
-                    return defaultValue;
-                }
-
-                return prefix;
-            }
-
-            function normalizeNamespaceConfig(config) {
-                var errors = [];
-                var invalidFields = [];
-                var separator = normalizeSeparator(config.TagSeparator, errors);
-                if (errors.length) { invalidFields.push('TagSeparator'); }
-                var errorCount = errors.length;
-                var generatedPrefix = normalizePrefix(
-                    config.GeneratedTagPrefix,
-                    'generated tag prefix',
-                    'meta',
-                    separator,
-                    errors);
-                if (errors.length > errorCount) { invalidFields.push('GeneratedTagPrefix'); }
-                errorCount = errors.length;
-                var manualPrefix = normalizePrefix(
-                    config.ManualTagPrefix,
-                    'manual tag prefix',
-                    'manual',
-                    separator,
-                    errors);
-
-                if (errors.length > errorCount) { invalidFields.push('ManualTagPrefix'); }
-                if ((generatedPrefix + separator).toLowerCase() === (manualPrefix + separator).toLowerCase()) {
-                    errors.push('The generated and manual prefixes must be different.');
-                    invalidFields.push('GeneratedTagPrefix', 'ManualTagPrefix');
-                    generatedPrefix = 'meta';
-                    manualPrefix = 'manual';
-                }
-
-                return {
-                    errors: errors,
-                    invalidFields: invalidFields,
-                    separator: separator,
-                    generatedPrefix: generatedPrefix,
-                    manualPrefix: manualPrefix
-                };
-            }
-
-            function applyNormalizedNamespace(config, normalized) {
-                config.GeneratedTagPrefix = normalized.generatedPrefix;
-                config.TagSeparator = normalized.separator;
-                config.ManualTagPrefix = normalized.manualPrefix;
-            }
-
-            function renderNamespaceExamples(normalized) {
+            // Examples follow the draft as typed. The server checks the tag format when settings are saved.
+            function renderTagExamples(config) {
+                var separator = config.TagSeparator || '';
+                var generatedPrefix = config.GeneratedTagPrefix || '';
+                var manualPrefix = config.ManualTagPrefix || '';
                 var page = document.querySelector('#MetaTaggerConfigPage');
                 page.querySelectorAll('[data-generated-tag-parts]').forEach(function (example) {
                     var parts = example.getAttribute('data-generated-tag-parts').split(',');
-                    example.textContent = [normalized.generatedPrefix].concat(parts).join(normalized.separator);
+                    example.textContent = [generatedPrefix].concat(parts).join(separator);
                 });
                 page.querySelectorAll('[data-manual-tag-parts]').forEach(function (example) {
                     var parts = example.getAttribute('data-manual-tag-parts').split(',');
-                    example.textContent = [normalized.manualPrefix].concat(parts).join(normalized.separator);
+                    example.textContent = [manualPrefix].concat(parts).join(separator);
                 });
 
                 document.querySelector('#CardTagFormatSentence').textContent = 'Tags look like ' +
-                    [normalized.generatedPrefix, 'genre', 'animation'].join(normalized.separator) +
-                    '. Manual tags use ' + normalized.manualPrefix + normalized.separator + '.';
-                var errorContainer = document.querySelector('#TagNamespaceErrors');
-                errorContainer.textContent = normalized.errors.join(' ');
-                errorContainer.hidden = normalized.errors.length === 0;
-                ['GeneratedTagPrefix', 'ManualTagPrefix', 'TagSeparator'].forEach(function (id) {
-                    var input = document.querySelector('#' + id);
-                    var invalid = normalized.invalidFields.indexOf(id) !== -1;
-                    input.setAttribute('aria-invalid', String(invalid));
-                    input.setAttribute('aria-describedby', id + 'Help' + (invalid ? ' TagNamespaceErrors' : ''));
-                });
+                    [generatedPrefix, 'genre', 'animation'].join(separator) +
+                    '. Manual tags use ' + manualPrefix + separator + '.';
             }
 
             // Earlier-installation tags are one visible choice over two stored booleans.
@@ -2232,15 +2145,17 @@
                 document.querySelector('#EarlierInstallationChoice').value = claimChoiceFromConfig(config);
             }
 
-            // A run clears these after using them. Send one only when the admin changed it here,
-            // so a later save cannot turn a used action back on from stale loaded values.
+            // A run turns next-run actions off after using them. The save requests one only when the admin
+            // changed it here, and the server keeps its current value for the rest.
             var oneTimeFields = ['ForceFullScanOnNextRun', 'RebuildTrackingLedgerOnNextRun', 'ClaimExistingGeneratedTagsOnNextRun'];
-            function withoutUnchangedOneTimeFields(draft, loaded) {
-                var sent = Object.assign({}, draft);
+            function settingsSaveRequest(draft, loaded) {
+                var settings = Object.assign({}, draft);
+                var nextRunActions = {};
                 oneTimeFields.forEach(function (id) {
-                    if (Boolean(sent[id]) === Boolean((loaded || {})[id])) { delete sent[id]; }
+                    delete settings[id];
+                    if (Boolean(draft[id]) !== Boolean((loaded || {})[id])) { nextRunActions[id] = Boolean(draft[id]); }
                 });
-                return sent;
+                return { Settings: settings, NextRunActions: nextRunActions };
             }
 
             function isSettingsControl(id) {
@@ -2647,9 +2562,8 @@
                     var types = [['Movies', 'includeMovies'], ['Series', 'includeSeries'], ['Episodes', 'includeEpisodes'], ['Videos', 'includeVideos']]
                         .filter(function (entry) { return field(config, entry[1]); }).map(function (entry) { return entry[0]; }).join(', ') || 'No item types selected';
                     document.querySelector('#RunScope').textContent = types === 'No item types selected' ? types : types + ' across all libraries';
-                    var normalized = normalizeNamespaceConfig({ GeneratedTagPrefix: field(config, 'generatedTagPrefix'), TagSeparator: field(config, 'tagSeparator'), ManualTagPrefix: field(config, 'manualTagPrefix') });
                     document.querySelector('#RulesInEffectText').textContent = 'Rules in effect: ' + selectedSources(config).replace('None selected', 'no sources selected') +
-                        ' \u00b7 tags like ' + [normalized.generatedPrefix, 'genre', 'animation'].join(normalized.separator);
+                        ' \u00b7 tags like ' + [field(config, 'generatedTagPrefix'), 'genre', 'animation'].join(field(config, 'tagSeparator'));
                     document.querySelector('#OverviewTaggingHelp').textContent = field(config, 'isEnabled')
                         ? 'Check changes first never changes tags. Generate metadata tags and Check all items use the scheduled run action.'
                         : 'Tagging is off. Generation and previews are stopped. Maintenance is still available.';
@@ -4152,10 +4066,9 @@
                                 return ApiClient.getPluginConfiguration(MetaTaggerConfig.pluginUniqueId);
                             });
                         }, function (config) {
-                            var normalized = normalizeNamespaceConfig(config);
-                            applyNormalizedNamespace(config, normalized);
                             populateForm(config);
-                            renderNamespaceExamples(normalized);
+                            renderTagExamples(config);
+                            renderSettingsErrors([]);
                             updateConditionalFields();
                             settingsLoaded = true;
                             if (selectedView === 'Settings') { scheduleExampleSearch(); scheduleExample(); }
@@ -4207,67 +4120,79 @@
                     Dashboard.hideLoadingMsg();
                 });
 
+                // Field errors come only from the server's answer to a save. Typing gives no feedback.
+                function renderSettingsErrors(errors) {
+                    var messages = [];
+                    var fields = errors.map(function (error) {
+                        if (messages.indexOf(field(error, 'message')) === -1) { messages.push(field(error, 'message')); }
+                        return field(error, 'field');
+                    });
+                    var container = document.querySelector('#TagNamespaceErrors');
+                    container.textContent = messages.join(' ');
+                    container.hidden = messages.length === 0;
+                    ['GeneratedTagPrefix', 'ManualTagPrefix', 'TagSeparator'].forEach(function (id) {
+                        var input = document.querySelector('#' + id);
+                        var invalid = fields.indexOf(id) !== -1;
+                        input.setAttribute('aria-invalid', String(invalid));
+                        input.setAttribute('aria-describedby', id + 'Help' + (invalid ? ' TagNamespaceErrors' : ''));
+                    });
+                }
+
                 function saveSettings(andApply) {
                         if (andApply && runBusy()) { return; }
                         if (!active || !settingsLoaded || pendingRequests.settings) { return; }
                         if (!document.querySelector('#MetaTaggerConfigForm').reportValidity()) { return; }
-                        // Capture what this save means before any asynchronous read.
+                        // Capture what this save means before any asynchronous work.
                         // Edits made afterward belong to a later settings revision.
                         var draft = readFormConfig();
-                        var sent = withoutUnchangedOneTimeFields(draft, savedConfiguration);
-                        var normalized = normalizeNamespaceConfig(draft);
-                        renderNamespaceExamples(normalized);
+                        var request = settingsSaveRequest(draft, savedConfiguration);
                         hasUnsavedChanges = true;
                         markPreviewOutOfDate();
-                        if (normalized.errors.length > 0) {
-                            setSettingsFeedback('Settings were not saved. Fix the tag format errors and try again.', true);
-                            revealEnclosingDetails(document.querySelector('#TagNamespaceErrors'));
-                            document.querySelector('#TagNamespaceErrors').focus();
-                            return;
-                        }
-                        applyNormalizedNamespace(draft, normalized);
-                        applyNormalizedNamespace(sent, normalized);
-                        document.querySelector('#GeneratedTagPrefix').value = normalized.generatedPrefix;
-                        document.querySelector('#TagSeparator').value = normalized.separator;
-                        document.querySelector('#ManualTagPrefix').value = normalized.manualPrefix;
                         setSettingsFeedback('Saving settings…', false);
                         Dashboard.showLoadingMsg();
                         var saveSessionEpoch = sessionEpoch;
                         var savedSuccessfully = false;
                         settingsWrite = runRequest('settings', function () {
-                            return ApiClient.getPluginConfiguration(MetaTaggerConfig.pluginUniqueId).then(function (config) {
-                                Object.assign(config, sent);
-                                return ApiClient.updatePluginConfiguration(MetaTaggerConfig.pluginUniqueId, config).then(function (result) {
-                                    savedSuccessfully = true;
-                                    if (active && sessionEpoch === saveSessionEpoch) {
-                                        latestReview = null;
-                                        var saved = Object.assign({}, draft);
-                                        oneTimeFields.forEach(function (id) { saved[id] = Boolean(config[id]); });
-                                        renderSavedConfiguration(saved);
-                                        // Refresh only controls that still show what was submitted.
-                                        // A control changed during the save stays part of the newer draft.
-                                        ['ForceFullScanOnNextRun', 'RebuildTrackingLedgerOnNextRun'].forEach(function (id) {
-                                            var control = document.querySelector('#' + id);
-                                            if (control.checked === Boolean(draft[id])) { control.checked = saved[id]; }
-                                        });
-                                        var claimControl = document.querySelector('#EarlierInstallationChoice');
-                                        if (claimControl.value === claimChoiceFromConfig(draft)) { claimControl.value = claimChoiceFromConfig(saved); }
-                                    }
-                                    return result;
+                            return postJson('MetaTagger/Settings', request).then(function (result) {
+                                savedSuccessfully = true;
+                                if (active && sessionEpoch === saveSessionEpoch) {
+                                    latestReview = null;
+                                    var saved = field(result, 'settings');
+                                    renderSavedConfiguration(saved);
+                                    renderSettingsErrors([]);
+                                    // Show what the server stored only in controls that still show what was submitted.
+                                    // A control changed during the save stays part of the newer draft.
+                                    var shown = readFormConfig();
+                                    MetaTaggerConfig.fields.forEach(function (id) {
+                                        if (shown[id] === draft[id]) { setFieldValue(saved, id); }
+                                    });
+                                    var claimControl = document.querySelector('#EarlierInstallationChoice');
+                                    if (claimControl.value === claimChoiceFromConfig(draft)) { claimControl.value = claimChoiceFromConfig(saved); }
+                                    renderTagExamples(readFormConfig());
+                                }
+                                return result;
+                            }, function (error) {
+                                // Invalid settings come back as 400 with the field errors. Nothing was stored.
+                                if (!error || error.status !== 400 || !error.json) { throw error; }
+                                return error.json().then(function (rejected) {
+                                    if (!(field(rejected, 'errors') || []).length) { throw error; }
+                                    return rejected;
                                 });
                             });
                         }, function (result) {
+                            if (!savedSuccessfully) {
+                                renderSettingsErrors(field(result, 'errors'));
+                                setSettingsFeedback('Settings were not saved. Fix the tag format errors and try again.', true);
+                                revealEnclosingDetails(document.querySelector('#TagNamespaceErrors'));
+                                document.querySelector('#TagNamespaceErrors').focus();
+                                return;
+                            }
                             hasUnsavedChanges = false;
-                            savedConfigurationRevision = null;
+                            savedConfigurationRevision = field(result, 'configurationRevision');
                             setSettingsFeedback(field(draft, 'isEnabled') ? 'Settings saved. Select Check changes first to check for tag differences.' : 'Settings saved. Tagging is off. Maintenance is still available.', false);
                             updateActivitySettingsFeedback();
                             markPreviewOutOfDate(true);
-                            runRequest('configurationRevision', function () {
-                                return ApiClient.getJSON(ApiClient.getUrl('MetaTagger/ConfigurationRevision'));
-                            }, function (value) { savedConfigurationRevision = value; renderRecordedStatus(); }, function () {
-                                document.querySelector('#ItemStatusSource').setAttribute('data-stale', 'true');
-                                document.querySelector('#ItemStatusSource').textContent = 'Settings saved, but preview settings could not be compared. Reopen the page to retry.';
-                            });
+                            renderRecordedStatus();
                             Dashboard.processPluginConfigurationUpdateResult(result);
                         }, function () {
                             setSettingsFeedback('Settings could not be saved. Try again or check the Jellyfin server log.', true);
@@ -4286,7 +4211,8 @@
                     if (!active || !settingsLoaded || pendingRequests.settings || !hasUnsavedChanges) { return; }
                     populateForm(savedConfiguration);
                     validationEditors = {};
-                    renderNamespaceExamples(normalizeNamespaceConfig(readFormConfig()));
+                    renderTagExamples(readFormConfig());
+                    renderSettingsErrors([]);
                     updateConditionalFields();
                     hasUnsavedChanges = false;
                     revision++;
@@ -4324,7 +4250,7 @@
 
             ['GeneratedTagPrefix', 'TagSeparator', 'ManualTagPrefix'].forEach(function (field) {
                 document.querySelector('#' + field).addEventListener('input', function () {
-                    renderNamespaceExamples(normalizeNamespaceConfig(readFormConfig()));
+                    renderTagExamples(readFormConfig());
                 });
             });
 

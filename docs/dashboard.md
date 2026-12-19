@@ -67,7 +67,9 @@ Maintenance remains available. Settings are grouped into cards, each with a
 one-line summary of the current draft: **Sources & item types**, **Automation**,
 **Tag format**, **Outdated tags**, and **Limits & privacy**. **Edit** opens one
 card at a time and **Close** collapses it. Validation opens every card with an
-invalid value and focuses the first one.
+invalid value and focuses the first one. The server checks the tag format when
+you save. If it finds a problem, nothing is saved and **Tag format** shows the
+errors until a save succeeds.
 
 **Try unsaved settings** searches item choices and calculates an example for one
 item using the current draft, without saving. It runs only while Settings is

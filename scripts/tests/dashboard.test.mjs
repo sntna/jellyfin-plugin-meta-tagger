@@ -121,8 +121,7 @@ function dashboard() {
                 return request(options.url, options.data ? JSON.parse(options.data) : undefined, options.type).then(value =>
                     options.dataType === 'json' && value === undefined ? JSON.parse('') : value);
             },
-            getPluginConfiguration() { return request('load-settings'); },
-            updatePluginConfiguration(id, config) { return request('save-settings', config); }
+            getPluginConfiguration() { return request('load-settings'); }
         },
         location: { reload() { elements.get('#ReloadSettingsButton').reloaded = true; } },
         Dashboard: { showLoadingMsg() {}, hideLoadingMsg() {}, processPluginConfigurationUpdateResult() {} },
@@ -164,6 +163,17 @@ function dashboard() {
         },
         async respond(kind, value) { this.request(kind).resolve(value); await flush(); },
         async fail(kind) { this.request(kind).reject(new Error('Injected request failure')); await flush(); },
+        async acceptSave(server = {}) {
+            const save = this.request('MetaTagger/Settings');
+            save.resolve(storedSettings(save, server));
+            await flush();
+        },
+        // Invalid settings: the endpoint answers 400 with the field errors and stores nothing.
+        async rejectSave(errors) {
+            const body = { ConfigurationRevision: null, Settings: null, Errors: errors };
+            this.request('MetaTagger/Settings').reject({ status: 400, json: () => Promise.resolve(body) });
+            await flush();
+        },
         sent(kind) { return requests.filter(request => request.kind === kind || request.kind.startsWith(kind + "?")); },
         async open(configuration = {}) {
             await this.event('MetaTaggerConfigPage', 'pageshow');
@@ -277,7 +287,7 @@ test('settings item choices search automatically and show selection with source 
     await page.respond('MetaTagger/Example', { generatedTags: ['meta:audio-language:eng'],
         sources: [{ source: 'audio-language', values: ['eng'], tag: 'meta:audio-language:eng' }] });
     assert.match(page.element('ExampleTags').textContent, /meta:audio-language:eng.*Audio languages: eng/);
-    assert.equal(page.sent('save-settings').length, 0);
+    assert.equal(page.sent('MetaTagger/Settings').length, 0);
 });
 
 test('editing settings keeps an earlier preview response out of the displayed results', async () => {
@@ -313,17 +323,24 @@ test('settings edited during a save remain unsaved when the earlier save finishe
     await page.respond('MetaTagger/Preview', preview);
     await page.edit('GeneratedTagPrefix', 'saved-prefix');
     await page.event('MetaTaggerConfigForm', 'submit');
-    await page.respond('load-settings', {});
-    const save = page.request('save-settings');
-    assert.equal(save.body.GeneratedTagPrefix, 'saved-prefix');
+    const save = page.request('MetaTagger/Settings');
+    assert.equal(save.body.Settings.GeneratedTagPrefix, 'saved-prefix');
     await page.edit('GeneratedTagPrefix', 'newer-prefix');
-    save.resolve({});
+    save.resolve(storedSettings(save));
     await page.event('GeneratedTagPrefix', 'blur');
     assert.equal(page.element('GeneratedTagPrefix').value, 'newer-prefix');
     assert.match(page.element('SettingsFeedback').textContent, /unsaved/);
     assert.equal(page.element('PreviewCleanupButton').disabled, true);
     assert.equal(page.element('SaveSettingsButton').disabled, false);
 });
+
+// The plugin's settings endpoint accepting a save. It keeps its own next-run actions (`server`)
+// unless the save requests a change, and answers with what it stored and the new revision.
+function storedSettings(save, server = {}) {
+    const ConfigurationRevision = server.ConfigurationRevision || 'saved-revision';
+    const Settings = { ...save.body.Settings, ...server, ...save.body.NextRunActions, ConfigurationRevision };
+    return { ConfigurationRevision, Settings, Errors: [] };
+}
 
 async function readyDashboard(configuration = {}) {
     const page = dashboard();
@@ -383,7 +400,7 @@ async function exerciseObsoleteRead(view, { transition, outcome, arrival }) {
 }
 
 function assertNoReadWrites(page) {
-    for (const kind of ['save-settings', 'MetaTagger/Cleanup/Apply', 'MetaTagger/RunHandles/Items/movie/Apply', 'MetaTagger/RunHandles/Apply']) {
+    for (const kind of ['MetaTagger/Settings', 'MetaTagger/Cleanup/Apply', 'MetaTagger/RunHandles/Items/movie/Apply', 'MetaTagger/RunHandles/Apply']) {
         assert.equal(page.sent(kind).length, 0, kind + ' should not be sent by a read retry');
     }
     assert.equal(page.element('ConfirmCleanup').checked, false);
@@ -493,9 +510,7 @@ test('saving settings keeps old approval invalid and permits a newly calculated 
     await page.event('MetaTaggerConfigForm', 'submit');
     assert.equal(page.element('PreviewCleanupButton').disabled, true);
     assert.equal(page.element('ApplyCleanupButton').disabled, true);
-    await page.respond('load-settings', { ConfigurationRevision: 'revision', LastRunSummaryText: 'Keep host fields' });
-    assert.equal(page.sent('save-settings')[0].body.LastRunSummaryText, 'Keep host fields');
-    await page.respond('save-settings', {});
+    await page.acceptSave();
     assert.equal(page.element('PreviewCleanupButton').disabled, false);
     assert.equal(page.element('ApplyCleanupButton').disabled, true);
     await page.go('Maintenance');
@@ -548,15 +563,14 @@ test('settings load failure leaves cleanup unavailable', async () => {
     assert.equal(page.element('ReloadSettingsButton').reloaded, true);
 });
 
-test('save captures the submitted values before fetching the latest server configuration', async () => {
+test('save sends the submitted values and keeps an edit made while it is pending', async () => {
     const page = await readyDashboard();
     await page.edit('GeneratedTagPrefix', 'submitted');
     await page.event('MetaTaggerConfigForm', 'submit');
-    await page.edit('GeneratedTagPrefix', 'edited-during-fetch');
-    await page.respond('load-settings', {});
-    assert.equal(page.sent('save-settings')[0].body.GeneratedTagPrefix, 'submitted');
-    await page.respond('save-settings', {});
-    assert.equal(page.element('GeneratedTagPrefix').value, 'edited-during-fetch');
+    await page.edit('GeneratedTagPrefix', 'edited-during-save');
+    assert.equal(page.sent('MetaTagger/Settings')[0].body.Settings.GeneratedTagPrefix, 'submitted');
+    await page.acceptSave();
+    assert.equal(page.element('GeneratedTagPrefix').value, 'edited-during-save');
     assert.match(page.element('SettingsFeedback').textContent, /unsaved/);
 });
 
@@ -580,13 +594,12 @@ test('reopening during a save waits for the write before reading saved settings'
     const page = await readyDashboard();
     await page.edit('GeneratedTagPrefix', 'saved-prefix');
     await page.event('MetaTaggerConfigForm', 'submit');
-    await page.respond('load-settings', {});
-    const save = page.request('save-settings');
+    const save = page.request('MetaTagger/Settings');
     await page.event('MetaTaggerConfigPage', 'pagehide');
     await page.event('MetaTaggerConfigPage', 'pageshow');
     // A read now could return the configuration that the pending write replaces.
-    assert.equal(page.sent('load-settings').length, 2);
-    save.resolve({});
+    assert.equal(page.sent('load-settings').length, 1);
+    save.resolve(storedSettings(save));
     await page.event('MetaTaggerConfigPage', 'focus');
     await page.respond('load-settings', { GeneratedTagPrefix: 'saved-prefix', ManualTagPrefix: 'manual', TagSeparator: ':' });
     assert.equal(page.element('GeneratedTagPrefix').value, 'saved-prefix');
@@ -614,7 +627,7 @@ test('leaving Settings for Activity and back preserves the unsaved draft without
     assert.equal(page.element('GeneratedTagPrefix').value, 'draft');
     assert.equal(page.element('PanelSettings').hidden, false);
     assert.equal(page.sent('load-settings').length, 1);
-    assert.equal(page.sent('save-settings').length, 0);
+    assert.equal(page.sent('MetaTagger/Settings').length, 0);
     assert.equal(page.sent('MetaTagger/Cleanup/Apply').length, 0);
 });
 
@@ -632,7 +645,7 @@ test('the example uses draft settings and ignores a slower response from an olde
     await page.event('ExampleSearch', 'blur');
     assert.match(page.element('ExampleTags').textContent, /meta:year:2024/);
     assert.doesNotMatch(page.element('ExampleTags').textContent, /science-fiction/);
-    assert.equal(page.sent('save-settings').length, 0);
+    assert.equal(page.sent('MetaTagger/Settings').length, 0);
 });
 
 test('item search uses its library and page, discards stale results, and starts as Not checked', async () => {
@@ -675,7 +688,7 @@ for (const previewOnly of [true, false]) {
         await page.click('RunPreviewButton');
         assert.equal(page.sent('MetaTagger/RunHandles/Preview').length, 1);
         assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 0);
-        assert.equal(page.sent('save-settings').length, 0);
+        assert.equal(page.sent('MetaTagger/Settings').length, 0);
         await page.respond('MetaTagger/RunHandles/Preview', checking);
         await page.tick();
         await page.respond('MetaTagger/RunHandles/check', checked);
@@ -797,9 +810,8 @@ test('the saved configuration summary follows an older successful save while new
     const page = await readyDashboard();
     await page.edit('IsEnabled', false);
     await page.event('MetaTaggerConfigForm', 'submit');
-    await page.respond('load-settings', {});
     await page.edit('IsEnabled', true);
-    await page.respond('save-settings', {});
+    await page.acceptSave();
     assert.equal(page.element('IsEnabled').checked, true);
     assert.match(page.element('SettingsFeedback').textContent, /unsaved/);
 });
@@ -854,9 +866,8 @@ test('a fresh preview after saving uses the confirmed saved configuration revisi
     const page = await readyDashboard();
     await page.edit('GeneratedTagPrefix', 'fresh');
     await page.event('MetaTaggerConfigForm', 'submit');
-    await page.respond('load-settings', { ConfigurationRevision: 'old' });
-    await page.respond('save-settings', {});
-    await page.respond('MetaTagger/ConfigurationRevision', 'new');
+    await page.acceptSave({ ConfigurationRevision: 'new' });
+    assert.equal(page.sent('MetaTagger/ConfigurationRevision').length, 0, 'the save answer carries the revision');
     await page.click('RefreshRunsButton');
     page.request('MetaTagger/Runs').resolve([]);
     await page.respond('MetaTagger/Runs', [runView({ RunId: 'fresh-run', ConfigurationRevision: 'new' })]);
@@ -907,7 +918,7 @@ test('example selection rejects older targets and navigation responses without s
     await page.event('ExampleSearch', 'blur');
     assert.doesNotMatch(page.element('ExampleTags').textContent, /obsolete/);
     assert.equal(page.element('GeneratedTagPrefix').value, 'draft');
-    assert.equal(page.sent('save-settings').length, 0);
+    assert.equal(page.sent('MetaTagger/Settings').length, 0);
 });
 
 test('search feedback handles no matches, failure, retry, and Enter without saving', async () => {
@@ -924,7 +935,7 @@ test('search feedback handles no matches, failure, retry, and Enter without savi
     await page.tick();
     await page.respond('MetaTagger/Items', { totalCount: 1, items: [{ itemId: 'a', name: 'Retry result' }] });
     assert.match(page.element('ExampleResults').textContent, /Retry result/);
-    assert.equal(page.sent('save-settings').length, 0);
+    assert.equal(page.sent('MetaTagger/Settings').length, 0);
 });
 
 test('language choices save and stay selected while metadata refresh preserves the draft', async () => {
@@ -943,16 +954,15 @@ test('language choices save and stay selected while metadata refresh preserves t
     assert.equal(refresh.body.configuration.EnableAudioLanguages, true);
     assert.equal(refresh.body.configuration.EnableSubtitleLanguages, true);
     assert.match(page.element('ExampleSelected').textContent, /Audio test/);
-    assert.equal(page.sent('save-settings').length, 0);
+    assert.equal(page.sent('MetaTagger/Settings').length, 0);
     await page.event('MetaTaggerConfigForm', 'submit');
-    await page.respond('load-settings', {});
-    const save = page.request('save-settings');
-    assert.equal(save.body.EnableExistingTagsAsKeywords, true);
-    assert.equal(save.body.EnableProviderIds, true);
-    assert.equal(save.body.EnableAudioLanguages, true);
-    assert.equal(save.body.EnableSubtitleLanguages, true);
-    assert.equal(save.body.MaxKeywordTagsPerItem, 7);
-    assert.equal(save.body.ExcludedKeywordPrefixes, 'private:');
+    const save = page.request('MetaTagger/Settings').body.Settings;
+    assert.equal(save.EnableExistingTagsAsKeywords, true);
+    assert.equal(save.EnableProviderIds, true);
+    assert.equal(save.EnableAudioLanguages, true);
+    assert.equal(save.EnableSubtitleLanguages, true);
+    assert.equal(save.MaxKeywordTagsPerItem, 7);
+    assert.equal(save.ExcludedKeywordPrefixes, 'private:');
 });
 
 test('opening Settings during configuration loading starts item choices when loading finishes', async () => {
@@ -976,8 +986,7 @@ test('saving settings restarts pending item search and selected item calculation
     await page.event('MetaTaggerConfigForm', 'submit');
     earlierSearch.resolve({ totalCount: 1, items: [{ itemId: 'old', name: 'Obsolete choices' }] });
     earlierExample.resolve({ generatedTags: ['obsolete:tag'] });
-    await page.respond('load-settings', {});
-    await page.respond('save-settings', {});
+    await page.acceptSave();
     await page.tick();
     assert.equal(page.sent('MetaTagger/Items').length, 3);
     await page.respond('MetaTagger/Items', { totalCount: 1, items: [{ itemId: 'a', name: 'Keep selected', itemType: 'Movie' }] });
@@ -1006,12 +1015,11 @@ test('source summaries name every saved selection while later edits remain a sep
     }
     const names = 'Genres, Parental rating, Audio languages, Studios, Production countries, Production year, Subtitle languages, Existing tags as keywords, Metadata providers';
     assert.equal(page.element('SelectedSources').textContent, names);
-    assert.equal(page.sent('save-settings').length, 0);
+    assert.equal(page.sent('MetaTagger/Settings').length, 0);
     await page.event('MetaTaggerConfigForm', 'submit');
-    await page.respond('load-settings', {});
     await page.edit('EnableAudioLanguages', false);
-    await page.respond('save-settings', {});
-    assert.equal(page.sent('save-settings').at(-1).body.EnableAudioLanguages, true);
+    await page.acceptSave();
+    assert.equal(page.sent('MetaTagger/Settings').at(-1).body.Settings.EnableAudioLanguages, true);
     assert.doesNotMatch(page.element('SelectedSources').textContent, /Audio languages/);
     assert.equal(page.element('EnableSubtitleLanguages').checked, true);
     assert.match(page.element('SettingsFeedback').textContent, /unsaved/);
@@ -1040,7 +1048,7 @@ test('the Settings aside requests only while visible and rejects responses after
     assert.equal(reopened.body.itemId, 'kept');
     assert.equal(reopened.body.configuration.GeneratedTagPrefix, 'latest');
     assert.match(page.element('ExampleSelected').textContent, /Keep selected/);
-    assert.equal(page.sent('save-settings').length, 0);
+    assert.equal(page.sent('MetaTagger/Settings').length, 0);
 });
 
 
@@ -1058,6 +1066,7 @@ test('card sentences follow the draft and validation opens the owning card on th
     await page.go('Maintenance');
     await page.edit('GeneratedTagPrefix', 'bad prefix');
     await page.event('MetaTaggerConfigForm', 'submit');
+    await page.rejectSave([{ Field: 'GeneratedTagPrefix', Message: 'Generated tag prefix must be 32 characters or fewer and cannot contain spaces or invisible characters.' }]);
     assert.equal(page.element('PanelSettings').hidden, false, 'an invalid value selects the Settings tab');
     assert.equal(page.element('CardTagFormatBody').hidden, false);
     assert.equal(page.focused(), page.element('TagNamespaceErrors'));
@@ -1070,7 +1079,7 @@ test('card sentences follow the draft and validation opens the owning card on th
     await page.event('MaxItemsPerRun', 'invalid');
     assert.equal(page.element('CardLimitsBody').hidden, false);
     assert.equal(page.element('CardSourcesBody').hidden, false);
-    assert.equal(page.sent('save-settings').length, 0);
+    assert.equal(page.sent('MetaTagger/Settings').length, 1);
 });
 
 test('several invalid values in different cards keep every owning card open and focus the first', async () => {
@@ -1084,7 +1093,7 @@ test('several invalid values in different cards keep every owning card open and 
     assert.equal(page.element('CardAutomationBody').hidden, false, 'the first invalid control keeps its card open');
     assert.equal(page.element('CardLimitsBody').hidden, false);
     assert.equal(page.focused(), page.element('MinimumMinutesBetweenAutoRuns'));
-    assert.equal(page.sent('save-settings').length, 0);
+    assert.equal(page.sent('MetaTagger/Settings').length, 0);
 });
 
 test('leaving Maintenance rejects a pending removal preview even after returning', async () => {
@@ -1137,13 +1146,12 @@ test('saved run action stays explicit and editing settings or opening Scheduled 
     assert.match(page.element('LibraryApplyFeedback').textContent, /Save your settings before running the task/);
     assert.equal(page.element('OpenScheduledTasks').getAttribute('href'), '#/dashboard/tasks');
     await page.click('OpenScheduledTasks');
-    assert.equal(page.sent('save-settings').length, 0);
+    assert.equal(page.sent('MetaTagger/Settings').length, 0);
     assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 0);
     assert.equal(page.sent('MetaTagger/RunHandles/Items/movie/Apply').length, 0);
     await page.edit('IsEnabled', false);
     await page.event('MetaTaggerConfigForm', 'submit');
-    await page.respond('load-settings', {});
-    await page.respond('save-settings', {});
+    await page.acceptSave();
     assert.match(page.element('OverviewTaggingHelp').textContent, /generation and previews are stopped/i);
     assert.equal(page.element('PreviewOnly').checked, false);
     assert.equal(page.element('RunAfterLibraryScan').checked, true);
@@ -1253,9 +1261,7 @@ test('saving a new revision cannot revive cached direct preview differences', as
     await page.respond('MetaTagger/Preview', reviewView({ ...preview, Run: { RunId: 'direct' } }));
     await page.edit('GeneratedTagPrefix', 'fresh');
     await page.event('MetaTaggerConfigForm', 'submit');
-    await page.respond('load-settings', {});
-    await page.respond('save-settings', {});
-    await page.respond('MetaTagger/ConfigurationRevision', 'fresh-revision');
+    await page.acceptSave({ ConfigurationRevision: 'fresh-revision' });
     assert.equal(page.element('PreviewChanges').children.length, 0);
     // The save asks the server again; it now judges the direct preview against the new revision.
     assert.equal(page.sent('MetaTagger/Preview').length, 2);
@@ -1313,14 +1319,13 @@ test('all selected sources stay summarized after collapsed choices are saved and
     await page.disclose('MoreSources');
     await page.disclose('MoreSources', false);
     await page.event('MetaTaggerConfigForm', 'submit');
-    await page.respond('load-settings', {});
-    const saved = page.request('save-settings');
-    const savedValues = saved.body;
-    saved.resolve({});
+    const saved = page.request('MetaTagger/Settings');
+    const stored = storedSettings(saved);
+    saved.resolve(stored);
     await page.event('GeneratedTagPrefix', 'blur');
     await page.event('MetaTaggerConfigPage', 'pagehide');
     await page.event('MetaTaggerConfigPage', 'pageshow');
-    await page.respond('load-settings', savedValues);
+    await page.respond('load-settings', stored.Settings);
     assert.equal(page.element('MoreSources').open, false);
     assert.equal(page.element('SelectedSources').textContent, 'Genres, Parental rating, Audio languages, Studios, Production countries, Production year, Subtitle languages, Existing tags as keywords, Metadata providers');
     assert.match(page.element('SelectedSources').textContent, /Audio languages/);
@@ -1482,20 +1487,55 @@ test('Maintenance opens on demand and leaving it invalidates removal approval', 
     assert.match(page.element('CleanupFeedback').textContent, /left Maintenance/);
 });
 
-test('namespace conflict identifies both fields and clears their errors after correction', async () => {
+test('a save shows the server field errors on the Tag format card and keeps the draft unsaved', async () => {
     const page = await readyDashboard();
-    await page.edit('GeneratedTagPrefix', 'manual');
+    await page.edit('GeneratedTagPrefix', 'tags');
+    await page.edit('ManualTagPrefix', 'TAGS');
+    await page.go('Maintenance');
+    await page.click('SaveSettingsButton');
+    const conflict = 'The generated and manual prefixes must be different.';
+    await page.rejectSave([{ Field: 'GeneratedTagPrefix', Message: conflict }, { Field: 'ManualTagPrefix', Message: conflict }]);
+    assert.equal(page.element('TagNamespaceErrors').hidden, false);
+    assert.equal(page.element('TagNamespaceErrors').textContent, conflict);
     for (const id of ['GeneratedTagPrefix', 'ManualTagPrefix']) {
-        assert.equal(page.element(id).getAttribute('aria-invalid'), 'true');
-        assert.match(page.element(id).getAttribute('aria-describedby'), /TagNamespaceErrors/);
+        assert.equal(page.element(id).getAttribute('aria-invalid'), 'true', id);
+        assert.match(page.element(id).getAttribute('aria-describedby'), /TagNamespaceErrors/, id);
     }
     assert.equal(page.element('TagSeparator').getAttribute('aria-invalid'), 'false');
-    await page.edit('GeneratedTagPrefix', 'catalog');
-    for (const id of ['GeneratedTagPrefix', 'ManualTagPrefix', 'TagSeparator']) {
-        assert.equal(page.element(id).getAttribute('aria-invalid'), 'false');
-        assert.doesNotMatch(page.element(id).getAttribute('aria-describedby'), /TagNamespaceErrors/);
-    }
+    assert.equal(page.element('PanelSettings').hidden, false, 'an invalid value selects the Settings tab');
+    assert.equal(page.element('CardTagFormatBody').hidden, false);
+    assert.equal(page.focused(), page.element('TagNamespaceErrors'));
+    assert.match(page.element('SettingsFeedback').textContent, /were not saved/);
+    assert.equal(page.element('SettingsFeedback').getAttribute('data-feedback-tone'), 'error');
+    assert.equal(page.element('SaveBar').hidden, false);
+    assert.equal(page.element('GeneratedTagPrefix').value, 'tags');
+    assert.equal(page.element('ManualTagPrefix').value, 'TAGS');
+});
+
+test('server field errors stay until a later save succeeds', async () => {
+    const page = await readyDashboard();
+    await page.edit('TagSeparator', '');
+    await page.click('SaveSettingsButton');
+    await page.rejectSave([{ Field: 'TagSeparator', Message: 'Tag separator must not be empty.' }]);
+    await page.edit('TagSeparator', '/');
+    assert.equal(page.element('TagNamespaceErrors').hidden, false, 'typing gives no feedback');
+    assert.equal(page.element('TagSeparator').getAttribute('aria-invalid'), 'true');
+    await page.click('SaveSettingsButton');
+    assert.equal(page.sent('MetaTagger/Settings').at(-1).body.Settings.TagSeparator, '/');
+    await page.acceptSave();
     assert.equal(page.element('TagNamespaceErrors').hidden, true);
+    assert.equal(page.element('TagSeparator').getAttribute('aria-invalid'), 'false');
+    assert.doesNotMatch(page.element('TagSeparator').getAttribute('aria-describedby'), /TagNamespaceErrors/);
+    assert.equal(page.element('SaveBar').hidden, true);
+});
+
+test('the page leaves tag format checks to the server and sends the value as typed', async () => {
+    const page = await readyDashboard();
+    await page.edit('GeneratedTagPrefix', 'bad prefix');
+    assert.equal(page.element('TagNamespaceErrors').hidden, true);
+    assert.equal(page.element('GeneratedTagPrefix').getAttribute('aria-invalid'), 'false');
+    await page.click('SaveSettingsButton');
+    assert.equal(page.request('MetaTagger/Settings').body.Settings.GeneratedTagPrefix, 'bad prefix');
 });
 
 test('Inspect groups missing recorded additions inline and refresh removes the explanation', async () => {
@@ -1579,8 +1619,7 @@ test('claim warnings follow draft choices while the tag-return warning follows s
     await page.edit('IsEnabled', false);
     assert.equal(page.element('CleanupReturnWarning').hidden, false);
     await page.event('MetaTaggerConfigForm', 'submit');
-    await page.respond('load-settings', { ConfigurationRevision: 'revision' });
-    await page.respond('save-settings', {});
+    await page.acceptSave();
     assert.equal(page.element('CleanupReturnWarning').hidden, true);
     assert.match(page.element('SettingsFeedback').textContent, /Tagging is off/);
     assert.doesNotMatch(page.element('SettingsFeedback').textContent, /Select Check changes first/);
@@ -1711,16 +1750,14 @@ test('a failed save stays an error with unsaved settings, then becomes plain loa
     assert.equal(page.element('SettingsFeedback').getAttribute('data-feedback-tone'), 'warning');
     assert.match(page.element('SettingsFeedback').textContent, /example uses your unsaved changes/);
     await page.event('MetaTaggerConfigForm', 'submit');
-    await page.respond('load-settings', {});
-    await page.fail('save-settings');
+    await page.fail('MetaTagger/Settings');
     assert.equal(page.element('SettingsFeedback').getAttribute('data-feedback-tone'), 'error');
     assert.equal(page.element('SettingsFeedback').getAttribute('role'), 'alert');
     assert.equal(page.element('RunPreviewButton').disabled, true);
     await page.event('MetaTaggerConfigForm', 'submit');
     assert.match(page.element('SettingsFeedback').textContent, /Saving settings/);
     assert.equal(page.element('SettingsFeedback').getAttribute('data-feedback-tone'), 'neutral');
-    await page.respond('load-settings', {});
-    await page.respond('save-settings', {});
+    await page.acceptSave();
     assert.equal(page.element('TaskFeedback').getAttribute('data-feedback-tone'), 'neutral');
 });
 
@@ -1960,7 +1997,7 @@ test('Settings example shows recorded mappings and reasons for sources without t
     assert.match(page.element('ExampleTags').textContent, /meta:audio-language:eng.*meta:audio-language:spa/);
     assert.match(page.element('ExampleTags').textContent, /Subtitle languages.*Blank and undetermined/);
     assert.match(page.element('ExampleTags').textContent, /Genres.*No usable values/);
-    assert.equal(page.sent('save-settings').length, 0);
+    assert.equal(page.sent('MetaTagger/Settings').length, 0);
 });
 
 test('Earlier activity displays source explanations from the recorded run', async () => {
@@ -1980,7 +2017,7 @@ test('direct library Apply starts once without a check or save', async () => {
     await page.click('RunApplyButton');
     await page.click('RunApplyButton');
     assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 1);
-    assert.equal(page.sent('save-settings').length, 0);
+    assert.equal(page.sent('MetaTagger/Settings').length, 0);
     assert.equal(page.sent('MetaTagger/Items/movie/Preview').length, 0);
 });
 
@@ -1989,24 +2026,21 @@ test('save and Apply submits its draft first and preserves later edits', async (
     await page.edit('GeneratedTagPrefix', 'submitted');
     await page.click('SaveApplyButton');
     await page.click('SaveApplyButton');
-    await page.respond('load-settings', {});
-    assert.equal(page.sent('save-settings')[0].body.GeneratedTagPrefix, 'submitted');
+    assert.equal(page.sent('MetaTagger/Settings')[0].body.Settings.GeneratedTagPrefix, 'submitted');
     assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 0);
     await page.edit('GeneratedTagPrefix', 'later');
-    await page.respond('save-settings', {});
+    await page.acceptSave();
     assert.equal(page.element('GeneratedTagPrefix').value, 'later');
     assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 1);
-    assert.equal(page.sent('save-settings').length, 1);
+    assert.equal(page.sent('MetaTagger/Settings').length, 1);
 });
 
 for (const invalidBudget of ['-1', '1.5']) {
     test('save and Apply rejects invalid write budget ' + invalidBudget + ' and accepts its correction', async () => {
         const page = await readyDashboard();
         await page.edit('MaxWritesPerRun', invalidBudget);
-        const reads = page.sent('load-settings').length;
         await page.click('SaveApplyButton');
-        assert.equal(page.sent('load-settings').length, reads, 'invalid settings must not start a save');
-        assert.equal(page.sent('save-settings').length, 0);
+        assert.equal(page.sent('MetaTagger/Settings').length, 0, 'invalid settings must not start a save');
         assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 0);
         assert.equal(page.element('MaxWritesPerRun').value, invalidBudget);
         assert.equal(page.element('CardLimitsBody').hidden, false);
@@ -2014,9 +2048,8 @@ for (const invalidBudget of ['-1', '1.5']) {
 
         await page.edit('MaxWritesPerRun', '25');
         await page.click('SaveApplyButton');
-        await page.respond('load-settings', {});
-        assert.equal(page.sent('save-settings')[0].body.MaxWritesPerRun, 25);
-        await page.respond('save-settings', {});
+        assert.equal(page.sent('MetaTagger/Settings')[0].body.Settings.MaxWritesPerRun, 25);
+        await page.acceptSave();
         assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 1);
     });
 }
@@ -2024,8 +2057,7 @@ for (const invalidBudget of ['-1', '1.5']) {
 test('a failed save prevents save-and-Apply from launching generation', async () => {
     const page = await readyDashboard();
     await page.click('SaveApplyButton');
-    await page.respond('load-settings', {});
-    await page.fail('save-settings');
+    await page.fail('MetaTagger/Settings');
     assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 0);
     assert.match(page.element('SettingsFeedback').textContent, /could not be saved/);
 });
@@ -2111,8 +2143,7 @@ test('an uncertain item start recovers server status before allowing retry', asy
 test('save and Apply survives draft edits during post-save launch', async () => {
     const page = await readyDashboard();
     await page.click('SaveApplyButton');
-    await page.respond('load-settings', {});
-    await page.respond('save-settings', {});
+    await page.acceptSave();
     await page.edit('GeneratedTagPrefix', 'later');
     assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 1);
     assert.equal(page.element('GeneratedTagPrefix').value, 'later');
@@ -2136,7 +2167,7 @@ test('Save and Apply cannot silently save during a pending or running library ch
     await page.click('RunPreviewButton');
     assert.equal(page.element('SaveApplyButton').disabled, true);
     await page.click('SaveApplyButton');
-    assert.equal(page.sent('save-settings').length, 0);
+    assert.equal(page.sent('MetaTagger/Settings').length, 0);
     await page.respond('MetaTagger/RunHandles/Preview', checking);
     await page.tick();
     assert.equal(page.element('SaveApplyButton').disabled, true);
@@ -2357,7 +2388,7 @@ test('leaving Settings rejects a pending example response and returning recalcul
     await page.go('Settings');
     await page.tick();
     assert.equal(page.request('MetaTagger/Example').body.itemId, 'movie');
-    assert.equal(page.sent('save-settings').length, 0);
+    assert.equal(page.sent('MetaTagger/Settings').length, 0);
 });
 
 for (const obsoleteOutcome of ['success', 'failure']) {
@@ -2705,7 +2736,7 @@ test('leaving Maintenance for Items drops late removal searches so they cannot r
     await page.go('Items');
     assert.equal(page.element('RebuildTrackingLedgerOnNextRun').checked, true);
     assert.equal(page.element('EarlierInstallationChoice').value, 'Next');
-    assert.equal(page.sent('save-settings').length, 0);
+    assert.equal(page.sent('MetaTagger/Settings').length, 0);
     assert.equal(page.sent('MetaTagger/Cleanup/Apply').length, 0);
     assert.equal(page.sent('MetaTagger/RunHandles/Items/current/Apply').length, 0);
 });
@@ -2810,7 +2841,7 @@ test('settings drafts, item selection, search and pagination survive tab switche
     assert.equal(page.element('PreviousItemsButton').disabled, false);
     await page.click('TabSettings');
     assert.equal(page.element('GeneratedTagPrefix').value, 'draft');
-    assert.equal(page.sent('save-settings').length, 0);
+    assert.equal(page.sent('MetaTagger/Settings').length, 0);
 });
 
 test('leaving Maintenance clears the removal preview and confirmation', async () => {
@@ -3284,11 +3315,12 @@ for (const [savedCleanup, savedNext] of claimStates) {
             await page.go('Maintenance');
             await page.edit('EarlierInstallationChoice', choice);
             await page.click('SaveSettingsButton');
-            await page.respond('load-settings', { ClaimExistingGeneratedTagsForCleanup: savedCleanup, ClaimExistingGeneratedTagsOnNextRun: savedNext });
-            const save = page.request('save-settings').body;
-            assert.strictEqual(save.ClaimExistingGeneratedTagsForCleanup, expected[0]);
-            assert.strictEqual(save.ClaimExistingGeneratedTagsOnNextRun, expected[1]);
-            assert.ok(!('EarlierInstallationChoice' in save), 'the choice is a view of two existing booleans, not a new setting');
+            const save = page.request('MetaTagger/Settings').body;
+            assert.strictEqual(save.Settings.ClaimExistingGeneratedTagsForCleanup, expected[0]);
+            // The server keeps its next-run claim unless the save requests a change.
+            const stored = { ClaimExistingGeneratedTagsOnNextRun: savedNext, ...save.NextRunActions };
+            assert.strictEqual(stored.ClaimExistingGeneratedTagsOnNextRun, expected[1]);
+            assert.ok(!('EarlierInstallationChoice' in save.Settings), 'the choice is a view of two existing booleans, not a new setting');
         });
     }
 }
@@ -3297,10 +3329,9 @@ test('saving other settings normalizes a legacy configuration that has both clai
     const page = await readyDashboard({ ClaimExistingGeneratedTagsForCleanup: true, ClaimExistingGeneratedTagsOnNextRun: true });
     await page.edit('MaxItemsPerRun', '5');
     await page.click('SaveSettingsButton');
-    await page.respond('load-settings', { ClaimExistingGeneratedTagsForCleanup: true, ClaimExistingGeneratedTagsOnNextRun: true });
-    const save = page.request('save-settings').body;
-    assert.strictEqual(save.ClaimExistingGeneratedTagsForCleanup, true);
-    assert.strictEqual(save.ClaimExistingGeneratedTagsOnNextRun, false);
+    const save = page.request('MetaTagger/Settings').body;
+    assert.strictEqual(save.Settings.ClaimExistingGeneratedTagsForCleanup, true);
+    assert.deepEqual(save.NextRunActions, { ClaimExistingGeneratedTagsOnNextRun: false });
 });
 
 for (const [choice, cleanup, next] of [['Off', false, false], ['Next', false, true], ['Every', true, false]]) {
@@ -3340,12 +3371,11 @@ test('all 34 settings fields load into the cards and Maintenance and save unchan
     assert.equal(page.element('EarlierInstallationChoice').value, 'Every');
     await page.edit('GeneratedTagPrefix', 'edited');
     await page.click('SaveSettingsButton');
-    // One-time actions the page did not change keep the server's current values.
-    await page.respond('load-settings', everyField);
-    const save = page.request('save-settings').body;
-    for (const [id, value] of Object.entries(everyField)) {
-        assert.deepEqual(save[id], id === 'GeneratedTagPrefix' ? 'edited' : value, id);
-    }
+    const save = page.request('MetaTagger/Settings').body;
+    // One-time actions the page did not change are not requested, so the server keeps its values.
+    const { ForceFullScanOnNextRun, RebuildTrackingLedgerOnNextRun, ClaimExistingGeneratedTagsOnNextRun, ...settings } = everyField;
+    assert.deepEqual(save.Settings, { ...settings, GeneratedTagPrefix: 'edited' });
+    assert.deepEqual(save.NextRunActions, {});
 });
 
 test('every settings control lives in one of the five cards, the status row or Maintenance', () => {
@@ -3424,7 +3454,7 @@ test('an invalid number found by Save from another tab reveals its card and focu
     assert.equal(page.element('PanelSettings').hidden, false);
     assert.equal(page.element('CardLimitsBody').hidden, false);
     assert.equal(page.focused(), page.element('MaxRunMinutes'));
-    assert.equal(page.sent('save-settings').length, 0);
+    assert.equal(page.sent('MetaTagger/Settings').length, 0);
 });
 
 test('the save bar appears on every tab only while edits are unsaved', async () => {
@@ -3444,10 +3474,8 @@ test('the save bar appears on every tab only while edits are unsaved', async () 
     assert.match(page.element('SaveBarMessage').textContent, /unsaved/i);
     assert.equal(page.element('UnsavedEditsNotice').hidden, false);
     await page.click('SaveSettingsButton');
-    await page.respond('load-settings', {});
     assert.equal(page.element('SaveBar').hidden, false, 'the bar stays until the save succeeds');
-    await page.respond('save-settings', {});
-    await page.respond('MetaTagger/ConfigurationRevision', 'revision-2');
+    await page.acceptSave({ ConfigurationRevision: 'revision-2' });
     assert.equal(page.element('SaveBar').hidden, true);
     await page.respond('MetaTagger/Preview', reviewView({ Status: 'Stale', Run: direct, Changes: [] }));
     assert.equal(page.element('OutdatedCheckNotice').hidden, false, 'saving marks the earlier check outdated');
@@ -3457,8 +3485,7 @@ test('a failed save keeps the bar and the draft', async () => {
     const page = await readyDashboard();
     await page.edit('MaxItemsPerRun', '3');
     await page.click('SaveSettingsButton');
-    await page.respond('load-settings', {});
-    await page.fail('save-settings');
+    await page.fail('MetaTagger/Settings');
     assert.equal(page.element('SaveBar').hidden, false);
     assert.equal(page.element('MaxItemsPerRun').value, '3');
     assert.match(page.element('SaveBarMessage').textContent, /could not be saved/);
@@ -3479,7 +3506,7 @@ test('Discard restores saved values, including the earlier-installation choice, 
     assert.equal(page.element('SaveBar').hidden, true);
     assert.equal(page.element('TemporaryClaimTagsWarning').hidden, false);
     assert.match(page.element('CardTagFormatSentence').textContent, /meta:genre:animation/);
-    assert.equal(page.sent('save-settings').length, 0);
+    assert.equal(page.sent('MetaTagger/Settings').length, 0);
     assert.equal(page.element('RunPreviewButton').disabled, false, 'saved settings are runnable again');
 });
 
@@ -3488,12 +3515,11 @@ for (const flag of ['ForceFullScanOnNextRun', 'RebuildTrackingLedgerOnNextRun', 
         const page = await readyDashboard({ [flag]: true });
         await page.edit('MaxItemsPerRun', '5');
         await page.click('SaveSettingsButton');
-        await page.respond('load-settings', { [flag]: false });
-        const saveRequest = page.request('save-settings');
-        assert.strictEqual(saveRequest.body[flag], false);
-        assert.strictEqual(saveRequest.body.MaxItemsPerRun, 5);
-        saveRequest.resolve({});
-        await page.tick();
+        const save = page.sent('MetaTagger/Settings')[0].body;
+        assert.deepEqual(save.NextRunActions, {}, 'an unchanged action is not requested');
+        assert.strictEqual(save.Settings.MaxItemsPerRun, 5);
+        // A run used the action after the page loaded it.
+        await page.acceptSave({ [flag]: false });
         if (flag === 'ClaimExistingGeneratedTagsOnNextRun') {
             assert.equal(page.element('EarlierInstallationChoice').value, 'Off');
         } else {
@@ -3507,8 +3533,7 @@ test('turning a used one-time action on again still saves it', async () => {
     await page.go('Maintenance');
     await page.edit('ForceFullScanOnNextRun', true);
     await page.click('SaveSettingsButton');
-    await page.respond('load-settings', { ForceFullScanOnNextRun: false });
-    assert.strictEqual(page.request('save-settings').body.ForceFullScanOnNextRun, true);
+    assert.deepEqual(page.request('MetaTagger/Settings').body.NextRunActions, { ForceFullScanOnNextRun: true });
 });
 
 for (const [id, value] of [['ForceFullScanOnNextRun', true], ['RebuildTrackingLedgerOnNextRun', true], ['EarlierInstallationChoice', 'Every']]) {
@@ -3517,10 +3542,9 @@ for (const [id, value] of [['ForceFullScanOnNextRun', true], ['RebuildTrackingLe
         await page.go('Maintenance');
         await page.edit('MaxItemsPerRun', '5');
         await page.click('SaveSettingsButton');
-        await page.respond('load-settings', {});
-        const save = page.request('save-settings');
+        const save = page.request('MetaTagger/Settings');
         await page.edit(id, value);
-        save.resolve({});
+        save.resolve(storedSettings(save));
         await page.tick();
         const control = page.element(id);
         assert.deepEqual(id === 'EarlierInstallationChoice' ? control.value : Boolean(control.checked), value);
@@ -3532,9 +3556,7 @@ test('Discard after a save restores the saved values, not the loaded ones', asyn
     const page = await readyDashboard({ MaxItemsPerRun: 9 });
     await page.edit('MaxItemsPerRun', '20');
     await page.click('SaveSettingsButton');
-    await page.respond('load-settings', {});
-    await page.respond('save-settings', {});
-    await page.respond('MetaTagger/ConfigurationRevision', 'r2');
+    await page.acceptSave();
     await page.edit('MaxItemsPerRun', '30');
     await page.click('DiscardSettingsButton');
     assert.equal(String(page.element('MaxItemsPerRun').value), '20');
@@ -3547,7 +3569,7 @@ test('Check changes first and Apply tags now stay unavailable until draft edits 
     assert.equal(page.element('RunApplyButton').disabled, true);
     await page.click('RunPreviewButton');
     await page.click('RunApplyButton');
-    assert.equal(page.sent('save-settings').length, 0);
+    assert.equal(page.sent('MetaTagger/Settings').length, 0);
     assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 0);
 });
 
@@ -3556,9 +3578,8 @@ test('Save & apply saves first, then selects Activity so progress is visible', a
     await page.go('Maintenance');
     await page.edit('ForceFullScanOnNextRun', true);
     await page.click('SaveApplyButton');
-    await page.respond('load-settings', {});
     assert.equal(page.element('PanelMaintenance').hidden, false, 'a pending save stays where the edit was');
-    await page.respond('save-settings', {});
+    await page.acceptSave();
     assert.equal(page.element('PanelActivity').hidden, false);
     assert.equal(page.element('TabActivity').getAttribute('aria-selected'), 'true');
     assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 1);
@@ -3569,8 +3590,7 @@ test('a failed Save & apply stays on its tab and never launches Apply', async ()
     await page.go('Settings');
     await page.edit('MaxItemsPerRun', '3');
     await page.click('SaveApplyButton');
-    await page.respond('load-settings', {});
-    await page.fail('save-settings');
+    await page.fail('MetaTagger/Settings');
     assert.equal(page.element('PanelSettings').hidden, false);
     assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 0);
 });
@@ -3939,8 +3959,7 @@ test('Activity follows edits, discard and save when item recovery arrives after 
     assert.equal(page.element('TaskFeedback').textContent, 'Ready to preview with saved settings.');
     await page.edit('IsEnabled', false);
     await page.click('SaveSettingsButton');
-    await page.respond('load-settings', {});
-    await page.respond('save-settings', {});
+    await page.acceptSave();
     assert.equal(page.element('TaskFeedback').textContent, 'Tagging is off. Turn it on in Settings and save to run a preview.');
     assert.equal(page.element('StopItemButton').disabled, false);
 });

@@ -587,6 +587,9 @@ public sealed partial class MetaTaggerRunnerTests
     {
         public bool FailWrites { get; set; }
 
+        // Runs inside a configuration write, after the temporary file opens.
+        public Action? OnWrite { get; set; }
+
         public object DeserializeFromStream(Type type, Stream stream)
             => new XmlSerializer(type).Deserialize(stream)!;
 
@@ -596,6 +599,7 @@ public sealed partial class MetaTaggerRunnerTests
         public void SerializeToFile(object obj, string file)
         {
             using var stream = File.Create(file);
+            OnWrite?.Invoke();
             if (FailWrites)
             {
                 stream.Write("<interrupted>"u8);
@@ -650,11 +654,7 @@ public sealed partial class MetaTaggerRunnerTests
         }
 
         public void PublishRunConfiguration(MetaTaggerRunConfigurationPublication publication)
-        {
-            var mutation = publication.ApplyTo(plugin.Configuration);
-            try { plugin.SaveConfiguration(); }
-            catch { mutation.RestoreAcknowledgedActions(); throw; }
-        }
+            => plugin.PublishRunConfiguration(publication);
     }
 
     public class MigrationLibraryManager : DispatchProxy
