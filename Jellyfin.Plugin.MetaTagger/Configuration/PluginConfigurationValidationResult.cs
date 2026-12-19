@@ -14,6 +14,8 @@ public sealed class PluginConfigurationValidationResult
         EffectiveSeparator = effectiveSeparator;
     }
 
+    internal TagFormat Format => new(EffectiveGeneratedNamespace, EffectiveManualNamespace, EffectiveSeparator);
+
     public bool IsValid => Errors.Count == 0;
 
     public IReadOnlyCollection<string> Errors { get; }

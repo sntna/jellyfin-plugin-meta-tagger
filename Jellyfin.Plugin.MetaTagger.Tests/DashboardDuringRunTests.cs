@@ -14,7 +14,7 @@ public sealed partial class MetaTaggerRunnerTests
         var host = new InMemoryMetaTaggerHost(new PluginConfiguration { IncludeMovies = true }, [item]);
         var store = new HoldNextLoadStateStore(new MetaTaggerStateStore(_directory));
         var runner = CreateRunner(host, store);
-        var run = await StartHeldRun(store, () => runner.RunAsync(new NoOpProgress(), CancellationToken.None));
+        var run = await StartHeldRun(store, () => runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None));
         try
         {
             var example = await runner.InspectItemAsync(item.Id, new PluginConfiguration { EnableGenres = true },
@@ -42,7 +42,7 @@ public sealed partial class MetaTaggerRunnerTests
         var host = new InMemoryMetaTaggerHost(new PluginConfiguration { IncludeMovies = true }, [item]);
         var store = new HoldNextLoadStateStore(new MetaTaggerStateStore(_directory));
         var runner = CreateRunner(host, store);
-        var run = await StartHeldRun(store, () => runner.RunAsync(new NoOpProgress(), CancellationToken.None));
+        var run = await StartHeldRun(store, () => runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None));
         var runsBeforeCheck = store.SavedRunIds.Count;
         try
         {
@@ -71,7 +71,7 @@ public sealed partial class MetaTaggerRunnerTests
         await RecordGeneratedTags(store, item, "meta:year:2024");
         var host = new InMemoryMetaTaggerHost(new PluginConfiguration { IncludeMovies = true }, [item]);
         var runner = CreateRunner(host, store);
-        var run = await StartHeldRun(store, () => runner.RunAsync(new NoOpProgress(), CancellationToken.None));
+        var run = await StartHeldRun(store, () => runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None));
         try
         {
             var preview = await runner.PreviewCleanupAsync(item.Id, new NoOpProgress(), CancellationToken.None)

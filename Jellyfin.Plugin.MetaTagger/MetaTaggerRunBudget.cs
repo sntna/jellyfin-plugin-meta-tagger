@@ -4,14 +4,19 @@ namespace Jellyfin.Plugin.MetaTagger;
 
 public sealed class MetaTaggerRunBudget
 {
-    private readonly PluginConfiguration _configuration;
+    private readonly int _maxItems;
+    private readonly int _maxWrites;
+    private readonly int _maxMinutes;
     private readonly DateTimeOffset _startedUtc;
 
     public MetaTaggerRunBudget(PluginConfiguration configuration, DateTimeOffset startedUtc)
     {
-        _configuration = PluginConfigurationValidator.Sanitize(configuration);
+        ArgumentNullException.ThrowIfNull(configuration);
+        _maxItems = configuration.MaxItemsPerRun;
+        _maxWrites = configuration.MaxWritesPerRun;
+        _maxMinutes = configuration.MaxRunMinutes;
         _startedUtc = startedUtc;
-        WriteDelay = TimeSpan.FromMilliseconds(_configuration.WriteDelayMilliseconds);
+        WriteDelay = TimeSpan.FromMilliseconds(Math.Max(0, configuration.WriteDelayMilliseconds));
     }
 
     public TimeSpan WriteDelay { get; }
@@ -20,13 +25,13 @@ public sealed class MetaTaggerRunBudget
     {
         ArgumentNullException.ThrowIfNull(summary);
 
-        if (_configuration.MaxItemsPerRun > 0 && summary.ItemsScanned >= _configuration.MaxItemsPerRun)
+        if (_maxItems > 0 && summary.ItemsScanned >= _maxItems)
         {
             reason = "max-items";
             return true;
         }
 
-        if (_configuration.MaxRunMinutes > 0 && nowUtc - _startedUtc >= TimeSpan.FromMinutes(_configuration.MaxRunMinutes))
+        if (_maxMinutes > 0 && nowUtc - _startedUtc >= TimeSpan.FromMinutes(_maxMinutes))
         {
             reason = "max-run-minutes";
             return true;
@@ -47,7 +52,7 @@ public sealed class MetaTaggerRunBudget
     {
         ArgumentNullException.ThrowIfNull(summary);
 
-        if (_configuration.MaxWritesPerRun > 0 && summary.WritesApplied >= _configuration.MaxWritesPerRun)
+        if (_maxWrites > 0 && summary.WritesApplied >= _maxWrites)
         {
             reason = "max-writes";
             return false;

@@ -13,7 +13,7 @@ public sealed class MetaTaggerResumableCycleTests
     private static readonly JsonSerializerOptions StateJsonOptions = new(JsonSerializerDefaults.Web);
 
     [Fact]
-    public async Task RunAsync_ItemBudget_VisitsEntireStableCycleAcrossInvocations()
+    public async Task RunLibraryAsync_ItemBudget_VisitsEntireStableCycleAcrossInvocations()
     {
         var configuration = MovieConfiguration();
         configuration.MaxItemsPerRun = 2;
@@ -27,11 +27,11 @@ public sealed class MetaTaggerResumableCycleTests
             ]);
         var stateStore = new InMemoryStateStore();
         var runner = CreateRunner(host, stateStore);
-        var options = new MetaTaggerRunOptions { PreviewOnly = false };
+        var request = RunRequest.Apply;
 
-        var first = await runner.RunAsync(new NoOpProgress(), CancellationToken.None, options);
+        var first = await runner.RunLibraryAsync(request, new NoOpProgress(), CancellationToken.None);
         configuration.MaxItemsPerRun = 3;
-        var second = await runner.RunAsync(new NoOpProgress(), CancellationToken.None, options);
+        var second = await runner.RunLibraryAsync(request, new NoOpProgress(), CancellationToken.None);
 
         Assert.True(first.BudgetLimitReached);
         Assert.Equal(2, first.ItemsRemaining);
@@ -49,7 +49,7 @@ public sealed class MetaTaggerResumableCycleTests
     }
 
     [Fact]
-    public async Task RunAsync_SingleItemApplyBetweenInvocations_ResumesTheSameCycle()
+    public async Task RunLibraryAsync_SingleItemApplyBetweenInvocations_ResumesTheSameCycle()
     {
         var configuration = MovieConfiguration();
         configuration.MaxItemsPerRun = 2;
@@ -63,13 +63,13 @@ public sealed class MetaTaggerResumableCycleTests
             ]);
         var stateStore = new InMemoryStateStore();
         var runner = CreateRunner(host, stateStore);
-        var options = new MetaTaggerRunOptions { PreviewOnly = false };
+        var request = RunRequest.Apply;
 
-        await runner.RunAsync(new NoOpProgress(), CancellationToken.None, options);
+        await runner.RunLibraryAsync(request, new NoOpProgress(), CancellationToken.None);
         var revision = configuration.Installation!.Generation!.Revision;
         await runner.ApplyItemAsync(Guid.Parse("44444444-4444-4444-4444-444444444444"), CancellationToken.None);
         Assert.True(configuration.Installation!.Generation!.Revision > revision);
-        var second = await runner.RunAsync(new NoOpProgress(), CancellationToken.None, options);
+        var second = await runner.RunLibraryAsync(request, new NoOpProgress(), CancellationToken.None);
 
         Assert.Equal(2, second.ItemsScanned);
         Assert.Equal(0, second.ItemsRemaining);
@@ -85,7 +85,7 @@ public sealed class MetaTaggerResumableCycleTests
     }
 
     [Fact]
-    public async Task RunAsync_MaxRunMinutes_ResumesAfterTimeBudgetChanges()
+    public async Task RunLibraryAsync_MaxRunMinutes_ResumesAfterTimeBudgetChanges()
     {
         var configuration = MovieConfiguration();
         configuration.MaxRunMinutes = 1;
@@ -99,12 +99,9 @@ public sealed class MetaTaggerResumableCycleTests
         var stateStore = new InMemoryStateStore();
         var clock = new ManualClock();
         var runner = CreateRunner(host, stateStore, clock);
-        var options = new MetaTaggerRunOptions { PreviewOnly = false };
+        var request = RunRequest.Apply;
 
-        var first = await runner.RunAsync(
-            new AdvanceClockOnFirstReport(clock, TimeSpan.FromMinutes(1)),
-            CancellationToken.None,
-            options);
+        var first = await runner.RunLibraryAsync(request, new AdvanceClockOnFirstReport(clock, TimeSpan.FromMinutes(1)), CancellationToken.None);
 
         Assert.True(first.BudgetLimitReached);
         Assert.Equal("max-run-minutes", first.BudgetLimitReason);
@@ -115,7 +112,7 @@ public sealed class MetaTaggerResumableCycleTests
             PendingIds(Assert.Single(stateStore.State.RunCursors).Value));
 
         configuration.MaxRunMinutes = 0;
-        var second = await runner.RunAsync(new NoOpProgress(), CancellationToken.None, options);
+        var second = await runner.RunLibraryAsync(request, new NoOpProgress(), CancellationToken.None);
 
         Assert.Equal(2, second.ItemsScanned);
         Assert.False(second.BudgetLimitReached);
@@ -131,7 +128,7 @@ public sealed class MetaTaggerResumableCycleTests
     }
 
     [Fact]
-    public async Task RunAsync_WriteBudget_DefersRequiredWriteAtFrontOfPendingCursor()
+    public async Task RunLibraryAsync_WriteBudget_DefersRequiredWriteAtFrontOfPendingCursor()
     {
         var configuration = MovieConfiguration();
         configuration.MaxWritesPerRun = 1;
@@ -144,9 +141,9 @@ public sealed class MetaTaggerResumableCycleTests
             ]);
         var stateStore = new InMemoryStateStore();
         var runner = CreateRunner(host, stateStore);
-        var options = new MetaTaggerRunOptions { PreviewOnly = false };
+        var request = RunRequest.Apply;
 
-        var first = await runner.RunAsync(new NoOpProgress(), CancellationToken.None, options);
+        var first = await runner.RunLibraryAsync(request, new NoOpProgress(), CancellationToken.None);
 
         Assert.True(first.BudgetLimitReached);
         Assert.Equal("max-writes", first.BudgetLimitReason);
@@ -158,7 +155,7 @@ public sealed class MetaTaggerResumableCycleTests
             PendingIds(Assert.Single(stateStore.State.RunCursors).Value));
 
         configuration.MaxWritesPerRun = 2;
-        var second = await runner.RunAsync(new NoOpProgress(), CancellationToken.None, options);
+        var second = await runner.RunLibraryAsync(request, new NoOpProgress(), CancellationToken.None);
 
         Assert.False(second.BudgetLimitReached);
         Assert.Equal(0, second.ItemsRemaining);
@@ -173,16 +170,16 @@ public sealed class MetaTaggerResumableCycleTests
     }
 
     [Fact]
-    public async Task RunAsync_UnchangedAndManualPrefix_AdvancesToLaterItems()
+    public async Task RunLibraryAsync_UnchangedAndManualPrefix_AdvancesToLaterItems()
     {
         var configuration = MovieConfiguration();
         var firstMovie = Movie("11111111-1111-1111-1111-111111111111", "Drama");
         var host = new InMemoryHost(configuration, [firstMovie]);
         var stateStore = new InMemoryStateStore();
         var runner = CreateRunner(host, stateStore);
-        var options = new MetaTaggerRunOptions { PreviewOnly = false };
+        var request = RunRequest.Apply;
 
-        await runner.RunAsync(new NoOpProgress(), CancellationToken.None, options);
+        await runner.RunLibraryAsync(request, new NoOpProgress(), CancellationToken.None);
         host.UpdateAttempts.Clear();
         configuration.MaxItemsPerRun = 2;
         host.Items =
@@ -197,8 +194,8 @@ public sealed class MetaTaggerResumableCycleTests
             Movie("44444444-4444-4444-4444-444444444444", "Thriller")
         ];
 
-        var first = await runner.RunAsync(new NoOpProgress(), CancellationToken.None, options);
-        var second = await runner.RunAsync(new NoOpProgress(), CancellationToken.None, options);
+        var first = await runner.RunLibraryAsync(request, new NoOpProgress(), CancellationToken.None);
+        var second = await runner.RunLibraryAsync(request, new NoOpProgress(), CancellationToken.None);
 
         Assert.Equal(1, first.ItemsSkippedUnchanged);
         Assert.Equal(1, first.ItemsSkippedManual);
@@ -221,7 +218,7 @@ public sealed class MetaTaggerResumableCycleTests
     [InlineData("behavior")]
     [InlineData("audio-languages")]
     [InlineData("subtitle-languages")]
-    public async Task RunAsync_DistinctRunProfile_DoesNotConsumeExistingCursor(string difference)
+    public async Task RunLibraryAsync_DistinctRunProfile_DoesNotConsumeExistingCursor(string difference)
     {
         var configuration = MovieConfiguration();
         configuration.MaxItemsPerRun = 1;
@@ -234,19 +231,16 @@ public sealed class MetaTaggerResumableCycleTests
             ]);
         var stateStore = new InMemoryStateStore();
         var runner = CreateRunner(host, stateStore);
-        var baseline = new MetaTaggerRunOptions { PreviewOnly = false };
+        var baseline = RunRequest.Apply;
 
-        await runner.RunAsync(new NoOpProgress(), CancellationToken.None, baseline);
+        await runner.RunLibraryAsync(baseline, new NoOpProgress(), CancellationToken.None);
 
+        configuration.DefaultRunMode = difference == "mode" ? MetadataTagRunMode.FullScan : MetadataTagRunMode.Incremental;
         var distinct = difference switch
         {
-            "mode" => new MetaTaggerRunOptions
-            {
-                RunMode = MetadataTagRunMode.FullScan,
-                PreviewOnly = false
-            },
-            "preview" => new MetaTaggerRunOptions { PreviewOnly = true },
-            "force" => new MetaTaggerRunOptions { PreviewOnly = false, Force = true },
+            "mode" => RunRequest.Apply,
+            "preview" => RunRequest.Preview,
+            "force" => RunRequest.CheckAll,
             "types" => IncludeVideos(configuration, baseline),
             "behavior" => DisableGenres(configuration, baseline),
             "audio-languages" => EnableLanguages(configuration, baseline, audio: true),
@@ -254,18 +248,19 @@ public sealed class MetaTaggerResumableCycleTests
             _ => throw new ArgumentOutOfRangeException(nameof(difference))
         };
 
-        await runner.RunAsync(new NoOpProgress(), CancellationToken.None, distinct);
+        await runner.RunLibraryAsync(distinct, new NoOpProgress(), CancellationToken.None);
 
         Assert.Equal(2, stateStore.State.RunCursors.Count);
         Assert.All(
             stateStore.State.RunCursors.Values,
             cursor => Assert.Equal(["22222222222222222222222222222222"], PendingIds(cursor)));
 
+        configuration.DefaultRunMode = MetadataTagRunMode.Incremental;
         configuration.IncludeVideos = false;
         configuration.EnableGenres = true;
         configuration.EnableAudioLanguages = false;
         configuration.EnableSubtitleLanguages = false;
-        await runner.RunAsync(new NoOpProgress(), CancellationToken.None, baseline);
+        await runner.RunLibraryAsync(baseline, new NoOpProgress(), CancellationToken.None);
 
         var remainingCursor = Assert.Single(stateStore.State.RunCursors).Value;
         Assert.Equal(["22222222222222222222222222222222"], PendingIds(remainingCursor));
@@ -277,7 +272,7 @@ public sealed class MetaTaggerResumableCycleTests
     [Theory]
     [InlineData(MetadataTagRunMode.FullScan)]
     [InlineData(MetadataTagRunMode.RebuildTrackingLedger)]
-    public async Task RunAsync_MultiBatchDestructiveCycle_PrunesOnlyWhenCursorCompletes(
+    public async Task RunLibraryAsync_MultiBatchDestructiveCycle_PrunesOnlyWhenCursorCompletes(
         MetadataTagRunMode runMode)
     {
         const string missingMovieId = "missing-movie";
@@ -308,13 +303,9 @@ public sealed class MetaTaggerResumableCycleTests
             }
         });
         var runner = CreateRunner(host, stateStore);
-        var options = new MetaTaggerRunOptions
-        {
-            RunMode = runMode,
-            PreviewOnly = true
-        };
+        var request = runMode == MetadataTagRunMode.FullScan ? RunRequest.CheckAll : RunRequest.Rebuild;
 
-        var first = await runner.RunAsync(new NoOpProgress(), CancellationToken.None, options);
+        var first = await runner.RunLibraryAsync(request, new NoOpProgress(), CancellationToken.None);
 
         Assert.True(first.BudgetLimitReached);
         Assert.Equal(0, first.LedgerEntriesPruned);
@@ -327,7 +318,7 @@ public sealed class MetaTaggerResumableCycleTests
             secondMovie,
             Movie("33333333-3333-3333-3333-333333333333", "Mystery")
         ];
-        var second = await runner.RunAsync(new NoOpProgress(), CancellationToken.None, options);
+        var second = await runner.RunLibraryAsync(request, new NoOpProgress(), CancellationToken.None);
 
         Assert.False(second.BudgetLimitReached);
         Assert.Equal(1, second.ItemsScanned);
@@ -340,7 +331,7 @@ public sealed class MetaTaggerResumableCycleTests
     }
 
     [Fact]
-    public async Task RunAsync_CycleSnapshot_IsDeterministicUniqueAndDropsRemovedPendingIds()
+    public async Task RunLibraryAsync_CycleSnapshot_IsDeterministicUniqueAndDropsRemovedPendingIds()
     {
         var configuration = MovieConfiguration();
         configuration.MaxItemsPerRun = 1;
@@ -356,9 +347,9 @@ public sealed class MetaTaggerResumableCycleTests
             ]);
         var stateStore = new InMemoryStateStore();
         var runner = CreateRunner(host, stateStore);
-        var options = new MetaTaggerRunOptions { PreviewOnly = false };
+        var request = RunRequest.Apply;
 
-        var first = await runner.RunAsync(new NoOpProgress(), CancellationToken.None, options);
+        var first = await runner.RunLibraryAsync(request, new NoOpProgress(), CancellationToken.None);
 
         Assert.Equal(["11111111111111111111111111111111"], host.UpdateAttempts);
         Assert.Equal(3, first.ItemsRemaining);
@@ -372,7 +363,7 @@ public sealed class MetaTaggerResumableCycleTests
             Movie(duplicateId, "Comedy")
         ];
 
-        var second = await runner.RunAsync(new NoOpProgress(), CancellationToken.None, options);
+        var second = await runner.RunLibraryAsync(request, new NoOpProgress(), CancellationToken.None);
 
         Assert.False(second.BudgetLimitReached);
         Assert.Equal(2, second.ItemsScanned);
@@ -386,13 +377,13 @@ public sealed class MetaTaggerResumableCycleTests
             host.UpdateAttempts);
         Assert.Empty(stateStore.State.RunCursors);
 
-        await runner.RunAsync(new NoOpProgress(), CancellationToken.None, options);
+        await runner.RunLibraryAsync(request, new NoOpProgress(), CancellationToken.None);
 
         Assert.Equal("00000000000000000000000000000001", host.UpdateAttempts[^1]);
     }
 
     [Fact]
-    public async Task RunAsync_IsolatedItemFailure_AdvancesCursor()
+    public async Task RunLibraryAsync_IsolatedItemFailure_AdvancesCursor()
     {
         var configuration = MovieConfiguration();
         configuration.MaxItemsPerRun = 1;
@@ -406,10 +397,10 @@ public sealed class MetaTaggerResumableCycleTests
         host.FailingWriteItemIds.Add(firstId);
         var stateStore = new InMemoryStateStore();
         var runner = CreateRunner(host, stateStore);
-        var options = new MetaTaggerRunOptions { PreviewOnly = false };
+        var request = RunRequest.Apply;
 
-        var first = await runner.RunAsync(new NoOpProgress(), CancellationToken.None, options);
-        var second = await runner.RunAsync(new NoOpProgress(), CancellationToken.None, options);
+        var first = await runner.RunLibraryAsync(request, new NoOpProgress(), CancellationToken.None);
+        var second = await runner.RunLibraryAsync(request, new NoOpProgress(), CancellationToken.None);
 
         Assert.Equal(1, first.Failures);
         Assert.Equal(0, second.Failures);
@@ -447,20 +438,20 @@ public sealed class MetaTaggerResumableCycleTests
         };
     }
 
-    private static MetaTaggerRunOptions IncludeVideos(
+    private static RunRequest IncludeVideos(
         PluginConfiguration configuration,
-        MetaTaggerRunOptions options)
+        RunRequest request)
     {
         configuration.IncludeVideos = true;
-        return options;
+        return request;
     }
 
-    private static MetaTaggerRunOptions DisableGenres(
+    private static RunRequest DisableGenres(
         PluginConfiguration configuration,
-        MetaTaggerRunOptions options)
+        RunRequest request)
     {
         configuration.EnableGenres = false;
-        return options;
+        return request;
     }
 
     private static Movie Movie(string id, string genre)
@@ -472,11 +463,11 @@ public sealed class MetaTaggerResumableCycleTests
         };
     }
 
-    private static MetaTaggerRunOptions EnableLanguages(PluginConfiguration configuration, MetaTaggerRunOptions options, bool audio)
+    private static RunRequest EnableLanguages(PluginConfiguration configuration, RunRequest request, bool audio)
     {
         configuration.EnableAudioLanguages = audio;
         configuration.EnableSubtitleLanguages = !audio;
-        return options;
+        return request;
     }
 
     private static string[] PendingIds(MetaTaggerRunCursor cursor)

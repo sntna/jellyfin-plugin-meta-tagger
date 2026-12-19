@@ -37,6 +37,6 @@ public sealed class LibraryPostScanTask : ILibraryPostScanTask
             }
         }
 
-        await _runner.RunPostScanAsync(progress, cancellationToken).ConfigureAwait(false);
+        await _runner.RunLibraryAsync(RunRequest.PostScan, progress, cancellationToken).ConfigureAwait(false);
     }
 }

@@ -23,7 +23,8 @@ public sealed partial class MetaTaggerRunner
         private readonly ILogger<MetaTaggerRunner> _logger = logger;
         private readonly IMetaTaggerClock _clock = clock;
 
-        internal async Task<ItemPlan> PlanAsync(Guid itemId, PluginConfiguration? draft, bool forApply, CancellationToken cancellationToken)
+        internal async Task<ItemPlan> PlanAsync(Guid itemId, PluginConfiguration? draft, bool forApply, CancellationToken cancellationToken,
+            DateTimeOffset? started = null)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var item = _host.GetItem(itemId);
@@ -47,9 +48,12 @@ public sealed partial class MetaTaggerRunner
             if (item.IsLocked) { return Unavailable("Protected", "Jellyfin metadata lock protects this item.", SourceExplanationStatus.Protected); }
             if (item.LockedFields?.Contains(MetadataField.Tags) == true) { return Unavailable("Protected", "Jellyfin metadata lock on Tags protects this item.", SourceExplanationStatus.Protected); }
             var source = draft ?? _host.GetConfiguration();
-            var validation = PluginConfigurationValidator.Validate(source);
+            var request = forApply ? RunRequest.ItemApply : RunRequest.ItemPreview;
+            var requested = request.Bind(source);
+            var validation = requested.Validation;
             if (!validation.IsValid) { return Unavailable("InvalidSettings", string.Join(" ", validation.Errors)); }
-            var configuration = CloneConfiguration(source);
+            var configuration = requested.Configuration;
+            var format = requested.Rules.Format;
             if (draft is not null) { configuration.Installation = _host.GetConfiguration().Installation?.Copy(); }
             inspection.ConfigurationRevision = configuration.ConfigurationRevision;
             // The reported decision reads the same records a run would, so inspection and preview
@@ -75,24 +79,23 @@ public sealed partial class MetaTaggerRunner
                 return Unavailable("InstallationUnavailable", "The saved installation policy is unavailable. Restore the plugin configuration before applying tags.");
             }
             if (!configuration.IsEnabled) { return Unavailable("Disabled", "Tagging is off in these settings. Select Turn on Meta Tagger to generate tags.", SourceExplanationStatus.Disabled); }
-            if (!GetIncludedItemTypes(configuration).Any(type => type.ToString() == GenerationPolicy.GenerationItemType(item)))
+            if (!requested.IncludedItemTypes.Any(type => type.ToString() == GenerationPolicy.GenerationItemType(item)))
             {
                 return Unavailable("OutOfScope", "This item type is not selected in these settings. Select it under Item types to include it.", SourceExplanationStatus.ExcludedItemType);
             }
 
-            if ((item.Tags ?? []).Contains(TagFormat.ManualControlTag(configuration, "skip"), StringComparer.OrdinalIgnoreCase))
+            if ((item.Tags ?? []).Contains(format.Skip, StringComparer.OrdinalIgnoreCase))
             {
                 return Unavailable("Protected", "Skipped because this item has the manual skip tag.", SourceExplanationStatus.Protected);
             }
 
-            if ((item.Tags ?? []).Contains(TagFormat.ManualControlTag(configuration, "lock"), StringComparer.OrdinalIgnoreCase))
+            if ((item.Tags ?? []).Contains(format.Lock, StringComparer.OrdinalIgnoreCase))
             {
                 return Unavailable("Protected", "Skipped because this item has the older manual lock tag, which works like the skip tag.", SourceExplanationStatus.Protected);
             }
 
             // Item inspection and approval never claim untracked tags or consume maintenance actions.
-            configuration.ClaimExistingGeneratedTagsForCleanup = false;
-            configuration.LastRunSummaryText = string.Empty;
+            var run = requested.Resolve(LedgerAccess.Available);
             MetadataTagInput input;
             try { input = ProjectMetadata(item, configuration, state, cancellationToken, lookup); }
             catch (MediaStreamLookupException exception)
@@ -101,13 +104,13 @@ public sealed partial class MetaTaggerRunner
                 return Unavailable("Failed", "Jellyfin could not read this item's tracks. No tags or plugin tag records were changed. Try again after checking the server log.",
                     SourceExplanationStatus.LookupFailed, configuration);
             }
-            var result = _processor.Process(input, configuration, state, new MetaTaggerRunOptions { Force = true }, _clock.UtcNow);
+            var result = _processor.Process(input, configuration, state, run.Options, run.Rules, started ?? _clock.UtcNow);
             var merge = result.Merge;
             inspection.MissingRecordedTags = (owned?.LastAppliedTags ?? [])
                 .Except(input.ExistingTags, StringComparer.OrdinalIgnoreCase).ToArray();
             inspection.MissingTagsWithSourceOff = inspection.MissingRecordedTags.Where(tag =>
                 !merge.AddedTags.Contains(tag, StringComparer.OrdinalIgnoreCase)
-                && (TagFormat.TryGetGeneratedSource(tag, configuration)?.ToLowerInvariant() switch
+                && (format.TryGetGeneratedSource(tag)?.ToLowerInvariant() switch
                 {
                     "genre" => !configuration.EnableGenres,
                     "rating" => !configuration.EnableParentalRating,
@@ -120,20 +123,20 @@ public sealed partial class MetaTaggerRunner
                     "subtitle-language" => !configuration.EnableSubtitleLanguages,
                     _ => false
                 })).ToArray();
-            inspection.Sources = new MetadataTagService().ExplainTags(input, configuration);
-            inspection.SourceExplanations = new MetadataTagService().ExplainSources(input, configuration);
+            inspection.Sources = new MetadataTagService().ExplainTags(input, configuration, format);
+            inspection.SourceExplanations = new MetadataTagService().ExplainSources(input, configuration, format);
             inspection.GeneratedTags = result.LedgerEntry?.LastGeneratedTags ?? [];
             inspection.AddedTags = merge.AddedTags;
             inspection.RemovedTags = merge.RemovedTags;
             inspection.PreviewRemovedTags = merge.PreviewRemovedTags;
             var retained = input.ExistingTags.Where(tag => !merge.RemovedTags.Contains(tag, StringComparer.OrdinalIgnoreCase)).ToArray();
-            inspection.ManualTags = retained.Where(tag => TagFormat.IsManual(tag, configuration)).ToArray();
-            inspection.OwnedTags = retained.Where(tag => !TagFormat.IsManual(tag, configuration)
+            inspection.ManualTags = retained.Where(tag => format.IsManual(tag)).ToArray();
+            inspection.OwnedTags = retained.Where(tag => !format.IsManual(tag)
                 && (owned?.LastAppliedTags ?? []).Contains(tag, StringComparer.OrdinalIgnoreCase)).ToArray();
-            inspection.PreservedTags = retained.Where(tag => !TagFormat.IsManual(tag, configuration)
+            inspection.PreservedTags = retained.Where(tag => !format.IsManual(tag)
                 && !inspection.OwnedTags.Contains(tag, StringComparer.OrdinalIgnoreCase)).ToArray();
             inspection.Status = merge.HasChangesToApply || merge.PreviewRemovedTags.Count > 0 ? "Changes" : "Up to date";
-            return new ItemPlan(inspection, item, configuration, state, result, input, expectedTags, eligibility);
+            return new ItemPlan(inspection, item, configuration, state, result, input, expectedTags, eligibility, run);
         }
 
         internal MetadataTagInput ProjectMetadata(BaseItem item, PluginConfiguration configuration, MetaTaggerState state,
@@ -160,7 +163,7 @@ public sealed partial class MetaTaggerRunner
 
     private sealed record ItemPlan(MetaTaggerItemInspection Inspection, MediaBrowser.Controller.Entities.BaseItem? Item,
         PluginConfiguration? Configuration, MetaTaggerState? State, MetadataTagProcessResult? Result, MetadataTagInput? Input,
-        System.Collections.Immutable.ImmutableArray<string> ExpectedTags, GenerationPolicy.Snapshot? Eligibility = null);
+        System.Collections.Immutable.ImmutableArray<string> ExpectedTags, GenerationPolicy.Snapshot? Eligibility = null, RunPlan? Run = null);
 
     private sealed class MediaStreamLookupException(Exception innerException)
         : IOException("Jellyfin media-stream lookup failed.", innerException);

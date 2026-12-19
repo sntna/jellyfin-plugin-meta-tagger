@@ -31,8 +31,7 @@ public sealed partial class MetaTaggerRunnerTests
         var store = new MetaTaggerStateStore(_directory);
         var runner = CreateRunner(host, store, clock);
 
-        var summary = await runner.RunAsync(new NoOpProgress(), CancellationToken.None,
-            new MetaTaggerRunOptions { PreviewOnly = previewOnly });
+        var summary = await runner.RunLibraryAsync(previewOnly ? RunRequest.Preview : RunRequest.Apply, new NoOpProgress(), CancellationToken.None);
 
         Assert.True(summary.BudgetLimitReached);
         Assert.Equal(2, summary.ItemsRemaining);
@@ -49,7 +48,7 @@ public sealed partial class MetaTaggerRunnerTests
         Assert.Empty(beforeRetry.AuthorizedItemIds);
         Assert.Equal("NotCaptured", beforeRetry.BaselineStatus);
 
-        var automatic = await reopened.RunAsync(new NoOpProgress(), CancellationToken.None);
+        var automatic = await reopened.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
 
         Assert.Equal(2, automatic.ItemsSkippedBaseline);
         Assert.Equal(0, automatic.WritesApplied);
@@ -69,7 +68,7 @@ public sealed partial class MetaTaggerRunnerTests
         plugin.Configuration.MaxRunMinutes = 1;
         plugin.SaveConfiguration();
         var movie = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"], Tags = ["Favorites"] };
-        await CreateRunner(new PersistedConfigurationHost(plugin, [movie])).RunAsync(new NoOpProgress(), CancellationToken.None);
+        await CreateRunner(new PersistedConfigurationHost(plugin, [movie])).RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
         var clock = new ItemApprovalClock();
         var disk = new MetaTaggerStateStore(_directory);
         var store = new ItemStateBoundary(disk, loadBaseline: async (count, checksum, token) =>
@@ -80,8 +79,7 @@ public sealed partial class MetaTaggerRunnerTests
         });
         var runner = CreateRunner(new PersistedConfigurationHost(CreatePersistedPlugin(), [movie]), store, clock);
 
-        var summary = await runner.RunAsync(new NoOpProgress(), CancellationToken.None,
-            new MetaTaggerRunOptions { PreviewOnly = false });
+        var summary = await runner.RunLibraryAsync(RunRequest.Apply, new NoOpProgress(), CancellationToken.None);
 
         Assert.Equal("None", summary.BackfillAuthorization);
         Assert.Equal("Budget limited", summary.Outcome);
@@ -97,7 +95,7 @@ public sealed partial class MetaTaggerRunnerTests
         Assert.Empty(status.AuthorizedItemTypes);
         Assert.Empty(status.AuthorizedItemIds);
 
-        var automatic = await reopened.RunAsync(new NoOpProgress(), CancellationToken.None);
+        var automatic = await reopened.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
 
         Assert.Equal(1, automatic.ItemsSkippedBaseline);
         Assert.Equal(0, automatic.WritesApplied);

@@ -1,67 +1,26 @@
-using Jellyfin.Plugin.MetaTagger.Configuration;
-
 namespace Jellyfin.Plugin.MetaTagger;
 
-internal static class TagFormat
+internal sealed record TagFormat(string GeneratedNamespace, string ManualNamespace, string Separator)
 {
-    public static string GeneratedNamespace(PluginConfiguration configuration)
-    {
-        ArgumentNullException.ThrowIfNull(configuration);
-        return PluginConfigurationValidator.Validate(configuration).EffectiveGeneratedNamespace;
-    }
+    internal string Skip { get; } = $"{ManualNamespace}tagger{Separator}skip";
+    internal string Lock { get; } = $"{ManualNamespace}tagger{Separator}lock";
+    internal string Force { get; } = $"{ManualNamespace}tagger{Separator}force";
 
-    public static string ManualNamespace(PluginConfiguration configuration)
-    {
-        ArgumentNullException.ThrowIfNull(configuration);
-        return PluginConfigurationValidator.Validate(configuration).EffectiveManualNamespace;
-    }
+    internal string GeneratedTag(string source, string normalizedValue)
+        => $"{GeneratedNamespace}{source}{Separator}{normalizedValue}";
 
-    public static string Separator(PluginConfiguration configuration)
-    {
-        ArgumentNullException.ThrowIfNull(configuration);
-        return PluginConfigurationValidator.Validate(configuration).EffectiveSeparator;
-    }
+    internal bool IsGenerated(string tag) => IsPrefixed(tag, GeneratedNamespace);
 
-    public static string GeneratedTag(PluginConfiguration configuration, string source, string normalizedValue)
-    {
-        var separator = Separator(configuration);
-        return $"{GeneratedNamespace(configuration)}{source}{separator}{normalizedValue}";
-    }
+    internal bool IsManual(string tag) => IsPrefixed(tag, ManualNamespace);
 
-    public static string ManualControlTag(PluginConfiguration configuration, string name)
+    internal string? TryGetGeneratedSource(string tag)
     {
-        var separator = Separator(configuration);
-        return $"{ManualNamespace(configuration)}tagger{separator}{name}";
-    }
-
-    public static bool IsGenerated(string tag, PluginConfiguration configuration)
-    {
-        return IsPrefixed(tag, GeneratedNamespace(configuration));
-    }
-
-    public static bool IsManual(string tag, PluginConfiguration configuration)
-    {
-        return IsPrefixed(tag, ManualNamespace(configuration));
-    }
-
-    public static string? TryGetGeneratedSource(string tag, PluginConfiguration configuration)
-    {
-        var generatedNamespace = GeneratedNamespace(configuration);
-        if (!IsPrefixed(tag, generatedNamespace))
-        {
-            return null;
-        }
-
-        var separator = Separator(configuration);
-        var remainder = tag[generatedNamespace.Length..];
-        var separatorIndex = remainder.IndexOf(separator, StringComparison.Ordinal);
+        if (!IsGenerated(tag)) { return null; }
+        var remainder = tag[GeneratedNamespace.Length..];
+        var separatorIndex = remainder.IndexOf(Separator, StringComparison.Ordinal);
         return separatorIndex <= 0 ? null : remainder[..separatorIndex];
     }
 
     private static bool IsPrefixed(string tag, string prefix)
-    {
-        return !string.IsNullOrWhiteSpace(tag)
-            && !string.IsNullOrWhiteSpace(prefix)
-            && tag.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
-    }
+        => !string.IsNullOrWhiteSpace(tag) && tag.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
 }

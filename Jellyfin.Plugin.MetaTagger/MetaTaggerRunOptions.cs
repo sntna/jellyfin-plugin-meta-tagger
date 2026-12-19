@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using Jellyfin.Plugin.MetaTagger.Configuration;
 
 namespace Jellyfin.Plugin.MetaTagger;
@@ -10,11 +11,9 @@ public sealed class MetaTaggerRunOptions
 
     public bool Force { get; init; }
 
-    internal string? Invocation { get; set; }
-
     internal bool ClearGeneratedTags { get; init; }
 
     internal Guid? CleanupItemId { get; init; }
 
-    internal IReadOnlyDictionary<string, MetaTaggerPreviewChange>? ApprovedCleanupChanges { get; init; }
+    internal FrozenDictionary<string, FrozenSet<string>>? ApprovedCleanupChanges { get; init; }
 }

@@ -14,11 +14,10 @@ public sealed partial class MetaTaggerRunnerTests
     {
         var first = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"], Tags = ["meta:genre:drama"] };
         var second = new Movie { Id = Guid.NewGuid(), Genres = ["Comedy"], Tags = ["meta:genre:comedy"] };
-        var host = new InMemoryMetaTaggerHost(new PluginConfiguration(), [first, second]);
+        var host = new InMemoryMetaTaggerHost(new PluginConfiguration { PreviewOnly = preview, DefaultRunMode = mode }, [first, second]);
         var store = new InMemoryMetaTaggerStateStore(new MetaTaggerState());
 
-        var summary = await CreateRunner(host, store).RunAsync(new NoOpProgress(), CancellationToken.None,
-            new MetaTaggerRunOptions { PreviewOnly = preview, RunMode = mode });
+        var summary = await CreateRunner(host, store).RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
 
         Assert.Equal("Completed", summary.Outcome);
         Assert.Empty(host.UpdateAttempts);
@@ -64,7 +63,7 @@ public sealed partial class MetaTaggerRunnerTests
         var runner = CreateRunner(host, store);
 
         var summary = singleItem ? await runner.ApplyItemAsync(item.Id, CancellationToken.None)
-            : await runner.RunAsync(new NoOpProgress(), CancellationToken.None);
+            : await runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
 
         Assert.Equal(1, summary.WritesApplied);
         Assert.Equal(singleItem ? ["meta:studio:a24"] : ["meta:genre:drama"], item.Tags);
@@ -92,7 +91,7 @@ public sealed partial class MetaTaggerRunnerTests
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => singleItem
             ? runner.ApplyItemAsync(first.Id, cancellation.Token)
-            : runner.RunAsync(new NoOpProgress(), cancellation.Token));
+            : runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), cancellation.Token));
 
         var saved = await store.LoadAsync(CancellationToken.None);
         Assert.Equal(["meta:genre:drama"], saved.Items[first.Id.ToString("N")].LastAppliedTags);

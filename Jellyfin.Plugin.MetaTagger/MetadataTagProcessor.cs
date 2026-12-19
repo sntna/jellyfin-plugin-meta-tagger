@@ -24,32 +24,37 @@ public sealed class MetadataTagProcessor
         MetaTaggerState state,
         MetaTaggerRunOptions options,
         DateTimeOffset now)
+        => Process(input, configuration, state, options, TagRules.FromSettings(configuration), now);
+
+    internal MetadataTagProcessResult Process(MetadataTagInput input, PluginConfiguration configuration,
+        MetaTaggerState state, MetaTaggerRunOptions options, TagRules rules, DateTimeOffset now)
     {
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(configuration);
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(options);
 
-        if (HasManualTag(input, configuration, "skip")
-            || HasManualTag(input, configuration, "lock"))
+        var format = rules.Format;
+        if (HasManualTag(input, format.Skip)
+            || HasManualTag(input, format.Lock))
         {
             return Skipped(MetadataTagSkipReason.ManualSkip);
         }
 
         var generated = options.ClearGeneratedTags
             ? Array.Empty<string>()
-            : _tagService.GenerateTags(input, configuration);
+            : _tagService.GenerateTags(input, configuration, format);
         state.Items.TryGetValue(input.ItemId, out var previous);
         var ownedTags = previous?.LastAppliedTags ?? [];
         var cleanupOwnership = options.ApprovedCleanupChanges is { } approved
             ? ownedTags.Where(tag => approved.TryGetValue(input.ItemId, out var change)
-                && change.RemovedTags.Contains(tag, StringComparer.OrdinalIgnoreCase))
+                && change.Contains(tag))
             : ownedTags;
-        var merge = _mergeService.Merge(input.ExistingTags, generated, configuration, cleanupOwnership);
+        var merge = _mergeService.Merge(input.ExistingTags, generated, rules, cleanupOwnership);
         var fingerprint = options.ClearGeneratedTags
             ? string.Empty
-            : _fingerprintService.CreateFingerprint(input, configuration);
-        var force = options.Force || HasManualTag(input, configuration, "force");
+            : _fingerprintService.CreateFingerprint(input, configuration, format);
+        var force = options.Force || HasManualTag(input, format.Force);
 
         if (!options.ClearGeneratedTags
             && options.RunMode == MetadataTagRunMode.Incremental
@@ -65,7 +70,7 @@ public sealed class MetadataTagProcessor
         var rebuildOnly = options.RunMode == MetadataTagRunMode.RebuildTrackingLedger;
         var shouldWrite = !options.PreviewOnly && !rebuildOnly && merge.HasChangesToApply;
         var finalTags = shouldWrite ? merge.FinalTags : input.ExistingTags;
-        var entry = CreateEntry(input, configuration, generated, ownedTags, finalTags, merge, fingerprint, now,
+        var entry = CreateEntry(input, format, generated, ownedTags, finalTags, merge, fingerprint, now,
             shouldWrite, previous);
 
         return new MetadataTagProcessResult(merge, shouldWrite, entry);
@@ -78,7 +83,7 @@ public sealed class MetadataTagProcessor
 
     private static MetaTaggerStateItem CreateEntry(
         MetadataTagInput input,
-        PluginConfiguration configuration,
+        TagFormat format,
         IReadOnlyCollection<string> generated,
         IEnumerable<string> ownedTags,
         IEnumerable<string> finalTags,
@@ -119,15 +124,14 @@ public sealed class MetadataTagProcessor
             // A later run that writes nothing does not undo an earlier confirmed write.
             LastWriteUtc = wroteTags ? now : previous?.LastWriteUtc,
             PluginVersion = Plugin.PluginVersion,
-            GeneratedTagPrefixAtWrite = TagFormat.GeneratedNamespace(configuration),
-            ManualTagPrefixAtWrite = TagFormat.ManualNamespace(configuration),
-            TagSeparatorAtWrite = TagFormat.Separator(configuration)
+            GeneratedTagPrefixAtWrite = format.GeneratedNamespace,
+            ManualTagPrefixAtWrite = format.ManualNamespace,
+            TagSeparatorAtWrite = format.Separator
         };
     }
 
-    private static bool HasManualTag(MetadataTagInput input, PluginConfiguration configuration, string name)
+    private static bool HasManualTag(MetadataTagInput input, string tag)
     {
-        var tag = TagFormat.ManualControlTag(configuration, name);
         return input.ExistingTags.Contains(tag, StringComparer.OrdinalIgnoreCase);
     }
 }

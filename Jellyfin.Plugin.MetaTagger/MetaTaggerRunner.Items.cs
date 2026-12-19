@@ -73,7 +73,7 @@ public sealed partial class MetaTaggerRunner
             {
                 summary.ItemsProcessed = 1;
                 if (inspection.GenerationEligibility == nameof(GenerationItemEligibility.BackfillRequired)) { summary.ItemsPreviewedBaseline = 1; }
-                AddCounts(summary, plan.Result.Merge, configuration);
+                AddCounts(summary, plan.Result.Merge, plan.Run!.Rules.Format);
                 summary.ItemsChanged = inspection.Status == "Changes" ? 1 : 0;
                 summary.EstimatedWrites = plan.Result.Merge.HasChangesToApply ? 1 : 0;
             }
@@ -150,15 +150,16 @@ public sealed partial class MetaTaggerRunner
             {
                 record.ConfigurationRevision = preparedConfiguration.ConfigurationRevision;
                 record.ItemTypes = GetIncludedItemTypes(preparedConfiguration).Select(type => type.ToString()).ToArray();
-                record.RecordedRules = MetaTaggerRecordedRules.Capture(preparedConfiguration);
+                record.RecordedRules = MetaTaggerRecordedRules.Capture(preparedConfiguration, preparation.Work?.Plan.Run?.Rules);
             }
             if (summary.BudgetLimitReached || summary.Outcome == GenerationPolicy.BaselineUnavailableOutcome) { return summary; }
             if (preparation.Work is null)
             {
                 throw new InvalidOperationException(inspection.Reason ?? "This item cannot be updated.");
             }
-            if (!_generation.GrantItem(preparation.Configuration!, preparation.Work.Plan.Eligibility!,
-                inspection.ItemId, summary, cancellationToken)) { return summary; }
+            if (!preparation.Work.Plan.Run!.GrantsBackfill
+                || !_generation.GrantItem(preparation.Configuration!, preparation.Work.Plan.Eligibility!,
+                    inspection.ItemId, summary, cancellationToken)) { return summary; }
             inspection.GenerationEligibility = GenerationItemEligibility.Eligible.ToString();
             execution = await _itemExecution.ExecuteAsync(preparation.Work, cancellationToken).ConfigureAwait(false);
             record.AddItem(execution.Detail!);

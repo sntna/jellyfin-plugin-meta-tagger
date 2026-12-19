@@ -74,7 +74,7 @@ public sealed partial class MetaTaggerRunnerTests
         Assert.Empty(result.GeneratedTags);
     }
     [Fact]
-    public async Task RunAsync_RecordsSourceResultsWhilePreservingFailedAndProtectedItems()
+    public async Task RunLibraryAsync_RecordsSourceResultsWhilePreservingFailedAndProtectedItems()
     {
         var failed = new Movie { Id = Guid.NewGuid(), Tags = ["meta:audio-language:eng", "manual:keep"] };
         var locked = new Movie { Id = Guid.NewGuid(), IsLocked = true, Tags = ["meta:audio-language:eng"] };
@@ -96,7 +96,7 @@ public sealed partial class MetaTaggerRunnerTests
         var store = new MetaTaggerStateStore(_directory);
         await store.SaveAsync(state, CancellationToken.None);
         var runner = CreateRunner(host, store);
-        var summary = await runner.RunAsync(new NoOpProgress(), CancellationToken.None);
+        var summary = await runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
         var controller = new MetaTaggerDashboardController(store, runner);
         var run = (await controller.GetRunAsync(summary.RunId, CancellationToken.None)).Value!;
         Assert.Equal(1, summary.Failures);

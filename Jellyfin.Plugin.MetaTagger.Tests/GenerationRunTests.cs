@@ -46,7 +46,7 @@ public sealed partial class MetaTaggerRunnerTests
         await File.WriteAllTextAsync(Path.Combine(_directory, "meta-tagger-baseline.json"), $"[\"{first.Id:N}\"]");
         var runner = CreateRunner(new PersistedConfigurationHost(CreatePersistedPlugin(), [first, second, added]));
 
-        var summary = await runner.RunAsync(new NoOpProgress(), CancellationToken.None);
+        var summary = await runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
 
         Assert.Equal(0, summary.WritesApplied);
         Assert.Equal(3, summary.ItemsSkippedEligibilityUnavailable);
@@ -121,7 +121,7 @@ public sealed partial class MetaTaggerRunnerTests
         var runner = CreateRunner(new PersistedConfigurationHost(CreatePersistedPlugin(), [movie]));
 
         var summary = libraryApply
-            ? await runner.RunAsync(new NoOpProgress(), CancellationToken.None, new MetaTaggerRunOptions { PreviewOnly = false })
+            ? await runner.RunLibraryAsync(RunRequest.Apply, new NoOpProgress(), CancellationToken.None)
             : await runner.ApplyItemAsync(movie.Id, CancellationToken.None);
 
         Assert.Equal("Complete", summary.BaselineStatus);
@@ -288,8 +288,7 @@ public sealed partial class MetaTaggerRunnerTests
         using var conflict = new LedgerWriteConflict(_directory);
         var store = new MetaTaggerStateStore(_directory);
         var runner = CreateRunner(new PersistedConfigurationHost(plugin, [movie]) { AfterWrite = conflict.Acquire }, store);
-        await Assert.ThrowsAsync<IOException>(() => runner.RunAsync(new NoOpProgress(), CancellationToken.None,
-            new MetaTaggerRunOptions { PreviewOnly = false }));
+        await Assert.ThrowsAsync<IOException>(() => runner.RunLibraryAsync(RunRequest.Apply, new NoOpProgress(), CancellationToken.None));
         var entry = Assert.Single(await store.LoadRunsAsync(CancellationToken.None));
         var run = await store.LoadRunAsync(entry.RunId, CancellationToken.None);
         Assert.NotNull(run);
@@ -385,8 +384,7 @@ public sealed partial class MetaTaggerRunnerTests
         else { await File.WriteAllTextAsync(path, "[]"); }
         var runner = CreateRunner(new PersistedConfigurationHost(CreatePersistedPlugin(), items));
 
-        var summary = await runner.RunAsync(new NoOpProgress(), CancellationToken.None,
-            new MetaTaggerRunOptions { PreviewOnly = false });
+        var summary = await runner.RunLibraryAsync(RunRequest.Apply, new NoOpProgress(), CancellationToken.None);
 
         Assert.Equal(0, summary.WritesApplied);
         Assert.Equal("None", summary.BackfillAuthorization);
@@ -464,7 +462,7 @@ public sealed partial class MetaTaggerRunnerTests
         IProgress<double> progress = stop == "cancelled" ? new CancelOnReportProgress(cancellation)
             : stop == "time" ? new GenerationProgress(() => clock.UtcNow += TimeSpan.FromMinutes(2)) : new NoOpProgress();
         var runner = CreateRunner(new PersistedConfigurationHost(plugin, [first, second]), clock: clock);
-        var run = runner.RunAsync(progress, cancellation.Token, new MetaTaggerRunOptions { PreviewOnly = false });
+        var run = runner.RunLibraryAsync(RunRequest.Apply, progress, cancellation.Token);
         if (stop == "cancelled") { await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run); }
         else { await run; }
         var store = new MetaTaggerStateStore(_directory);
@@ -541,7 +539,7 @@ public sealed partial class MetaTaggerRunnerTests
         var automatic = new ScheduledTagTask(runner).ExecuteAsync(new NoOpProgress(), CancellationToken.None);
         await store.FirstLoadEntered.WaitAsync(AsyncTestTimeout);
         using var cancellation = new CancellationTokenSource();
-        var waiting = runner.RunAsync(new NoOpProgress(), cancellation.Token, new MetaTaggerRunOptions { PreviewOnly = false });
+        var waiting = runner.RunLibraryAsync(RunRequest.Apply, new NoOpProgress(), cancellation.Token);
         cancellation.Cancel();
         try { await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting); }
         finally { store.ReleaseLoads(); }
@@ -549,7 +547,7 @@ public sealed partial class MetaTaggerRunnerTests
         Assert.Empty(movie.Tags);
         Assert.Empty((await runner.GetGenerationStatusAsync(CancellationToken.None)).AuthorizedItemTypes);
 
-        await runner.RunAsync(new NoOpProgress(), CancellationToken.None, new MetaTaggerRunOptions { PreviewOnly = false });
+        await runner.RunLibraryAsync(RunRequest.Apply, new NoOpProgress(), CancellationToken.None);
         Assert.Equal(["meta:genre:drama"], movie.Tags);
         var reopened = CreatePersistedPlugin();
         var policy = new GenerationPolicy(store, reopened.SaveGenerationState, () => [movie], new MetaTaggerClock());
@@ -663,7 +661,7 @@ public sealed partial class MetaTaggerRunnerTests
         }
         else
         {
-            await runner.RunAsync(new NoOpProgress(), CancellationToken.None, new MetaTaggerRunOptions { PreviewOnly = false });
+            await runner.RunLibraryAsync(RunRequest.Apply, new NoOpProgress(), CancellationToken.None);
         }
         var summary = await new MetaTaggerStateStore(_directory).LoadSummaryAsync(CancellationToken.None);
         Assert.Equal(1, summary!.WritesApplied);
@@ -725,7 +723,7 @@ public sealed partial class MetaTaggerRunnerTests
         var runner = CreateRunner(host, store);
 
         var inspection = await runner.InspectItemAsync(movie.Id, null, CancellationToken.None);
-        var summary = await runner.RunAsync(new NoOpProgress(), CancellationToken.None);
+        var summary = await runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
 
         Assert.Equal(recordedWrite ? "Eligible" : "BackfillRequired", inspection.GenerationEligibility);
         Assert.Equal(recordedWrite ? 1 : 0, summary.WritesApplied);
@@ -796,8 +794,7 @@ public sealed partial class MetaTaggerRunnerTests
         }
         else
         {
-            var preview = await runner.RunAsync(new NoOpProgress(), CancellationToken.None,
-                new MetaTaggerRunOptions { PreviewOnly = true });
+            var preview = await runner.RunLibraryAsync(RunRequest.Preview, new NoOpProgress(), CancellationToken.None);
             Assert.Equal(0, preview.WritesApplied);
         }
 
@@ -810,7 +807,7 @@ public sealed partial class MetaTaggerRunnerTests
         Assert.Empty(status.AuthorizedItemTypes);
         Assert.Empty(status.AuthorizedItemIds);
 
-        var summary = await runner.RunAsync(new NoOpProgress(), CancellationToken.None);
+        var summary = await runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
 
         Assert.Equal(0, summary.ItemsSkippedBaseline);
         Assert.Equal(1, summary.WritesApplied);
@@ -852,7 +849,7 @@ public sealed partial class MetaTaggerRunnerTests
         // the item belongs to the existing library and is managed by this plugin at once.
         var movie = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] };
         var runner = CreateRunner(new PersistedConfigurationHost(plugin, [movie]));
-        await runner.RunAsync(new NoOpProgress(), CancellationToken.None);
+        await runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
         Assert.Equal(["meta:genre:drama"], movie.Tags);
         var store = new MetaTaggerStateStore(_directory);
         if (!recordedWrite)
