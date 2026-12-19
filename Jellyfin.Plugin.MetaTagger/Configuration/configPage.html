@@ -2409,35 +2409,24 @@
                 return group;
             }
 
-            function renderLatestPreview(result, inspectItem, artworkForItem) {
+            // Renders the Review view the server chose. Its status is Unavailable, NoChanges or Ready.
+            function renderLatestPreview(review, inspectItem, artworkForItem) {
                 var feedback = document.querySelector('#PreviewFeedback');
                 var changesContainer = document.querySelector('#PreviewChanges');
-                var status = previewProperty(result, 'status', 'Status') || 'NoRuns';
-                var summary = previewProperty(result, 'summary', 'Summary');
-                var changes = previewProperty(result, 'changes', 'Changes') || [];
+                var changes = review.Changes || [];
                 changesContainer.replaceChildren();
                 document.querySelector('#ReviewAllItemsButton').hidden = true;
                 feedback.setAttribute('role', 'status');
                 feedback.setAttribute('data-feedback-tone', 'neutral');
 
-                if (status === 'NoRuns' || !summary) {
-                    feedback.textContent = 'No runs recorded. Select Check changes first to check for tag differences.';
-                    return;
-                }
-
-                if (status === 'LatestRunApplied') {
-                    feedback.textContent = 'The latest run attempted to apply changes. Select Check changes first to check for tag differences.';
-                    return;
-                }
-
-                if (status === 'Unavailable') {
+                if (review.Status === 'Unavailable') {
                     feedback.setAttribute('role', 'alert');
                     feedback.setAttribute('data-feedback-tone', 'error');
                     feedback.textContent = 'Preview details are unavailable or use older settings. Select Check changes first to check again.';
                     return;
                 }
 
-                if (status === 'NoChanges') {
+                if (review.Status === 'NoChanges') {
                     feedback.textContent = 'No tag differences found in the items checked. No tags changed. Check Earlier activity for skipped items, failures, or run limits.';
                     return;
                 }
@@ -2454,9 +2443,9 @@
                 var keptForReview = 0;
                 var changedItems = 0;
                 changes.forEach(function (change) {
-                    var addedTags = previewProperty(change, 'addedTags', 'AddedTags') || [];
-                    var removedTags = previewProperty(change, 'removedTags', 'RemovedTags') || [];
-                    var previewRemovedTags = previewProperty(change, 'previewRemovedTags', 'PreviewRemovedTags') || [];
+                    var addedTags = change.AddedTags || [];
+                    var removedTags = change.RemovedTags || [];
+                    var previewRemovedTags = change.PreviewRemovedTags || [];
                     keptForReview += previewRemovedTags.length;
                     additions += addedTags.length;
                     removals += removedTags.length;
@@ -2466,10 +2455,8 @@
                     var item = document.createElement('article');
                     item.className = 'metadataTaggerPreviewItem';
                     var itemHeading = document.createElement('h3');
-                    var itemName = previewProperty(change, 'itemName', 'ItemName') ||
-                        previewProperty(change, 'itemId', 'ItemId') || 'Unnamed item';
-                    var itemType = previewProperty(change, 'itemType', 'ItemType');
-                    itemHeading.textContent = itemType ? itemName + ' (' + itemType + ')' : itemName;
+                    var itemName = change.ItemName || change.ItemId || 'Unnamed item';
+                    itemHeading.textContent = change.ItemType ? itemName + ' (' + change.ItemType + ')' : itemName;
                     var header = document.createElement('div');
                     header.className = 'metadataTaggerResultHeader';
                     header.appendChild(artworkForItem(change));
@@ -2491,7 +2478,7 @@
                         deltas.appendChild(kept);
                     }
                     item.appendChild(deltas);
-                    if (inspectItem && previewProperty(change, 'itemId', 'ItemId')) {
+                    if (inspectItem && change.ItemId) {
                         var inspect = document.createElement('button');
                         inspect.type = 'button';
                         inspect.className = 'metadataTaggerLink';
@@ -2501,11 +2488,9 @@
                     }
                     changesContainer.appendChild(item);
                 });
-                if (changes.length) {
-                    var reviewAll = document.querySelector('#ReviewAllItemsButton');
-                    reviewAll.textContent = 'Review all ' + changes.length + ' in Items \u203a';
-                    reviewAll.hidden = false;
-                }
+                var reviewAll = document.querySelector('#ReviewAllItemsButton');
+                reviewAll.textContent = 'Review all ' + changes.length + ' in Items \u203a';
+                reviewAll.hidden = false;
 
                 feedback.textContent = 'Latest preview: ' + changedItems + ' item' +
                     (changedItems === 1 ? '' : 's') + ' with tag differences. Tags to add: ' + additions +
@@ -2620,30 +2605,42 @@
                     var date = new Date(value);
                     return value && !isNaN(date.getTime()) ? date.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : 'Time unavailable';
                 }
-                function displayScope(run) {
-                    var scope = field(run, 'scope') || 'Item selection unavailable';
-                    if (scope === 'Entire library') { return 'All libraries'; }
-                    if (scope === 'Configured item types across all libraries') { return 'Selected item types across all libraries'; }
-                    return /^[a-f0-9-]{32,36}$/i.test(scope) ? 'One item' : scope;
+                // The server decides each run's next step. The page only words the steps that name its own controls.
+                var guidanceSentences = {
+                    RunLimitCleanup: 'Run limit reached. Preview tag removal again, then confirm the remaining removals.',
+                    RunLimitBackfill: 'Run limit reached. Retry explicit Apply to authorize backfill.',
+                    RunLimitContinue: 'Run limit reached. Run the same action with the same settings to continue.',
+                    RunLimitItem: 'Run limit reached. Refresh the item preview before retrying.',
+                    CooldownSkipped: 'No items checked or tags changed. The next library scan after the cooldown can run; this skip is not queued and does not extend the cooldown.',
+                    TaggingOff: 'Select Turn on Meta Tagger in Settings and save before running again.',
+                    NoItemTypes: 'Select at least one item type in Settings and save before running again.',
+                    BaselineUnavailable: 'Stop Jellyfin. Restore the matching Meta Tagger configuration and plugin data directory from the same backup. Restart Jellyfin before retrying Apply.',
+                    PartialFailure: 'Open this run for item details and check the Jellyfin server log.',
+                    Failed: 'Check the Jellyfin server log before retrying.',
+                    Interrupted: 'No completion was recorded. Preview again before retrying any changes.',
+                    PreviewFallback: 'Check the Jellyfin server log, then preview tag removal again.',
+                    Uncertain: 'Some tag updates or plugin tag records could not be confirmed. Inspect the affected items and preview again before retrying.'
+                };
+                function guidanceText(codes) {
+                    return (codes || []).filter(function (code) { return guidanceSentences[code]; })
+                        .map(function (code) { return ' ' + guidanceSentences[code]; }).join('');
                 }
-                // Keep stored/API values compatible; use the glossary in displayed results.
-                function displayOutcome(outcome) {
-                    return { Cancelled: 'Stopped', Changes: 'Tag differences', Applied: 'Updated', 'Up to date': 'No tag differences', Protected: 'Skipped: protected', Disabled: 'Tagging is off', Uncertain: 'Update not confirmed', 'Budget limited': 'Run limit reached',
-                        InvalidSettings: 'Invalid settings', OutOfScope: 'Item type not selected', 'Partial failure': 'Some items failed', 'Legacy summary': 'Imported run summary',
-                        'Preview fallback': 'No tags changed; plugin tag records unavailable' }[outcome] || outcome;
-                }
-                function displayOperation(operation) {
-                    return { 'Cleanup apply': 'Remove plugin tags', 'Cleanup preview': 'Preview tag removal', Preview: 'Preview tag changes', Apply: 'Apply tag changes' }[operation] || operation;
-                }
+                var incompleteSentences = {
+                    Running: ' Preview is still running. Results are incomplete.',
+                    Stopped: ' Preview stopped. Results may be incomplete. No tags changed.',
+                    Incomplete: ' Results are incomplete; some items may not have been checked. Open Earlier activity for details.'
+                };
+                function incompleteText(run) { return incompleteSentences[run.Incomplete] || ''; }
+                // The server says whether an item's tag changes were saved, attempted or only planned.
+                var tagHeadings = {
+                    Saved: ['Tags added', 'Tags removed', 'Tags kept'],
+                    Attempted: ['Attempted tags to add', 'Attempted tags to remove', 'Tags kept in the plan'],
+                    Planned: ['Tags to add', 'Tags to remove', 'Tags kept in the plan']
+                };
                 function displaySource(source) {
                     return { genre: 'Genres', rating: 'Parental rating', keyword: 'Existing tags as keywords',
                         studio: 'Studios', country: 'Production countries', provider: 'Metadata providers',
                         year: 'Production year', 'audio-language': 'Audio languages', 'subtitle-language': 'Subtitle languages' }[source] || source;
-                }
-                function outcomeTone(outcome) {
-                    return ['Protected', 'Not checked', 'Disabled', 'Changes', 'Running', 'OutOfScope', 'Skipped: cooldown'].includes(outcome) ? 'neutral'
-                        : ['Completed', 'Applied', 'Up to date'].includes(outcome) ? 'positive'
-                        : ['Failed', 'Partial failure', 'Uncertain', 'InvalidSettings', 'Unavailable'].includes(outcome) ? 'negative' : 'warning';
                 }
                 function renderSavedConfiguration(config) {
                     savedConfiguration = config;
@@ -2814,7 +2811,8 @@
                     var filter = document.querySelector('#ItemStatus').value;
                     browserItems.forEach(function (item) {
                         var type = field(item, 'itemType');
-                        var status = field(recordedItems[itemKey(field(item, 'itemId'))], 'outcome') || 'Not checked';
+                        var recorded = recordedItems[itemKey(field(item, 'itemId'))];
+                        var status = recorded ? recorded.Outcome : 'Not checked';
                         if (filter && status !== filter) { return; }
                         var row = document.createElement('button');
                         row.type = 'button';
@@ -2831,10 +2829,9 @@
                         text.appendChild(caption);
                         var outcome = document.createElement('span');
                         outcome.className = 'metadataTaggerItemStatus';
-                        outcome.setAttribute('data-feedback-tone', status === 'Not checked' ? 'neutral' : outcomeTone(status));
-                        var recorded = recordedItems[itemKey(field(item, 'itemId'))];
-                        outcome.textContent = displayOutcome(status) + (status === 'Changes' ? ' · ' + formatQuantity((field(recorded, 'addedTags') || []).length, 'tag to add', 'tags to add') + ' · ' + formatQuantity((field(recorded, 'removedTags') || []).length, 'tag to remove', 'tags to remove') : '');
-                        var potentialRemovals = (field(recorded, 'previewRemovedTags') || []).length;
+                        outcome.setAttribute('data-feedback-tone', recorded ? recorded.OutcomeTone : 'neutral');
+                        outcome.textContent = (recorded ? recorded.OutcomeLabel : status) + (status === 'Changes' ? ' · ' + formatQuantity((recorded.AddedTags || []).length, 'tag to add', 'tags to add') + ' · ' + formatQuantity((recorded.RemovedTags || []).length, 'tag to remove', 'tags to remove') : '');
+                        var potentialRemovals = recorded ? (recorded.PreviewRemovedTags || []).length : 0;
                         if (status === 'Changes' && potentialRemovals) { outcome.textContent += ' · ' + potentialRemovals + ' outdated tag' + (potentialRemovals === 1 ? '' : 's') + ' to keep'; }
                         if (type !== 'Season') { text.appendChild(outcome); }
                         row.appendChild(text);
@@ -2901,8 +2898,8 @@
                 });
                 document.querySelector('#PreviousItemsButton').addEventListener('click', function () { itemOffset = Math.max(0, itemOffset - 25); loadItems(); });
                 document.querySelector('#NextItemsButton').addEventListener('click', function () { itemOffset += 25; loadItems(); });
-                function inspectPreviewItem(item) {
-                    openInspection({ itemId: field(item, 'itemId'), name: field(item, 'itemName') || field(item, 'name') || field(item, 'itemId'), itemType: field(item, 'itemType'), artworkItemIds: field(item, 'artworkItemIds') });
+                function inspectPreviewItem(change) {
+                    openInspection({ itemId: change.ItemId, name: change.ItemName || change.ItemId, itemType: change.ItemType });
                 }
                 function openInspection(item) {
                     selectTab('Items', true);
@@ -2921,43 +2918,38 @@
                 function runBusy() {
                     return !!following || !!pendingRequests.runStart || !!pendingRequests.runRecovery;
                 }
-                function runFeedback(run) { return field(run, 'itemId') ? 'ItemRunFeedback' : 'TaskFeedback'; }
+                function runFeedback(run) { return run.ItemId ? 'ItemRunFeedback' : 'TaskFeedback'; }
                 function followRun(run) {
-                    var summary = field(run, 'summary');
-                    var itemId = field(run, 'itemId');
+                    var summary = run.Summary;
                     var feedback = document.querySelector('#' + runFeedback(run));
-                    var state = field(run, 'state');
-                    var id = field(run, 'runId');
+                    var state = run.State;
                     if (summary) {
                         following = null;
                         delete pendingRequests.runStop;
-                        if (itemId) { displayItemRun(run); }
+                        if (run.ItemId) { displayItemRun(run); }
                         else {
-                            var preview = field(summary, 'previewOnly');
-                            var result = { operation: preview ? 'Preview' : 'Apply', invocation: field(run, 'invocation'),
-                                scope: 'Configured item types across all libraries', outcome: field(summary, 'outcome'), summary: summary };
-                            feedback.textContent = displayOutcome(result.outcome) + '. ' + describeRun(result) +
+                            feedback.textContent = summary.OutcomeLabel + '. ' + describeRun(run) +
                                 (hasUnsavedChanges ? ' Your later edits remain unsaved.' : '');
-                            setFeedbackTone('TaskFeedback', summaryTone(summary));
-                            if (!preview) { pendingFeedOpen = id; }
-                            if (preview && settingsReady()) { loadLatestPreview(id); }
+                            setFeedbackTone('TaskFeedback', summary.Tone);
+                            if (!summary.PreviewOnly) { pendingFeedOpen = run.RunId; }
+                            if (summary.PreviewOnly && settingsReady()) { loadLatestPreview(run.RunId); }
                         }
                         loadRuns();
                         return;
                     }
                     following = run;
-                    if (itemId) { displayItemRun(run); }
+                    if (run.ItemId) { displayItemRun(run); }
                     else {
-                        var action = field(run, 'previewOnly') ? 'Checking changes' : 'Applying tags';
+                        var action = run.PreviewOnly ? 'Checking changes' : 'Applying tags';
                         feedback.textContent = (state === 'Cancelling' ? 'Stopping run' : state === 'Queued' ? 'Waiting to start' : action) +
-                            '. Items checked: ' + (field(run, 'itemsScanned') || 0) + ' · Items updated: ' + (field(run, 'writesApplied') || 0);
+                            '. Items checked: ' + (run.ItemsScanned || 0) + ' · Items updated: ' + (run.WritesApplied || 0);
                         setFeedbackTone('TaskFeedback', 'neutral');
                     }
                     runTimer = setTimeout(pollRun, 1000);
                 }
                 function pollRun() {
                     if (!active || !following) { return; }
-                    var path = handles + encodeURIComponent(field(following, 'runId'));
+                    var path = handles + encodeURIComponent(following.RunId);
                     runRequest('runPoll', function () { return ApiClient.getJSON(ApiClient.getUrl(path)); }, followRun, function (error) {
                         if (error && error.status === 404) {
                             var feedbackId = runFeedback(following);
@@ -2980,7 +2972,7 @@
                         });
                     }, function (run) {
                         if (feedbackId !== runFeedback(run)) {
-                            document.querySelector('#' + feedbackId).textContent = field(run, 'itemId')
+                            document.querySelector('#' + feedbackId).textContent = run.ItemId
                                 ? 'An item run is active. Follow it in Items.' : 'A library run is active. Follow it in Activity.';
                         }
                         followRun(run);
@@ -3000,11 +2992,11 @@
                 document.querySelector('#RunPreviewButton').addEventListener('click', function () { startLibraryRun(false); });
                 document.querySelector('#CheckAgainButton').addEventListener('click', function () { startLibraryRun(false); });
                 document.querySelector('#RunApplyButton').addEventListener('click', function () { startLibraryRun(true); });
-                var itemStatus = null;
+                var itemCanApply = null;
                 var hasItemChanges = null;
                 var selectionRevision = 0;
                 function invalidateItem(message) {
-                    itemStatus = null;
+                    itemCanApply = null;
                     hasItemChanges = null;
                     if (message) { document.querySelector('#InspectorFeedback').textContent = message; setFeedbackTone('InspectorFeedback', hasUnsavedChanges ? 'warning' : 'neutral'); }
                     updateControls();
@@ -3045,13 +3037,13 @@
                     container.appendChild(details);
                 }
                 function renderInspection(result, reviewed) {
-                    itemStatus = field(result, 'status');
+                    itemCanApply = field(result, 'canApply');
                     if (field(result, 'artworkItemIds')) {
                         document.querySelector('#InspectorArtwork').replaceChildren(createArtwork(result));
                     }
                     var details = document.querySelector('#InspectorDetails');
                     details.replaceChildren();
-                    setFeedbackTone('InspectorFeedback', summaryTone({ outcome: field(result, 'status') }));
+                    setFeedbackTone('InspectorFeedback', field(result, 'tone') || 'neutral');
                     document.querySelector('#InspectorFeedback').textContent = field(result, 'reason') ||
                         (reviewed ? ((field(result, 'addedTags') || []).length || (field(result, 'removedTags') || []).length || (field(result, 'previewRemovedTags') || []).length
                             ? 'Proposed tag changes for ' + field(selectedItem, 'name') + ' use saved settings. No tags changed.'
@@ -3120,19 +3112,19 @@
                 }
                 document.querySelector('#PreviewItemButton').addEventListener('click', previewItem);
                 function displayItemRun(run) {
-                    var summary = field(run, 'summary');
+                    var summary = run.Summary;
                     var feedback = document.querySelector('#ItemRunFeedback');
-                    var target = 'Item ' + field(run, 'itemId') + '. ';
+                    var target = 'Item ' + run.ItemId + '. ';
                     if (!summary) {
-                        feedback.textContent = target + ({ Queued: 'Waiting for another run. You can stop this request.', Running: 'Applying current tags…', Cancelling: 'Stopping item run…' }[field(run, 'state')] || 'Waiting for item run status…');
+                        feedback.textContent = target + ({ Queued: 'Waiting for another run. You can stop this request.', Running: 'Applying current tags…', Cancelling: 'Stopping item run…' }[run.State] || 'Waiting for item run status…');
                         setFeedbackTone('ItemRunFeedback', 'neutral');
                         return;
                     }
-                    feedback.textContent = target + displayOutcome(field(summary, 'outcome')) + '. Items updated: ' + (field(summary, 'writesApplied') || 0) +
-                        '. Failures: ' + (field(summary, 'failures') || 0) + '.' + (field(summary, 'budgetLimitReached') ? ' Run limit reached. Apply again to retry.' : '') +
-                        (field(run, 'error') ? ' ' + field(run, 'error') : '') +
-                        (field(summary, 'outcome') === 'Uncertain' ? ' Some writes or tag records could not be confirmed. Inspect the item before retrying.' : '');
-                    setFeedbackTone('ItemRunFeedback', summaryTone(summary));
+                    feedback.textContent = target + summary.OutcomeLabel + '. Items updated: ' + (summary.WritesApplied || 0) +
+                        '. Failures: ' + (summary.Failures || 0) + '.' + (summary.BudgetLimitReached ? ' Run limit reached. Apply again to retry.' : '') +
+                        (run.Error ? ' ' + run.Error : '') +
+                        ((run.Guidance || []).indexOf('Uncertain') >= 0 ? ' Some writes or tag records could not be confirmed. Inspect the item before retrying.' : '');
+                    setFeedbackTone('ItemRunFeedback', summary.Tone);
                 }
                 document.querySelector('#ApplyItemButton').addEventListener('click', function () {
                     if (!settingsReady() || !selectedItem || runBusy()) { return; }
@@ -3144,8 +3136,8 @@
                 });
                 function recoverRun(feedbackId) {
                     return runRequest('runRecovery', function () { return ApiClient.getJSON(ApiClient.getUrl(handles + 'Current')); }, function (run) {
-                        if (run && !field(run, 'summary')) { followRun(run); }
-                        else if (!feedbackId && field(run, 'itemId')) { displayItemRun(run); }
+                        if (run && !run.Summary) { followRun(run); }
+                        else if (!feedbackId && run && run.ItemId) { displayItemRun(run); }
                         else if (feedbackId) {
                             document.querySelector('#' + feedbackId).textContent = 'No active run was found. Check Earlier activity before you retry Apply.';
                         }
@@ -3155,7 +3147,7 @@
                 }
                 function stopRun() {
                     if (!following || pendingRequests.runStop) { return; }
-                    var id = field(following, 'runId');
+                    var id = following.RunId;
                     var feedbackId = runFeedback(following);
                     var feedback = document.querySelector('#' + feedbackId);
                     runRequest('runStop', function () {
@@ -3184,7 +3176,7 @@
                 });
                 var savedConfigurationRevision = null;
                 var recordedPreview = null;
-                var latestPreviewResult = null;
+                var latestReview = null;
                 var latestPreviewFailed = false;
                 var historyStatus = 'loading';
                 var recordedItems = {};
@@ -3194,10 +3186,12 @@
                 var feedState = {};
                 var feedToggles = {};
                 var pendingFeedOpen = null;
+                // Full run details survive page visits. A later read sends their publication revision,
+                // and the server answers Unchanged instead of resending details the page already holds.
+                var heldDetails = {};
                 function feedMatches(run) {
-                    var summary = field(run, 'summary') || {};
-                    if (feedFilter === 'changed') { return (field(summary, 'writesApplied') || 0) > 0; }
-                    if (feedFilter === 'problems') { return summaryTone(Object.assign({}, summary, { outcome: field(run, 'outcome') })) !== 'neutral'; }
+                    if (feedFilter === 'changed') { return (run.Summary.WritesApplied || 0) > 0; }
+                    if (feedFilter === 'problems') { return run.Tone !== 'neutral'; }
                     return true;
                 }
                 function updateFeedFeedback() {
@@ -3208,15 +3202,15 @@
                         : 'No earlier activity matches this filter.';
                 }
                 function runState(run) {
-                    var id = field(run, 'runId');
+                    var id = run.RunId;
                     return feedState[id] || (feedState[id] = { open: false, status: 'idle', run: null, detailsOpen: false,
                         publication: run, updating: false });
                 }
                 function publicationRevision(run) {
-                    return field(run, 'publicationRevision') || 0;
+                    return (run && run.PublicationRevision) || 0;
                 }
                 function createFeedCard(run) {
-                    var id = field(run, 'runId');
+                    var id = run.RunId;
                     var state = runState(run);
                     var card = document.createElement('article');
                     card.className = 'metadataTaggerFeedCard';
@@ -3229,15 +3223,15 @@
                     toggle.setAttribute('aria-controls', 'RunFeedBody-' + id);
                     if (state.open && state.updating) { toggle.setAttribute('aria-describedby', 'RunFeedStatus-' + id); }
                     var name = document.createElement('strong');
-                    name.textContent = displayOperation(field(run, 'operation'));
+                    name.textContent = run.OperationLabel;
                     toggle.appendChild(name);
                     var chip = document.createElement('span');
                     chip.className = 'metadataTaggerChip';
-                    chip.setAttribute('data-feedback-tone', outcomeTone(field(run, 'outcome')));
-                    chip.textContent = displayOutcome(field(run, 'outcome'));
+                    chip.setAttribute('data-feedback-tone', run.OutcomeTone);
+                    chip.textContent = run.OutcomeLabel;
                     toggle.appendChild(chip);
                     var when = document.createElement('small');
-                    when.textContent = displayDate(field(run, 'startedUtc')) + ' · ' + displayScope(run);
+                    when.textContent = displayDate(run.StartedUtc) + ' · ' + run.ScopeLabel;
                     toggle.appendChild(when);
                     toggle.addEventListener('click', function () {
                         state.open = !state.open;
@@ -3258,7 +3252,7 @@
                     return card;
                 }
                 function appendFeedDetails(body, run, state) {
-                    var id = field(run, 'runId');
+                    var id = run.RunId;
                     var status = document.createElement('p');
                     status.id = 'RunFeedStatus-' + id;
                     function tone(value) {
@@ -3284,14 +3278,14 @@
                         return;
                     }
                     var detail = state.run;
-                    var runTone = summaryTone(Object.assign({}, field(detail, 'summary'), { outcome: field(detail, 'outcome') }));
-                    var olderDetail = field(detail, 'detailVersion') !== 1;
-                    var rulesUnavailable = !field(detail, 'recordedRules');
-                    if (runTone !== 'error' && (!field(detail, 'detailsAvailable') || field(detail, 'detailsTruncated') || olderDetail || rulesUnavailable)) { runTone = 'warning'; }
+                    var runTone = detail.Tone;
+                    var olderDetail = detail.DetailVersion !== 1;
+                    var rulesUnavailable = !detail.RecordedRules;
+                    if (runTone !== 'error' && (!detail.DetailsAvailable || detail.DetailsTruncated || olderDetail || rulesUnavailable)) { runTone = 'warning'; }
                     tone(runTone);
-                    status.textContent = field(detail, 'detailsAvailable')
-                        ? 'Recorded results. Preview an item again before applying changes. ' + (field(detail, 'detailsTruncated') ? 'Some item details were not retained. Counts cover the whole run. ' : '') + (olderDetail ? 'This older run lacks recorded rules, kept tags, or write confirmation details. ' : rulesUnavailable ? 'Recorded rules are unavailable. ' : '') + (field(detail, 'detailsUnavailableReason') || '') + ' ' + runGuidance(detail)
-                        : 'Item details for this run are unavailable. ' + (field(detail, 'detailsUnavailableReason') || '') + ' ' + runGuidance(detail);
+                    status.textContent = detail.DetailsAvailable
+                        ? 'Recorded results. Preview an item again before applying changes. ' + (detail.DetailsTruncated ? 'Some item details were not retained. Counts cover the whole run. ' : '') + (olderDetail ? 'This older run lacks recorded rules, kept tags, or write confirmation details. ' : rulesUnavailable ? 'Recorded rules are unavailable. ' : '') + (detail.DetailsUnavailableReason || '') + ' ' + guidanceText(detail.Guidance)
+                        : 'Item details for this run are unavailable. ' + (detail.DetailsUnavailableReason || '') + ' ' + guidanceText(detail.Guidance);
                     var counts = document.createElement('dl');
                     counts.className = 'metadataTaggerRunCounts';
                     renderRunCounts(detail, counts);
@@ -3345,27 +3339,31 @@
                     if (runBusy() || !state || state.status === 'ready' || pendingRequests[channel]) { return; }
                     state.status = 'loading';
                     state.run = null;
-                    runRequest(channel, function () { return ApiClient.getJSON(ApiClient.getUrl('MetaTagger/Runs/' + id)); }, function (run) {
+                    var held = heldDetails[id];
+                    var query = held ? { publicationRevision: held.PublicationRevision || 0 } : undefined;
+                    runRequest(channel, function () { return ApiClient.getJSON(ApiClient.getUrl('MetaTagger/Runs/' + id, query)); }, function (answer) {
+                        var run = answer && answer.Unchanged && held && answer.PublicationRevision === held.PublicationRevision ? held : answer;
                         var revisionChange = publicationRevision(run) - publicationRevision(state.publication);
                         var advance = false;
-                        if (!run || (field(run, 'runId') && field(run, 'runId') !== id) || revisionChange < 0) {
+                        if (!run || run.Unchanged || run.RunId !== id || revisionChange < 0) {
                             state.status = 'error';
                             state.message = 'Matching details could not be loaded. Refresh activity to retry.';
                         } else {
+                            heldDetails[id] = run;
                             state.status = 'ready';
                             state.run = run;
                             state.updating = false;
                             advance = revisionChange > 0;
                             if (advance) {
                                 // The detail endpoint reads the latest publication at the time of its request.
-                                state.publication = field(run, 'runId') ? run : Object.assign({ runId: id }, run);
-                                runList = runList.map(function (entry) { return field(entry, 'runId') === id ? state.publication : entry; });
+                                state.publication = run;
+                                runList = runList.map(function (entry) { return entry.RunId === id ? state.publication : entry; });
                                 renderHistoryOverview();
                                 updateFeedFeedback();
                             }
                             if (pendingFeedOpen === id) { pendingFeedOpen = null; }
                         }
-                        if (field(recordedPreview, 'runId') === id) {
+                        if (recordedPreviewId() === id) {
                             recordedPreview = state.publication;
                             renderRecordedStatus();
                         }
@@ -3373,16 +3371,17 @@
                     }, function () {
                         state.status = 'error';
                         state.message = null;
-                        if (field(recordedPreview, 'runId') === id) { renderRecordedStatus(); }
+                        if (recordedPreviewId() === id) { renderRecordedStatus(); }
                         if (state.open) { renderFeed(); }
                     });
-                    if (field(recordedPreview, 'runId') === id) { renderRecordedStatus(); }
+                    if (recordedPreviewId() === id) { renderRecordedStatus(); }
                     if (state.open) { renderFeed(focus ? id : null); }
                 }
+                function recordedPreviewId() { return recordedPreview ? recordedPreview.RunId : null; }
                 // Recorded Preview also supplies Items, so keep its shared read across tab switches.
                 function cancelFeedReads() {
                     Object.keys(feedState).forEach(function (id) {
-                        if (id !== field(recordedPreview, 'runId') && pendingRequests['runDetail:' + id]) {
+                        if (id !== recordedPreviewId() && pendingRequests['runDetail:' + id]) {
                             delete pendingRequests['runDetail:' + id];
                             feedState[id].status = 'idle';
                         }
@@ -3395,7 +3394,7 @@
                     });
                 }
                 function openFeedRun(id, focus) {
-                    var run = runList.find(function (entry) { return field(entry, 'runId') === id; });
+                    var run = runList.find(function (entry) { return entry.RunId === id; });
                     if (!run) { return; }
                     if (!feedMatches(run)) { feedFilter = 'all'; updateFeedFeedback(); }
                     var state = runState(run);
@@ -3404,7 +3403,7 @@
                     if (state.status === 'idle' && selectedView === 'Activity') { loadRunDetails(id, focus); } else { renderFeed(focus ? id : null); }
                 }
                 document.querySelector('#LatestRunDetailsButton').addEventListener('click', function () {
-                    if (runList.length) { openFeedRun(field(runList[0], 'runId'), true); }
+                    if (runList.length) { openFeedRun(runList[0].RunId, true); }
                 });
                 [['all', 'FeedFilterAll'], ['changed', 'FeedFilterChanged'], ['problems', 'FeedFilterProblems']].forEach(function (entry) {
                     document.querySelector('#' + entry[1]).addEventListener('click', function () {
@@ -3416,9 +3415,9 @@
                 function renderHistoryOverview() {
                     var latest = runList[0];
                     document.querySelector('#LatestRunDetailsButton').hidden = !latest;
-                    document.querySelector('#OverviewWhen').textContent = latest ? displayDate(field(latest, 'startedUtc')) : '';
+                    document.querySelector('#OverviewWhen').textContent = latest ? displayDate(latest.StartedUtc) : '';
                     document.querySelector('#OverviewOutcome').textContent = latest
-                        ? displayOperation(field(latest, 'operation')) + ' · ' + displayOutcome(field(latest, 'outcome')) : 'No runs recorded';
+                        ? latest.OperationLabel + ' · ' + latest.OutcomeLabel : 'No runs recorded';
                     document.querySelector('#OverviewCounts').textContent = latest
                         ? describeRun(latest) : 'Choose metadata sources in Settings, then check changes.';
                 }
@@ -3426,7 +3425,7 @@
                     historyStatus = 'ready';
                     var known = new Set();
                     runList = runs.map(function (run) {
-                        var id = field(run, 'runId');
+                        var id = run.RunId;
                         known.add(id);
                         var state = runState(run);
                         var previous = state.publication;
@@ -3434,14 +3433,13 @@
                         var revisionChange = listedRevision - publicationRevision(previous);
                         // A detail read can already have advanced this run beyond the list response.
                         if (revisionChange < 0) { return previous; }
-                        var outcome = field(run, 'outcome');
                         // Legacy Running entries lack a revision that can prove their details are still current.
-                        var changed = revisionChange > 0 || outcome !== field(previous, 'outcome')
-                            || field(run, 'endedUtc') !== field(previous, 'endedUtc')
-                            || (!listedRevision && outcome === 'Running');
+                        var changed = revisionChange > 0 || run.Outcome !== previous.Outcome
+                            || run.EndedUtc !== previous.EndedUtc
+                            || (!listedRevision && run.Incomplete === 'Running');
                         if (changed || state.status === 'error') {
                             delete pendingRequests['runDetail:' + id];
-                            state.updating = state.updating || changed && (state.open || id === field(recordedPreview, 'runId'));
+                            state.updating = state.updating || changed && (state.open || id === recordedPreviewId());
                             state.status = 'idle';
                             state.run = null;
                         }
@@ -3454,13 +3452,11 @@
                             delete feedState[id];
                         }
                     });
+                    Object.keys(heldDetails).forEach(function (id) { if (!known.has(id)) { delete heldDetails[id]; } });
                     renderHistoryOverview();
-                    recordedPreview = runList.find(function (run) {
-                        return field(run, 'operation') === 'Preview' && field(run, 'scope') === 'Configured item types across all libraries'
-                            && field(field(run, 'summary'), 'runMode') !== 'RebuildTrackingLedger';
-                    }) || null;
+                    recordedPreview = runList.find(function (run) { return run.LibraryPreview; }) || null;
                     if (recordedPreview && runState(recordedPreview).status === 'idle') {
-                        loadRunDetails(field(recordedPreview, 'runId'));
+                        loadRunDetails(recordedPreview.RunId);
                     } else {
                         renderRecordedStatus();
                     }
@@ -3509,44 +3505,19 @@
                     feedState = {};
                 }
                 function describeRun(run) {
-                    var summary = field(run, 'summary') || {};
-                    return displayScope(run) + '. Items checked: ' + (field(summary, 'itemsScanned') || 0) +
-                        ' · Items with tag differences: ' + (field(summary, 'itemsChanged') || 0) + ' · Items updated: ' + (field(summary, 'writesApplied') || 0) +
-                        ' · Items skipped for protection: ' + ((field(summary, 'itemsSkippedLocked') || 0) + (field(summary, 'itemsSkippedManual') || 0)) +
-                        ' · Failures: ' + (field(summary, 'failures') || 0) + ' · Items remaining: ' + (field(summary, 'itemsRemaining') || 0) + '.' +
-                        runGuidance(run);
-                }
-                function runGuidance(run) {
-                    var summary = field(run, 'summary') || {};
-                    var applyNeedsBaseline = field(run, 'operation') === 'Apply'
-                        && ['Dashboard', 'MetaTaggerApplyTags', 'ExplicitOptions'].includes(field(run, 'invocation'))
-                        && ['NotCaptured', 'Incomplete'].includes(field(summary, 'baselineStatus'))
-                        && field(summary, 'backfillAuthorization') === 'None';
-                    var nextStep = {
-                        'Skipped: cooldown': 'No items checked or tags changed. The next library scan after the cooldown can run; this skip is not queued and does not extend the cooldown.',
-                        Disabled: 'Select Turn on Meta Tagger in Settings and save before running again.',
-                        'No item types selected': 'Select at least one item type in Settings and save before running again.',
-                        'Baseline unavailable': 'Stop Jellyfin. Restore the matching Meta Tagger configuration and plugin data directory from the same backup. Restart Jellyfin before retrying Apply.',
-                        'Partial failure': 'Open this run for item details and check the Jellyfin server log.',
-                        Failed: 'Check the Jellyfin server log before retrying.',
-                        Interrupted: 'No completion was recorded. Preview again before retrying any changes.',
-                        'Preview fallback': 'Check the Jellyfin server log, then preview tag removal again.',
-                        Uncertain: 'Some tag updates or plugin tag records could not be confirmed. Inspect the affected items and preview again before retrying.'
-                    }[field(run, 'outcome')];
-                    return (field(summary, 'budgetLimitReached') ? (String(field(run, 'operation')).indexOf('Cleanup') === 0
-                            ? ' Run limit reached. Preview tag removal again, then confirm the remaining removals.'
-                            : applyNeedsBaseline ? ' Run limit reached. Retry explicit Apply to authorize backfill.'
-                                : field(run, 'scope') === 'Configured item types across all libraries' || field(run, 'scope') === 'Entire library'
-                                    ? ' Run limit reached. Run the same action with the same settings to continue.'
-                                    : ' Run limit reached. Refresh the item preview before retrying.') : '') +
-                        (nextStep ? ' ' + nextStep : '');
+                    var summary = run.Summary || {};
+                    return run.ScopeLabel + '. Items checked: ' + (summary.ItemsScanned || 0) +
+                        ' · Items with tag differences: ' + (summary.ItemsChanged || 0) + ' · Items updated: ' + (summary.WritesApplied || 0) +
+                        ' · Items skipped for protection: ' + ((summary.ItemsSkippedLocked || 0) + (summary.ItemsSkippedManual || 0)) +
+                        ' · Failures: ' + (summary.Failures || 0) + ' · Items remaining: ' + (summary.ItemsRemaining || 0) + '.' +
+                        guidanceText(run.Guidance);
                 }
                 function renderRunCounts(run, counts) {
-                    var summary = field(run, 'summary') || {};
-                    [['Scope', displayScope(run)], ['Items checked', field(summary, 'itemsScanned') || 0],
-                        ['With tag differences', field(summary, 'itemsChanged') || 0], ['Updated', field(summary, 'writesApplied') || 0],
-                        ['Skipped for protection', (field(summary, 'itemsSkippedLocked') || 0) + (field(summary, 'itemsSkippedManual') || 0)],
-                        ['Failures', field(summary, 'failures') || 0], ['Remaining', field(summary, 'itemsRemaining') || 0]].forEach(function (entry) {
+                    var summary = run.Summary || {};
+                    [['Scope', run.ScopeLabel], ['Items checked', summary.ItemsScanned || 0],
+                        ['With tag differences', summary.ItemsChanged || 0], ['Updated', summary.WritesApplied || 0],
+                        ['Skipped for protection', (summary.ItemsSkippedLocked || 0) + (summary.ItemsSkippedManual || 0)],
+                        ['Failures', summary.Failures || 0], ['Remaining', summary.ItemsRemaining || 0]].forEach(function (entry) {
                             var pair = document.createElement('div');
                             var label = document.createElement('dt');
                             label.textContent = entry[0];
@@ -3555,113 +3526,71 @@
                             pair.appendChild(label); pair.appendChild(value); counts.appendChild(pair);
                         });
                 }
-                function incompletePreview(outcome) {
-                    if (outcome === 'Running') { return ' Preview is still running. Results are incomplete.'; }
-                    return ['Cancelled', 'Interrupted', 'Failed', 'Partial failure'].includes(outcome)
-                        ? (outcome === 'Cancelled' ? ' Preview stopped. Results may be incomplete. No tags changed.' : ' Results are incomplete; some items may not have been checked. Open Earlier activity for details.') : '';
-                }
                 var checkOutdated = false;
                 function setCheckOutdated(outdated) {
                     checkOutdated = outdated;
                     document.querySelector('#ReviewOutdatedChip').hidden = !outdated;
                 }
                 function renderReview() {
-                    if (hasUnsavedChanges || !settingsLoaded) { return; }
-                    var result = latestPreviewResult;
-                    var summary = field(result, 'summary');
-                    var mode = field(summary, 'runMode');
-                    var directGeneration = summary && field(result, 'status') !== 'LatestRunApplied' && field(summary, 'previewOnly') !== false
-                        && (!mode || mode === 'Incremental' || mode === 'FullScan');
-                    var sameRun = directGeneration && recordedPreview && field(summary, 'runId') && field(summary, 'runId') === field(recordedPreview, 'runId');
-                    var directIsNewer = directGeneration && Date.parse(field(summary, 'lastRunUtc')) > Date.parse(field(recordedPreview, 'startedUtc'));
+                    // Until the first answer arrives, keep the loading or saved-settings message in place.
+                    if (hasUnsavedChanges || !settingsLoaded || (!latestReview && !latestPreviewFailed)) { return; }
+                    var review = latestReview || {};
+                    var run = review.Run;
                     var context = document.querySelector('#PreviewContext');
+                    var feedback = document.querySelector('#PreviewFeedback');
+                    var runId = document.querySelector('#PreviewRunId');
                     setCheckOutdated(false);
                     document.querySelector('#ReviewAllItemsButton').hidden = true;
-                    setFeedbackTone('PreviewContext', summaryTone(directGeneration ? summary : field(recordedPreview, 'summary') || {}));
-                    setFeedbackTone('PreviewFeedback', 'neutral');
-                    var feedback = document.querySelector('#PreviewFeedback');
-                    context.textContent = '';
-                    document.querySelector('#PreviewRunId').hidden = true;
-                    document.querySelector('#PreviewRunId').textContent = '';
-                    if (directGeneration && (!recordedPreview || sameRun || directIsNewer)) {
-                        if (field(summary, 'configurationRevision') && savedConfigurationRevision !== field(summary, 'configurationRevision')) {
-                            setCheckOutdated(true);
-                            document.querySelector('#PreviewChanges').replaceChildren();
-                            setFeedbackTone('PreviewFeedback', 'warning');
-                            feedback.textContent = 'Settings changed after this preview. Select Check changes first to check again.';
-                            return;
-                        }
-                        renderLatestPreview(result, inspectPreviewItem, createArtwork);
-                        if (field(summary, 'runId')) {
-                            document.querySelector('#PreviewRunId').hidden = false;
-                            document.querySelector('#PreviewRunId').textContent = 'Run ' + field(summary, 'runId');
-                            context.textContent = 'Tag preview ' + displayDate(field(summary, 'lastRunUtc')) +
-                                ' · ' + displayOutcome(field(summary, 'outcome') || 'Outcome unavailable') + '. Selected item types across all libraries.';
-                        }
-                        context.textContent += incompletePreview(field(summary, 'outcome'));
-                        if (field(summary, 'budgetLimitReached')) { context.textContent += ' Some items remain unchecked. Preview again with the same settings to continue.'; }
-                        var protectedItems = (field(summary, 'itemsSkippedLocked') || 0) + (field(summary, 'itemsSkippedManual') || 0);
-                        if (protectedItems) { context.textContent += ' Items skipped for protection: ' + protectedItems + '.'; }
-                        if (field(summary, 'failures')) { context.textContent += ' Failures: ' + field(summary, 'failures') + '.'; }
-                        return;
-                    }
                     document.querySelector('#PreviewChanges').replaceChildren();
-                    feedback.setAttribute('role', 'status');
-                    feedback.setAttribute('data-feedback-tone', 'neutral');
-                    if (recordedPreview) {
-                        document.querySelector('#PreviewRunId').hidden = false;
-                        document.querySelector('#PreviewRunId').textContent = 'Run ' + field(recordedPreview, 'runId');
-                        context.textContent = 'Recorded tag preview ' + displayDate(field(recordedPreview, 'startedUtc')) + '. ';
-                        if (savedConfigurationRevision !== field(recordedPreview, 'configurationRevision')) {
-                            setCheckOutdated(true);
-                            setFeedbackTone('PreviewFeedback', 'warning');
-                            feedback.textContent = 'Settings changed after this preview. Select Check changes first to check again.';
-                            return;
-                        }
-                        var state = runState(recordedPreview);
-                        if (state.status === 'idle' || state.status === 'loading') {
-                            feedback.textContent = state.updating ? 'Updating details…' : 'Loading retained preview details…';
-                            return;
-                        }
-                        var recordedPreviewDetails = state.run;
-                        var retained = field(recordedPreviewDetails, 'detailsAvailable');
-                        var truncated = field(recordedPreviewDetails, 'detailsTruncated');
-                        if (truncated && context.getAttribute('data-feedback-tone') !== 'error') { setFeedbackTone('PreviewContext', 'warning'); }
-                        context.textContent += (truncated ? 'Some item details were not retained. Counts cover the whole run. ' : '') +
-                            displayOutcome(field(recordedPreview, 'outcome') || 'Outcome unavailable') + '.' + incompletePreview(field(recordedPreview, 'outcome')) + ' ' + describeRun(recordedPreview);
-                        if (!retained) {
-                            feedback.textContent = 'Preview item details are unavailable. Select Check changes first to check again.';
-                            feedback.setAttribute('role', 'alert');
-                            feedback.setAttribute('data-feedback-tone', 'error');
-                            return;
-                        }
-                        var changes = (field(recordedPreviewDetails, 'items') || []).filter(function (item) {
-                            return ['addedTags', 'removedTags', 'previewRemovedTags'].some(function (key) { return (field(item, key) || []).length; });
-                        }).map(function (item) {
-                            return { itemId: field(item, 'itemId'), itemName: field(item, 'name'), itemType: field(item, 'itemType'), artworkItemIds: field(item, 'artworkItemIds'),
-                                addedTags: field(item, 'addedTags'), removedTags: field(item, 'removedTags'), previewRemovedTags: field(item, 'previewRemovedTags') };
-                        });
-                        var status = changes.length ? 'Ready' : truncated || field(field(recordedPreview, 'summary'), 'itemsChanged') ? 'Unavailable' : 'NoChanges';
-                        renderLatestPreview({ status: status, summary: field(recordedPreview, 'summary') || {}, changes: changes }, inspectPreviewItem, createArtwork);
-                        if (truncated) { feedback.textContent += ' Only retained differences are shown.'; }
+                    setFeedbackTone('PreviewContext', review.Tone || 'neutral');
+                    setFeedbackTone('PreviewFeedback', 'neutral');
+                    context.textContent = '';
+                    runId.hidden = !run || (review.Source === 'Direct' && review.Status === 'Stale');
+                    runId.textContent = runId.hidden ? '' : 'Run ' + run.RunId;
+                    if (!run) {
+                        feedback.textContent = latestPreviewFailed
+                            ? 'Latest tag preview could not be loaded. Select Reload preview results or open Earlier activity to try again.'
+                            : 'No tag preview is available. Select Check changes first to check for tag differences.';
                         return;
                     }
-                    feedback.textContent = historyStatus === 'loading' ? 'Loading tag preview history…'
-                        : historyStatus === 'waiting' ? 'Tag preview history loads when the current run ends.'
-                        : latestPreviewFailed || historyStatus === 'unavailable' ? 'Latest tag preview could not be loaded. Select Reload preview results or open Earlier activity to try again.'
-                        : 'No tag preview is available. Select Check changes first to check for tag differences.';
+                    var summary = run.Summary;
+                    if (review.Source === 'Recorded') { context.textContent = 'Recorded tag preview ' + displayDate(run.StartedUtc) + '. '; }
+                    if (review.Status === 'Stale') {
+                        setCheckOutdated(true);
+                        setFeedbackTone('PreviewFeedback', 'warning');
+                        feedback.textContent = 'Settings changed after this preview. Select Check changes first to check again.';
+                        return;
+                    }
+                    if (review.Source === 'Direct') {
+                        renderLatestPreview(review, inspectPreviewItem, createArtwork);
+                        context.textContent = 'Tag preview ' + displayDate(summary.LastRunUtc) + ' · ' + run.OutcomeLabel + '. ' + run.ScopeLabel + '.' + incompleteText(run);
+                        if (summary.BudgetLimitReached) { context.textContent += ' Some items remain unchecked. Preview again with the same settings to continue.'; }
+                        var protectedItems = (summary.ItemsSkippedLocked || 0) + (summary.ItemsSkippedManual || 0);
+                        if (protectedItems) { context.textContent += ' Items skipped for protection: ' + protectedItems + '.'; }
+                        if (summary.Failures) { context.textContent += ' Failures: ' + summary.Failures + '.'; }
+                        return;
+                    }
+                    context.textContent += (run.DetailsTruncated ? 'Some item details were not retained. Counts cover the whole run. ' : '') +
+                        run.OutcomeLabel + '.' + incompleteText(run) + ' ' + describeRun(run);
+                    if (review.Status === 'DetailsUnavailable') {
+                        feedback.textContent = 'Preview item details are unavailable. Select Check changes first to check again.';
+                        setFeedbackTone('PreviewFeedback', 'error');
+                        return;
+                    }
+                    renderLatestPreview(review, inspectPreviewItem, createArtwork);
+                    if (run.DetailsTruncated) { feedback.textContent += ' Only retained differences are shown.'; }
                 }
                 function renderRecordedStatus() {
                     renderReview();
                     var detail = recordedPreview && runState(recordedPreview).run;
                     recordedItems = {};
-                    if (field(detail, 'detailsAvailable')) {
-                        (field(detail, 'items') || []).forEach(function (item) { recordedItems[itemKey(field(item, 'itemId'))] = item; });
+                    if (detail && detail.DetailsAvailable) {
+                        (detail.Items || []).forEach(function (item) { recordedItems[itemKey(item.ItemId)] = item; });
                     }
-                    var stale = recordedPreview && (hasUnsavedChanges || savedConfigurationRevision !== field(recordedPreview, 'configurationRevision'));
+                    var stale = recordedPreview && (hasUnsavedChanges || savedConfigurationRevision !== recordedPreview.ConfigurationRevision);
                     document.querySelector('#ItemStatusSource').setAttribute('data-stale', String(!!stale));
                     document.querySelector('#ItemStatusSource').textContent = recordedPreview
-                        ? (stale ? 'Outdated results. Settings have changed since this preview. ' : '') + 'Preview ' + displayDate(field(recordedPreview, 'startedUtc')) + '. Not checked means this preview has no recorded result for the item.'
+                        ? (stale ? 'Outdated results. Settings have changed since this preview. ' : '') + 'Preview ' + displayDate(recordedPreview.StartedUtc) + '. Not checked means this preview has no recorded result for the item.'
                         : 'No library preview is available. Select Check changes first to check the item types saved in Settings. Items without results show Not checked.';
                     renderItems();
                 }
@@ -3672,65 +3601,59 @@
                     pair.appendChild(term); pair.appendChild(description); container.appendChild(pair);
                 }
                 function renderRecordedRun(run, metadata, rules) {
-                    var summary = field(run, 'summary') || {};
-                    var recordedRules = field(run, 'recordedRules');
-                    var types = field(run, 'itemTypes') || [];
-                    [['Action', field(run, 'operation') || 'Unavailable'], ['Outcome', displayOutcome(field(run, 'outcome'))],
-                        ['Error', field(run, 'failureReason') || 'None recorded'],
-                        ['Started', field(run, 'startedUtc') || 'Unavailable'], ['Ended', field(run, 'endedUtc') || 'Completion not recorded'],
-                        ['Trigger', field(run, 'invocation') || 'Unavailable'], ['Selected item types', types.join(', ') || 'Unavailable'],
-                        ['Settings revision', field(run, 'configurationRevision') || 'Unavailable'], ['Run mode', field(summary, 'runMode') || 'Unavailable'],
-                        ['Effective action', field(summary, 'previewOnly') === true ? 'Preview. No tags changed.' : field(summary, 'previewOnly') === false ? 'Apply. See each item for confirmed writes.' : 'Unavailable'],
-                        ['Backfill authorization', (field(summary, 'backfillAuthorization') || 'Unavailable') +
-                            ((field(summary, 'authorizedItemTypes') || []).length ? ' for ' + field(summary, 'authorizedItemTypes').join(', ') : '') +
-                            (field(summary, 'authorizedItemId') ? ' for item ' + field(summary, 'authorizedItemId') : '') +
+                    var summary = run.Summary || {};
+                    var types = run.ItemTypes || [];
+                    [['Action', run.Operation || 'Unavailable'], ['Outcome', run.OutcomeLabel],
+                        ['Error', run.FailureReason || 'None recorded'],
+                        ['Started', run.StartedUtc || 'Unavailable'], ['Ended', run.EndedUtc || 'Completion not recorded'],
+                        ['Trigger', run.Invocation || 'Unavailable'], ['Selected item types', types.join(', ') || 'Unavailable'],
+                        ['Settings revision', run.ConfigurationRevision || 'Unavailable'], ['Run mode', summary.RunMode || 'Unavailable'],
+                        ['Effective action', summary.PreviewOnly === true ? 'Preview. No tags changed.' : summary.PreviewOnly === false ? 'Apply. See each item for confirmed writes.' : 'Unavailable'],
+                        ['Backfill authorization', (summary.BackfillAuthorization || 'Unavailable') +
+                            ((summary.AuthorizedItemTypes || []).length ? ' for ' + summary.AuthorizedItemTypes.join(', ') : '') +
+                            (summary.AuthorizedItemId ? ' for item ' + summary.AuthorizedItemId : '') +
                             '. Authorization is permission, not completed processing. Counts show actual coverage.'],
-                        ['Items processed', field(summary, 'itemsProcessed') || 0],
-                        ['Baseline status', field(summary, 'baselineStatus') || 'Unavailable'],
-                        ['Baseline item count', field(summary, 'baselineItemCount') == null ? 'Unavailable' : field(summary, 'baselineItemCount')],
-                        ['Eligibility revision', field(summary, 'eligibilityRevision') == null ? 'Unavailable' : field(summary, 'eligibilityRevision')],
-                        ['Estimated updates', field(summary, 'estimatedWrites') || 0],
-                        ['Elapsed milliseconds', field(summary, 'elapsedMilliseconds') || 0],
-                        ['Excluded by baseline', field(summary, 'itemsSkippedBaseline') || 0],
-                        ['Previewed baseline items', field(summary, 'itemsPreviewedBaseline') || 0],
-                        ['Eligibility unavailable', field(summary, 'itemsSkippedEligibilityUnavailable') || 0],
-                        ['Unchanged items', field(summary, 'itemsSkippedUnchanged') || 0],
-                        ['Tags added in the plan', field(summary, 'tagsAdded') || 0], ['Tags removed in the plan', field(summary, 'tagsRemoved') || 0],
-                        ['Outdated tags previewed', field(summary, 'staleTagsPreviewed') || 0],
-                        ['Untracked tags kept', field(summary, 'legacyTagsKept') || 0], ['Untracked tags claimed', field(summary, 'legacyTagsClaimed') || 0],
-                        ['Run limit', field(summary, 'budgetLimitReached') ? field(summary, 'budgetLimitReason') || 'Reached' : 'Not reached']
+                        ['Items processed', summary.ItemsProcessed || 0],
+                        ['Baseline status', summary.BaselineStatus || 'Unavailable'],
+                        ['Baseline item count', summary.BaselineItemCount == null ? 'Unavailable' : summary.BaselineItemCount],
+                        ['Eligibility revision', summary.EligibilityRevision == null ? 'Unavailable' : summary.EligibilityRevision],
+                        ['Estimated updates', summary.EstimatedWrites || 0],
+                        ['Elapsed milliseconds', summary.ElapsedMilliseconds || 0],
+                        ['Excluded by baseline', summary.ItemsSkippedBaseline || 0],
+                        ['Previewed baseline items', summary.ItemsPreviewedBaseline || 0],
+                        ['Eligibility unavailable', summary.ItemsSkippedEligibilityUnavailable || 0],
+                        ['Unchanged items', summary.ItemsSkippedUnchanged || 0],
+                        ['Tags added in the plan', summary.TagsAdded || 0], ['Tags removed in the plan', summary.TagsRemoved || 0],
+                        ['Outdated tags previewed', summary.StaleTagsPreviewed || 0],
+                        ['Untracked tags kept', summary.LegacyTagsKept || 0], ['Untracked tags claimed', summary.LegacyTagsClaimed || 0],
+                        ['Run limit', summary.BudgetLimitReached ? summary.RunLimitLabel || 'Reached' : 'Not reached']
                     ].forEach(function (entry) { appendRunField(metadata, entry[0], entry[1]); });
-                    if (recordedRules) {
-                        Object.keys(recordedRules).forEach(function (label) { appendRunField(rules, label, recordedRules[label] || 'None'); });
+                    if (run.RecordedRules) {
+                        Object.keys(run.RecordedRules).forEach(function (label) { appendRunField(rules, label, run.RecordedRules[label] || 'None'); });
                     } else { appendRunField(rules, 'Unavailable', 'Rules were not retained for this run. Current settings cannot explain historical results.'); }
                 }
                 function renderRecordedItems(run, details) {
-                        (field(run, 'detailsAvailable') ? field(run, 'items') || [] : []).forEach(function (item) {
+                        (run.DetailsAvailable ? run.Items || [] : []).forEach(function (item) {
                             var article = document.createElement('article');
                             article.className = 'metadataTaggerPreviewItem';
                             var heading = document.createElement('h3');
-                            heading.textContent = field(item, 'name') + ' · ' + displayOutcome(field(item, 'outcome'));
+                            heading.textContent = item.Name + ' · ' + item.OutcomeLabel;
                             var header = document.createElement('div');
                             header.className = 'metadataTaggerResultHeader';
                             header.appendChild(createArtwork(item));
                             header.appendChild(heading);
                             article.appendChild(header);
                             var reason = document.createElement('p');
-                            reason.textContent = field(item, 'reason') || '';
+                            reason.textContent = item.Reason || '';
                             article.appendChild(reason);
-                            var write = field(item, 'writeOutcome');
                             var writeStatus = document.createElement('p');
-                            writeStatus.textContent = { Proposal: 'Preview proposal. No tags changed.', NotAttempted: 'No tag update attempted.',
-                                Confirmed: 'Tag update confirmed.', Unconfirmed: 'Tag update attempted; completion unconfirmed. Inspect the item before retrying.' }[write]
-                                || 'Write confirmation detail is unavailable for this older item result.';
-                            if (field(item, 'ownershipOutcome') === 'Confirmed') { writeStatus.textContent += ' Plugin tag records confirmed.'; }
-                            if (field(item, 'ownershipOutcome') === 'Unconfirmed') { writeStatus.textContent += ' Plugin tag records could not be confirmed.'; }
+                            writeStatus.textContent = item.WriteLabel;
                             article.appendChild(writeStatus);
-                            var updated = write === 'Confirmed' || (!write && field(item, 'outcome') === 'Applied');
-                            appendPreviewTagGroup(article, updated ? 'Tags added' : write === 'Unconfirmed' ? 'Attempted tags to add' : 'Tags to add', field(item, 'addedTags') || [], 'positive');
-                            appendPreviewTagGroup(article, updated ? 'Tags removed' : write === 'Unconfirmed' ? 'Attempted tags to remove' : 'Tags to remove', field(item, 'removedTags') || [], 'negative');
-                            appendPreviewTagGroup(article, updated ? 'Tags kept' : 'Tags kept in the plan', field(item, 'keptTags') || []);
-                            appendPreviewTagGroup(article, 'Outdated tags to keep', field(item, 'previewRemovedTags') || []);
+                            var headings = tagHeadings[item.TagChanges] || tagHeadings.Planned;
+                            appendPreviewTagGroup(article, headings[0], item.AddedTags || [], 'positive');
+                            appendPreviewTagGroup(article, headings[1], item.RemovedTags || [], 'negative');
+                            appendPreviewTagGroup(article, headings[2], item.KeptTags || []);
+                            appendPreviewTagGroup(article, 'Outdated tags to keep', item.PreviewRemovedTags || []);
                             appendSourceExplanations(article, item);
                             details.appendChild(article);
                         });
@@ -3782,7 +3705,7 @@
                     }, function (result) {
                         var container = document.querySelector('#ExampleTags');
                         container.replaceChildren();
-                        setFeedbackTone('ExampleFeedback', summaryTone({ outcome: field(result, 'status') }));
+                        setFeedbackTone('ExampleFeedback', field(result, 'tone') || 'neutral');
                         var tags = field(result, 'generatedTags') || [];
                         var sources = field(result, 'sources') || [];
                         sources.forEach(function (source) {
@@ -3866,10 +3789,6 @@
                     element.setAttribute('data-feedback-tone', tone);
                     element.setAttribute('role', tone === 'error' ? 'alert' : 'status');
                 }
-                function summaryTone(summary) {
-                    return field(summary, 'failures') || ['Failed', 'Uncertain', 'Partial failure', 'Preview fallback', 'InvalidSettings', 'Unavailable'].includes(field(summary, 'outcome')) ? 'error'
-                        : field(summary, 'budgetLimitReached') || ['Cancelled', 'Interrupted', 'Budget limited', 'Baseline unavailable', 'Run in progress', 'RunInProgress'].includes(field(summary, 'outcome')) ? 'warning' : 'neutral';
-                }
                 function updateControls() {
                     document.querySelector('#CleanupReturnWarning').hidden = !settingsLoaded || !field(savedConfiguration, 'isEnabled');
                     setFeedbackTone('LibraryApplyFeedback', hasUnsavedChanges ? 'warning' : 'neutral');
@@ -3880,8 +3799,8 @@
                         : '';
                     document.querySelector('#PreviewItemButton').disabled = !settingsReady() || !selectedItem || !!pendingRequests.itemPreview || runBusy();
                     document.querySelector('#ItemApplyHelp').hidden = !hasItemChanges;
-                    document.querySelector('#ApplyItemButton').disabled = ['InvalidSettings', 'Protected', 'Unavailable', 'Disabled', 'OutOfScope', 'InstallationUnavailable'].includes(itemStatus) || !settingsReady() || !selectedItem || runBusy();
-                    document.querySelector('#StopItemButton').disabled = !field(following, 'itemId') || !!pendingRequests.runStop;
+                    document.querySelector('#ApplyItemButton').disabled = itemCanApply === false || !settingsReady() || !selectedItem || runBusy();
+                    document.querySelector('#StopItemButton').disabled = !(following && following.ItemId) || !!pendingRequests.runStop;
                     document.querySelector('#ClearItemButton').disabled = !selectedItem;
                     document.querySelector('#RunPreviewButton').disabled = !settingsReady() || !field(savedConfiguration, 'isEnabled') || runBusy();
                     document.querySelector('#RunApplyButton').disabled = document.querySelector('#RunPreviewButton').disabled;
@@ -3891,7 +3810,7 @@
                     document.querySelector('#SaveBar').hidden = !hasUnsavedChanges;
                     document.querySelector('#SettingsFeedback').setAttribute('data-unsaved', String(hasUnsavedChanges));
                     document.querySelector('#TurnTaggingOffButton').disabled = !active || !settingsLoaded;
-                    document.querySelector('#StopPreviewButton').disabled = !following || !!field(following, 'itemId') || !!pendingRequests.runStop;
+                    document.querySelector('#StopPreviewButton').disabled = !following || !!following.ItemId || !!pendingRequests.runStop;
                     setSavePending(!active || !settingsLoaded || !!pendingRequests.settings);
                     var libraryBusy = runBusy();
                     document.querySelector('#RefreshRunsButton').disabled = libraryBusy;
@@ -3975,7 +3894,7 @@
 
                 function updateActivitySettingsFeedback() {
                     // Only library progress shares Activity's status with settings.
-                    if (following && !field(following, 'itemId')) { return; }
+                    if (following && !following.ItemId) { return; }
                     setFeedbackTone('TaskFeedback', hasUnsavedChanges ? 'warning' : 'neutral');
                     document.querySelector('#TaskFeedback').textContent = hasUnsavedChanges
                         ? 'Save settings before running a preview.'
@@ -4003,18 +3922,18 @@
                     feedback.setAttribute('role', 'status');
                     feedback.setAttribute('data-feedback-tone', 'neutral');
                     feedback.textContent = 'Loading latest preview…';
-                    latestPreviewResult = null;
+                    latestReview = null;
                     latestPreviewFailed = false;
                     changesContainer.replaceChildren();
 
                     return runRequest('preview', function () {
                         return ApiClient.getJSON(ApiClient.getUrl('MetaTagger/Preview'));
-                    }, function (result) {
-                        if (runId && field(field(result, 'summary'), 'runId') !== runId) {
+                    }, function (review) {
+                        if (runId && (review.Run || {}).RunId !== runId) {
                             feedback.textContent = 'Matching preview details are unavailable. See Earlier activity.';
                             return;
                         }
-                        latestPreviewResult = result;
+                        latestReview = review;
                         latestPreviewFailed = false;
                         renderReview();
                     }, function () {
@@ -4042,15 +3961,15 @@
                 }
 
                 function cleanupCounts(summary) {
-                    function count(camel, pascal) { return previewProperty(summary, camel, pascal) || 0; }
-                    var text = 'Items checked: ' + count('itemsScanned', 'ItemsScanned') + '. Items skipped: ' +
-                        count('itemsSkippedLocked', 'ItemsSkippedLocked') + ' with Jellyfin locks; ' +
-                        count('itemsSkippedManual', 'ItemsSkippedManual') + ' with skip tags. ' +
-                        formatQuantity(count('failures', 'Failures'), 'failure') + '. ' +
-                        formatQuantity(count('legacyTagsKept', 'LegacyTagsKept'), 'tag with a matching prefix but no plugin record', 'tags with a matching prefix but no plugin record') + ' preserved.';
-                    if (previewProperty(summary, 'budgetLimitReached', 'BudgetLimitReached')) {
-                        text += ' Run limit reached; ' + formatQuantity(count('itemsRemaining', 'ItemsRemaining'), 'item') +
-                            (count('itemsRemaining', 'ItemsRemaining') === 1 ? ' remains' : ' remain') +
+                    function count(name) { return summary[name] || 0; }
+                    var text = 'Items checked: ' + count('ItemsScanned') + '. Items skipped: ' +
+                        count('ItemsSkippedLocked') + ' with Jellyfin locks; ' +
+                        count('ItemsSkippedManual') + ' with skip tags. ' +
+                        formatQuantity(count('Failures'), 'failure') + '. ' +
+                        formatQuantity(count('LegacyTagsKept'), 'tag with a matching prefix but no plugin record', 'tags with a matching prefix but no plugin record') + ' preserved.';
+                    if (summary.BudgetLimitReached) {
+                        text += ' Run limit reached; ' + formatQuantity(count('ItemsRemaining'), 'item') +
+                            (count('ItemsRemaining') === 1 ? ' remains' : ' remain') +
                             ' to check or update. Use Preview tag removal again, then confirm the remaining removals.';
                     }
                     return text;
@@ -4114,32 +4033,31 @@
                     runRequest('cleanup', function () {
                         return postJson('MetaTagger/Cleanup/Preview', { itemId: itemId });
                     }, function (result) {
-                        var summary = previewProperty(result, 'summary', 'Summary');
-                        setFeedbackTone('CleanupFeedback', summaryTone(summary));
-                        var changes = previewProperty(result, 'changes', 'Changes') || [];
-                        cleanupToken = previewProperty(result, 'token', 'Token');
+                        var summary = result.Summary;
+                        setFeedbackTone('CleanupFeedback', summary.Tone);
+                        var changes = result.Changes || [];
+                        cleanupToken = result.Token;
                         var container = document.querySelector('#CleanupChanges');
                         changes.forEach(function (change) {
                             var item = document.createElement('article');
                             item.className = 'metadataTaggerPreviewItem';
                             var heading = document.createElement('h3');
-                            heading.textContent = (previewProperty(change, 'itemName', 'ItemName') || previewProperty(change, 'itemId', 'ItemId')) +
-                                ' (' + previewProperty(change, 'itemType', 'ItemType') + ')';
+                            heading.textContent = (change.ItemName || change.ItemId) + ' (' + change.ItemType + ')';
                             item.appendChild(heading);
-                            appendPreviewTagGroup(item, 'Tags to remove', previewProperty(change, 'removedTags', 'RemovedTags') || [], 'negative');
+                            appendPreviewTagGroup(item, 'Tags to remove', change.RemovedTags || [], 'negative');
                             container.appendChild(item);
                         });
                         if (itemId) {
-                            appendTagObservation(container, field(result, 'missingRecordedTags') || [],
+                            appendTagObservation(container, result.MissingRecordedTags || [],
                                 'This previously recorded tag is already absent and needs no removal.',
                                 'These previously recorded tags are already absent and need no removal.');
                         }
                         feedback.textContent = (changes.length ? 'Items with tag differences: ' + changes.length + '. ' : 'No plugin tags can be removed from the items checked. ') +
                             'No tags were changed. ' + cleanupCounts(summary);
-                        if (previewProperty(summary, 'outcome', 'Outcome') === 'Preview fallback') {
+                        if (summary.Outcome === 'Preview fallback') {
                             feedback.textContent = 'The plugin could not read or save its tag records. No tags were changed. Check the Jellyfin server log, then preview tag removal again.';
                         }
-                        if (previewProperty(summary, 'outcome', 'Outcome') === 'Run in progress') {
+                        if (summary.Outcome === 'Run in progress') {
                             feedback.textContent = 'Another tag run is in progress. No tags were changed. Preview tag removal again after it finishes.';
                         }
                     }, function () {
@@ -4161,15 +4079,15 @@
                     runRequest('apply', function () {
                         return postJson('MetaTagger/Cleanup/Apply', { token: token });
                     }, function (summary) {
-                        setFeedbackTone('CleanupFeedback', summaryTone(summary));
-                        if (previewProperty(summary, 'outcome', 'Outcome') === 'Run in progress') {
+                        setFeedbackTone('CleanupFeedback', summary.Tone);
+                        if (summary.Outcome === 'Run in progress') {
                             feedback.textContent = 'Another tag run is in progress. No tags were removed. Preview tag removal again after it finishes.';
                             return;
                         }
-                        var writes = previewProperty(summary, 'writesApplied', 'WritesApplied') || 0;
+                        var writes = summary.WritesApplied || 0;
                         feedback.textContent = 'Items updated: ' + writes + '. ' + (writes ? 'Check Earlier activity for skipped or unfinished removals. ' : 'No plugin tags were removed. ') + cleanupCounts(summary) +
                             ' Preview again to check for remaining tags.';
-                        if (previewProperty(summary, 'previewOnly', 'PreviewOnly')) {
+                        if (summary.PreviewOnly) {
                             feedback.textContent = 'No tags were removed because the plugin could not read or save its tag records. Check the Jellyfin server log, then preview tag removal again.';
                         }
                         loadLatestPreview();
@@ -4219,7 +4137,7 @@
                         document.querySelector('#PreviewRunId').hidden = true;
                         document.querySelector('#TaskFeedback').textContent = 'Loading settings…';
                         validationEditors = {};
-                        latestPreviewResult = null;
+                        latestReview = null;
                         recordedPreview = null;
                         historyStatus = 'loading';
                         hasUnsavedChanges = false;
@@ -4322,6 +4240,7 @@
                                 return ApiClient.updatePluginConfiguration(MetaTaggerConfig.pluginUniqueId, config).then(function (result) {
                                     savedSuccessfully = true;
                                     if (active && sessionEpoch === saveSessionEpoch) {
+                                        latestReview = null;
                                         var saved = Object.assign({}, draft);
                                         oneTimeFields.forEach(function (id) { saved[id] = Boolean(config[id]); });
                                         renderSavedConfiguration(saved);
@@ -4354,10 +4273,12 @@
                             setSettingsFeedback('Settings could not be saved. Try again or check the Jellyfin server log.', true);
                         });
                         settingsWrite.then(function () {
-                            if (andApply && savedSuccessfully && active && sessionEpoch === saveSessionEpoch) {
+                            if (!savedSuccessfully || !active || sessionEpoch !== saveSessionEpoch) { return; }
+                            if (andApply) {
                                 selectTab('Activity');
                                 startLibraryRun(true, true);
                             }
+                            if (settingsReady()) { loadLatestPreview(); }
                         });
                         return false;
                 }

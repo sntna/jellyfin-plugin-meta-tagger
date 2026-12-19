@@ -158,6 +158,12 @@ export async function installedScenarios(page, diagnostics) {
 export async function developmentContract(browser, diagnostics, onPage = () => {}) {
     const markup = await readFile(new URL('../../Jellyfin.Plugin.MetaTagger/Configuration/configPage.html', import.meta.url), 'utf8');
     const client = await readFile(new URL('../dev-client.js', import.meta.url), 'utf8');
+    // Responses start from the JSON examples that C# serializes from the server's view types.
+    const example = async name => JSON.parse(await readFile(new URL(`../../Jellyfin.Plugin.MetaTagger.Tests/ViewExamples/${name}.json`, import.meta.url), 'utf8'));
+    const finishedExample = await example('run-status');
+    const cleanupExample = await example('cleanup-preview');
+    const finished = (runId, summary = {}, state = 'Completed') => ({ ...finishedExample, RunId: runId, State: state,
+        Summary: { ...finishedExample.Summary, RunId: runId, ...summary } });
     let revision = 1;
     let current = null;
     const handle = '/MetaTagger/RunHandles/';
@@ -197,7 +203,7 @@ export async function developmentContract(browser, diagnostics, onPage = () => {
             else current = { RunId: 'library', State: 'Queued' };
         }
         if (request.method === 'DELETE' && path === handle + 'scheduled') {
-            current = { RunId: 'scheduled', State: 'Cancelled', Summary: { Outcome: 'Cancelled' } };
+            current = finished('scheduled', { Outcome: 'Cancelled', OutcomeLabel: 'Stopped', Tone: 'warning' }, 'Cancelled');
         }
         const fixtures = {
             [handle + 'Current']: current,
@@ -210,12 +216,12 @@ export async function developmentContract(browser, diagnostics, onPage = () => {
                 ConfigurationRevision: 'development-revision', DefaultRunMode: 'Incremental', StaleTagMode: 'Keep' },
             '/MetaTagger/Libraries': [], '/MetaTagger/Runs': [],
             '/MetaTagger/GenerationStatus': { status: 'Ready', baselineStatus: 'Complete' },
-            '/MetaTagger/Preview': { status: 'Ready', summary: {}, changes: [] },
+            '/MetaTagger/Preview': { Status: 'None', Source: 'None', Tone: 'neutral', Changes: [] },
             '/MetaTagger/Items': { totalCount: 1, items: [{ itemId: 'generated', name, itemType: 'Movie' }] },
             '/MetaTagger/Items/generated': { itemId: 'generated', name, itemType: 'Movie', generatedTags: ['meta:genre:drama'], sources: [] },
             '/MetaTagger/Items/generated/Preview': { itemId: 'generated', name, itemType: 'Movie', generatedTags: ['meta:genre:drama'], addedTags: ['meta:genre:drama'], sources: [] },
-            '/MetaTagger/Cleanup/Preview': { token: 'generated-preview', summary: {}, changes: [
-                { itemId: 'generated', itemName: name, itemType: 'Movie', removedTags: ['meta:genre:drama'] }] },
+            '/MetaTagger/Cleanup/Preview': { ...cleanupExample, Token: 'generated-preview', Changes: [
+                { ItemId: 'generated', ItemName: name, ItemType: 'Movie', AddedTags: [], RemovedTags: ['meta:genre:drama'], PreviewRemovedTags: [] }] },
             '/__meta_tagger_dev/status': { revision, ready: true, status: 'Ready' }
         };
         response.setHeader('Content-Type', 'application/json');
@@ -263,7 +269,7 @@ export async function developmentContract(browser, diagnostics, onPage = () => {
         assert.equal((await conflict).status(), 409);
         await feedback.filter({ hasText: 'Items checked: 11' }).waitFor();
         assert.equal(await page.locator('#RunApplyButton').isDisabled(), true);
-        current = { RunId: 'busy', State: 'Completed', Summary: { Outcome: 'Completed' } };
+        current = finished('busy');
         await feedback.filter({ hasText: 'Completed' }).waitFor();
         diagnostics.push({ scenario: 'busy start follows the conflicting run', passed: true });
         current = { RunId: 'scheduled', Invocation: 'DefaultScheduled', State: 'Running', ItemsScanned: 8 };
@@ -284,7 +290,7 @@ export async function developmentContract(browser, diagnostics, onPage = () => {
         assert.equal(await page.locator('#RunApplyButton').isDisabled(), true);
         await page.locator('#RunsFeedback').filter({ hasText: 'Earlier activity loads when the current run ends.' }).waitFor();
         assert.equal(await page.locator('#OverviewOutcome').textContent(), 'Run in progress');
-        current = { RunId: 'library', State: 'Completed', Summary: { Outcome: 'Completed' } };
+        current = finished('library');
         await feedback.filter({ hasText: 'Completed' }).waitFor();
         diagnostics.push({ scenario: 'reload during a library run', passed: true });
         const start = page.waitForResponse(response => response.url().endsWith(handle + 'Apply'));
@@ -293,7 +299,7 @@ export async function developmentContract(browser, diagnostics, onPage = () => {
         current = { RunId: 'library', State: 'Running', ItemsScanned: 9, WritesApplied: 2 };
         await feedback.filter({ hasText: 'Items checked: 9' }).waitFor();
         assert.match(await feedback.textContent(), /Items updated: 2/);
-        current = { RunId: 'library', State: 'Completed', Summary: { Outcome: 'Completed', WritesApplied: 4 } };
+        current = finished('library', { WritesApplied: 4 });
         await feedback.filter({ hasText: 'Completed' }).waitFor();
         assert.match(await feedback.textContent(), /Items updated: 4/);
         diagnostics.push({ scenario: 'library Apply progress and completion', passed: true });

@@ -57,7 +57,7 @@ public sealed partial class MetaTaggerRunnerTests
         Assert.Empty(host.UpdateAttempts);
         var controller = new MetaTaggerDashboardController(store, runner);
         var history = Assert.Single(await controller.GetRunsAsync(CancellationToken.None));
-        var detail = (await controller.GetRunAsync(history.RunId, CancellationToken.None)).Value;
+        var detail = (await controller.GetRunAsync(history.RunId, null, CancellationToken.None)).Value;
         Assert.Equal(expected, Assert.Single(Assert.Single(detail!.Items).SourceExplanations, s => s.Source == "audio-language").Status);
         if (scenario == "failure") { Assert.Equal(1, detail.Summary.Failures); }
     }
@@ -98,7 +98,7 @@ public sealed partial class MetaTaggerRunnerTests
         var runner = CreateRunner(host, store);
         var summary = await runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
         var controller = new MetaTaggerDashboardController(store, runner);
-        var run = (await controller.GetRunAsync(summary.RunId, CancellationToken.None)).Value!;
+        var run = (await controller.GetRunAsync(summary.RunId, null, CancellationToken.None)).Value!;
         Assert.Equal(1, summary.Failures);
         Assert.Equal(1, summary.WritesApplied);
         Assert.Equal(SourceExplanationStatus.LookupFailed, Assert.Single(run.Items.Single(i => i.ItemId == failed.Id.ToString("N")).SourceExplanations, s => s.Source == "audio-language").Status);
@@ -124,7 +124,7 @@ public sealed partial class MetaTaggerRunnerTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => runner.ApplyItemAsync(item.Id, CancellationToken.None));
         var controller = new MetaTaggerDashboardController(store, runner);
         var history = (await controller.GetRunsAsync(CancellationToken.None)).Single(r => r.Operation == "Apply");
-        var result = (await controller.GetRunAsync(history.RunId, CancellationToken.None)).Value!;
+        var result = (await controller.GetRunAsync(history.RunId, null, CancellationToken.None)).Value!;
         Assert.Equal(SourceExplanationStatus.LookupFailed, Assert.Single(Assert.Single(result.Items).SourceExplanations, s => s.Source == "audio-language").Status);
         Assert.Empty(host.UpdateAttempts);
         Assert.Equal(["manual:keep"], item.Tags);

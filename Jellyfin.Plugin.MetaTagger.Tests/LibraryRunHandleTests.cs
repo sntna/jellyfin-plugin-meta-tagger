@@ -59,6 +59,24 @@ public sealed partial class MetaTaggerRunnerTests
     }
 
     [Fact]
+    public async Task FinishedRunHandles_DescribeTheirScopeOutcomeAndNextStep()
+    {
+        Movie[] items = [new() { Id = Guid.NewGuid(), Genres = ["Drama"] }, new() { Id = Guid.NewGuid(), Genres = ["Comedy"] }];
+        var runner = CreateRunner(new InMemoryMetaTaggerHost(new PluginConfiguration { MaxItemsPerRun = 1 }, items));
+
+        var library = await WaitForRun(runner, runner.StartRun(RunRequest.DashboardApply).RunId);
+        var item = await WaitForRun(runner, runner.StartItemApply(items[1].Id).RunId);
+
+        Assert.Equal("Selected item types across all libraries", library.ScopeLabel);
+        Assert.Equal(["RunLimitContinue"], library.Guidance!);
+        Assert.Equal("Run limit reached", library.Summary!.OutcomeLabel);
+        Assert.Equal("warning", library.Summary.Tone);
+        Assert.Equal("One item", item.ScopeLabel);
+        Assert.Equal([], item.Guidance!);
+        Assert.Equal("Completed", item.Summary!.OutcomeLabel);
+    }
+
+    [Fact]
     public async Task PostScan_RegistersTheSameRunIdAsHistory()
     {
         var config = new PluginConfiguration { RunAfterLibraryScan = true, MinimumMinutesBetweenAutoRuns = 0 };
@@ -91,7 +109,7 @@ public sealed partial class MetaTaggerRunnerTests
         // Jellyfin 12 rethrows OperationCanceledException from a post-scan task and abandons the scan.
         Assert.Null(await Record.ExceptionAsync(() => scan.WaitAsync(AsyncTestTimeout)));
         Assert.Equal("Cancelled", controller.GetRunStatus(running.RunId).Value!.State);
-        Assert.Equal("Cancelled", (await controller.GetRunAsync(running.RunId, CancellationToken.None)).Value!.Outcome);
+        Assert.Equal("Cancelled", (await controller.GetRunAsync(running.RunId, null, CancellationToken.None)).Value!.Outcome);
     }
 
     [Fact]

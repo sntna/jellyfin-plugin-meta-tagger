@@ -157,13 +157,21 @@ public sealed partial class MetaTaggerRunner
         internal bool Started { get; set; }
         internal string? Error { get; set; }
 
-        internal MetaTaggerRunStatus Snapshot() => new()
+        internal MetaTaggerRunStatus Snapshot()
         {
-            RunId = Summary.RunId, ItemId = ItemId, Invocation = Request.Invocation,
-            State = Finished ? Summary.Outcome : Cancellation.IsCancellationRequested ? "Cancelling" : Started ? "Running" : "Queued",
-            PreviewOnly = Summary.PreviewOnly, ItemsScanned = Summary.ItemsScanned, WritesApplied = Summary.WritesApplied,
-            Summary = Finished ? Summary.CopyForHistory() : null, Error = Finished ? Error : null
-        };
+            var finished = Finished ? Summary.CopyForHistory() : null;
+            var scope = ItemId?.ToString("N") ?? MetaTaggerRunSummaryFormatter.LibraryScope;
+            return new()
+            {
+                RunId = Summary.RunId, ItemId = ItemId, Invocation = Request.Invocation,
+                State = Finished ? Summary.Outcome : Cancellation.IsCancellationRequested ? "Cancelling" : Started ? "Running" : "Queued",
+                PreviewOnly = Summary.PreviewOnly, ItemsScanned = Summary.ItemsScanned, WritesApplied = Summary.WritesApplied,
+                ScopeLabel = finished is null ? null : MetaTaggerRunSummaryFormatter.ScopeLabel(scope),
+                Guidance = finished is null ? null : MetaTaggerRunRules.Guidance(finished.PreviewOnly ? "Preview" : "Apply",
+                    Request.Invocation, scope, finished.Outcome, finished),
+                Summary = finished is null ? null : new MetaTaggerRunSummaryView(finished), Error = Finished ? Error : null
+            };
+        }
     }
 }
 
@@ -181,6 +189,8 @@ public sealed class MetaTaggerRunStatus
     public bool PreviewOnly { get; init; }
     public int ItemsScanned { get; init; }
     public int WritesApplied { get; init; }
-    public MetaTaggerRunSummary? Summary { get; init; }
+    public string? ScopeLabel { get; init; }
+    public string[]? Guidance { get; init; }
+    public MetaTaggerRunSummaryView? Summary { get; init; }
     public string? Error { get; init; }
 }

@@ -61,7 +61,8 @@ public sealed class PluginTests : IDisposable
 
         var markup = ReadSettingsPage(plugin);
 
-        Assert.Contains("previewProperty(result, 'status', 'Status')", markup, StringComparison.Ordinal);
+        Assert.Contains("review.Status === 'Unavailable'", markup, StringComparison.Ordinal);
+        Assert.Contains("review.Status === 'NoChanges'", markup, StringComparison.Ordinal);
         Assert.Contains("Preview details are unavailable", markup, StringComparison.Ordinal);
         Assert.Contains("No tag differences found in the items checked. No tags changed.", markup, StringComparison.Ordinal);
     }
