@@ -16,7 +16,7 @@ public sealed partial class MetaTaggerRunnerTests
         var store = new MetaTaggerStateStore(_directory) { BeforeIO = pause.WaitAsync };
         var clock = new ItemApprovalClock();
         var runner = CreateRunner(host, store, clock);
-        var occupyingRun = runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
+        var occupyingRun = runner.PreviewItemAsync(item.Id, CancellationToken.None);
         await pause.Entered.WaitAsync(AsyncTestTimeout);
         try
         {
@@ -24,7 +24,7 @@ public sealed partial class MetaTaggerRunnerTests
             Assert.Equal("Queued", queued.State);
             clock.UtcNow += TimeSpan.FromMinutes(2);
             pause.Release();
-            var completed = await WaitForItemRun(runner, queued.RunId);
+            var completed = await WaitForRun(runner, queued.RunId);
             Assert.Equal(1, completed.Summary!.WritesApplied);
             Assert.Equal("Completed", completed.State);
             Assert.Contains("meta:genre:drama", item.Tags);
@@ -40,18 +40,18 @@ public sealed partial class MetaTaggerRunnerTests
         var pause = new PauseIO();
         var store = new MetaTaggerStateStore(_directory) { BeforeIO = pause.WaitAsync };
         var runner = CreateRunner(host, store);
-        var occupyingRun = runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
+        var occupyingRun = runner.PreviewItemAsync(item.Id, CancellationToken.None);
         await pause.Entered.WaitAsync(AsyncTestTimeout);
         try
         {
             var queued = runner.StartItemApply(item.Id);
-            Assert.Throws<InvalidOperationException>(() => runner.StartItemApply(item.Id));
-            Assert.True(runner.CancelItemRun(queued.RunId));
-            var cancelled = await WaitForItemRun(runner, queued.RunId);
+            Assert.Throws<RunBusyException>(() => runner.StartItemApply(item.Id));
+            Assert.True(runner.CancelRun(queued.RunId));
+            var cancelled = await WaitForRun(runner, queued.RunId);
             Assert.Equal("Cancelled", cancelled.State);
             Assert.Equal(0, cancelled.Summary!.WritesApplied);
             Assert.Empty(host.UpdateAttempts);
-            Assert.False(runner.CancelItemRun(queued.RunId));
+            Assert.False(runner.CancelRun(queued.RunId));
         }
         finally { pause.Release(); await occupyingRun.WaitAsync(AsyncTestTimeout); }
     }
@@ -62,13 +62,13 @@ public sealed partial class MetaTaggerRunnerTests
         var item = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] };
         var runner = CreateRunner(new InMemoryMetaTaggerHost(new PluginConfiguration(), [item]));
         var first = runner.StartItemApply(item.Id);
-        var completed = await WaitForItemRun(runner, first.RunId);
+        var completed = await WaitForRun(runner, first.RunId);
         Assert.Equal("Completed", completed.State);
         Assert.Equal(1, completed.Summary!.WritesApplied);
         item.Genres = ["Comedy"];
         var second = runner.StartItemApply(item.Id);
-        Assert.False(runner.CancelItemRun(first.RunId));
-        Assert.Equal("Completed", (await WaitForItemRun(runner, second.RunId)).State);
+        Assert.False(runner.CancelRun(first.RunId));
+        Assert.Equal("Completed", (await WaitForRun(runner, second.RunId)).State);
         Assert.Contains("meta:genre:comedy", item.Tags);
     }
 
@@ -83,16 +83,16 @@ public sealed partial class MetaTaggerRunnerTests
         var runner = CreateRunner(host, store, clock);
         var controller = new MetaTaggerDashboardController(store, () => config, runner);
         var accepted = Assert.IsType<Microsoft.AspNetCore.Mvc.AcceptedResult>(controller.StartItemApply(item.Id).Result);
-        var run = Assert.IsType<MetaTaggerItemRun>(accepted.Value);
+        var run = Assert.IsType<MetaTaggerRunStatus>(accepted.Value);
         await clock.DelayEntered.Task.WaitAsync(AsyncTestTimeout);
-        Assert.Equal("Running", controller.GetItemRun(run.RunId).Value!.State);
-        Assert.IsType<Microsoft.AspNetCore.Mvc.AcceptedResult>(controller.CancelItemRun(run.RunId));
-        var stopped = await WaitForItemRun(runner, run.RunId);
+        Assert.Equal("Running", controller.GetRunStatus(run.RunId).Value!.State);
+        Assert.IsType<Microsoft.AspNetCore.Mvc.AcceptedResult>(controller.CancelRun(run.RunId));
+        var stopped = await WaitForRun(runner, run.RunId);
         Assert.Equal("Cancelled", stopped.State);
         Assert.Equal(1, stopped.Summary!.WritesApplied);
         Assert.Equal(["meta:genre:drama"], (await store.LoadAsync(CancellationToken.None)).Items[item.Id.ToString("N")].LastAppliedTags);
-        Assert.IsType<Microsoft.AspNetCore.Mvc.NotFoundResult>(controller.CancelItemRun(run.RunId));
-        Assert.IsType<Microsoft.AspNetCore.Mvc.NotFoundResult>(controller.GetItemRun(Guid.NewGuid()).Result);
+        Assert.IsType<Microsoft.AspNetCore.Mvc.NotFoundResult>(controller.CancelRun(run.RunId));
+        Assert.IsType<Microsoft.AspNetCore.Mvc.NotFoundResult>(controller.GetRunStatus(Guid.NewGuid()).Result);
     }
 
     [Fact]
@@ -105,10 +105,10 @@ public sealed partial class MetaTaggerRunnerTests
         {
             var run = runner.StartItemApply(item.Id);
             if (index == 0) { firstId = run.RunId; }
-            try { Assert.Equal(run.RunId, runner.GetCurrentItemRun()!.RunId); }
-            finally { await WaitForItemRun(runner, run.RunId); }
+            try { Assert.Equal(run.RunId, runner.GetCurrentRun()!.RunId); }
+            finally { await WaitForRun(runner, run.RunId); }
         }
-        Assert.Null(runner.GetItemRun(firstId));
+        Assert.Null(runner.GetRunStatus(firstId));
     }
 
     private sealed class CancellableItemClock : IMetaTaggerClock
@@ -122,12 +122,12 @@ public sealed partial class MetaTaggerRunnerTests
         }
     }
 
-    private static async Task<MetaTaggerItemRun> WaitForItemRun(MetaTaggerRunner runner, Guid id)
+    private static async Task<MetaTaggerRunStatus> WaitForRun(MetaTaggerRunner runner, Guid id)
     {
         using var timeout = new CancellationTokenSource(AsyncTestTimeout);
         while (true)
         {
-            var run = runner.GetItemRun(id)!;
+            var run = runner.GetRunStatus(id)!;
             if (run.Summary is not null) { return run; }
             await Task.Delay(10, timeout.Token);
         }

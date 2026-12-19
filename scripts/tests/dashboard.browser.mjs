@@ -159,6 +159,8 @@ export async function developmentContract(browser, diagnostics, onPage = () => {
     const markup = await readFile(new URL('../../Jellyfin.Plugin.MetaTagger/Configuration/configPage.html', import.meta.url), 'utf8');
     const client = await readFile(new URL('../dev-client.js', import.meta.url), 'utf8');
     let revision = 1;
+    let current = null;
+    const handle = '/MetaTagger/RunHandles/';
     const name = 'Generated development fixture with a long title ' + 'longlabel'.repeat(16);
     const boot = `<script>
         window.ApiClient = {
@@ -166,7 +168,10 @@ export async function developmentContract(browser, diagnostics, onPage = () => {
             getJSON(url) { return fetch(url).then(r => r.json()); },
             getPluginConfiguration() { return fetch('/configuration').then(r => r.json()); },
             updatePluginConfiguration() { return Promise.resolve({}); },
-            ajax(options) { return fetch(options.url, {method: options.type, body: options.data}).then(r => r.json()); }
+            ajax(options) { return fetch(options.url, {method: options.type, body: options.data}).then(r => {
+                if (!r.ok) throw r;
+                return r.json();
+            }); }
         };
         window.Dashboard = {showLoadingMsg(){}, hideLoadingMsg(){}, processPluginConfigurationUpdateResult(){}};
         if (!sessionStorage.getItem('browser-contract-started')) {
@@ -187,11 +192,23 @@ export async function developmentContract(browser, diagnostics, onPage = () => {
             response.end('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#444"/></svg>');
             return;
         }
+        if (request.method === 'POST' && path === handle + 'Apply') {
+            if (current && !current.Summary) response.statusCode = 409;
+            else current = { RunId: 'library', State: 'Queued' };
+        }
+        if (request.method === 'DELETE' && path === handle + 'scheduled') {
+            current = { RunId: 'scheduled', State: 'Cancelled', Summary: { Outcome: 'Cancelled' } };
+        }
         const fixtures = {
+            [handle + 'Current']: current,
+            [handle + 'Apply']: current,
+            [handle + 'library']: current,
+            [handle + 'scheduled']: current,
+            [handle + 'busy']: current,
             '/configuration': { GeneratedTagPrefix: 'meta', ManualTagPrefix: 'manual', TagSeparator: ':',
                 IsEnabled: true, EnableGenres: true, IncludeMovies: true, PreviewOnly: true,
                 ConfigurationRevision: 'development-revision', DefaultRunMode: 'Incremental', StaleTagMode: 'Keep' },
-            '/MetaTagger/Libraries': [], '/MetaTagger/Runs': [], '/MetaTagger/ItemRuns/Current': null,
+            '/MetaTagger/Libraries': [], '/MetaTagger/Runs': [],
             '/MetaTagger/GenerationStatus': { status: 'Ready', baselineStatus: 'Complete' },
             '/MetaTagger/Preview': { status: 'Ready', summary: {}, changes: [] },
             '/MetaTagger/Items': { totalCount: 1, items: [{ itemId: 'generated', name, itemType: 'Movie' }] },
@@ -238,6 +255,46 @@ export async function developmentContract(browser, diagnostics, onPage = () => {
         assert.equal(await page.locator('#ApplyCleanupButton').isDisabled(), true);
         assert.equal(await page.locator('#InspectorHeading').textContent(), 'Select an item');
         diagnostics.push({ scenario: 'development reload against actual markup', passed: true });
+        await page.locator('#TabActivity').click();
+        const feedback = page.locator('#TaskFeedback');
+        current = { RunId: 'busy', State: 'Running', ItemsScanned: 11 };
+        const conflict = page.waitForResponse(response => response.url().endsWith(handle + 'Apply'));
+        await page.locator('#RunApplyButton').click();
+        assert.equal((await conflict).status(), 409);
+        await feedback.filter({ hasText: 'Items checked: 11' }).waitFor();
+        assert.equal(await page.locator('#RunApplyButton').isDisabled(), true);
+        current = { RunId: 'busy', State: 'Completed', Summary: { Outcome: 'Completed' } };
+        await feedback.filter({ hasText: 'Completed' }).waitFor();
+        diagnostics.push({ scenario: 'busy start follows the conflicting run', passed: true });
+        current = { RunId: 'scheduled', Invocation: 'DefaultScheduled', State: 'Running', ItemsScanned: 8 };
+        await page.reload();
+        await ready(page);
+        await page.locator('#TabActivity').click();
+        await Promise.all([
+            page.waitForRequest(request => request.method() === 'DELETE' && request.url().endsWith(handle + 'scheduled')),
+            page.locator('#StopPreviewButton').click()
+        ]);
+        await feedback.filter({ hasText: 'Stopped' }).waitFor();
+        diagnostics.push({ scenario: 'stop scheduled run', passed: true });
+        current = { RunId: 'library', State: 'Running', ItemsScanned: 6 };
+        await page.reload();
+        await ready(page);
+        await page.locator('#TabActivity').click();
+        await feedback.filter({ hasText: 'Items checked: 6' }).waitFor();
+        assert.equal(await page.locator('#RunApplyButton').isDisabled(), true);
+        current = { RunId: 'library', State: 'Completed', Summary: { Outcome: 'Completed' } };
+        await feedback.filter({ hasText: 'Completed' }).waitFor();
+        diagnostics.push({ scenario: 'reload during a library run', passed: true });
+        const start = page.waitForResponse(response => response.url().endsWith(handle + 'Apply'));
+        await page.locator('#RunApplyButton').click();
+        assert.equal((await (await start).json()).RunId, 'library');
+        current = { RunId: 'library', State: 'Running', ItemsScanned: 9, WritesApplied: 2 };
+        await feedback.filter({ hasText: 'Items checked: 9' }).waitFor();
+        assert.match(await feedback.textContent(), /Items updated: 2/);
+        current = { RunId: 'library', State: 'Completed', Summary: { Outcome: 'Completed', WritesApplied: 4 } };
+        await feedback.filter({ hasText: 'Completed' }).waitFor();
+        assert.match(await feedback.textContent(), /Items updated: 4/);
+        diagnostics.push({ scenario: 'library Apply progress and completion', passed: true });
         // Stop the dev client's status polling before waiting for the server to drain.
         await context.close();
     } finally {

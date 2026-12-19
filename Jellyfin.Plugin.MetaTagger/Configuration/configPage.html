@@ -2914,131 +2914,89 @@
                     renderItems();
                     selectTab('Items', true);
                 });
-                var taskTimer;
-                var requestedTask = null;
-                var generationEpoch = 0;
-                function taskRequest(method, path) {
-                    return ApiClient.ajax({ type: method, url: ApiClient.getUrl(path) });
+                var handles = 'MetaTagger/RunHandles/';
+                var following = null;
+                var runTimer;
+
+                function runBusy() {
+                    return !!following || !!pendingRequests.runStart || !!pendingRequests.runRecovery;
                 }
-                function startGenerationTask(apply, useSavedDraft) {
-                    apply = apply === true;
-                    if (!(useSavedDraft ? active && settingsLoaded && !pendingRequests.settings : settingsReady()) || !field(savedConfiguration, 'isEnabled') || requestedTask || pendingRequests.taskStart || pendingRequests.taskLaunch) { return; }
-                    var requestRevision = revision;
-                    var requestEpoch = ++generationEpoch;
-                    delete pendingRequests.taskResult;
+                function runFeedback(run) { return field(run, 'itemId') ? 'ItemRunFeedback' : 'TaskFeedback'; }
+                function followRun(run) {
+                    var summary = field(run, 'summary');
+                    var itemId = field(run, 'itemId');
+                    var feedback = document.querySelector('#' + runFeedback(run));
+                    var state = field(run, 'state');
+                    var id = field(run, 'runId');
+                    if (summary) {
+                        following = null;
+                        delete pendingRequests.runStop;
+                        if (itemId) { displayItemRun(run); }
+                        else {
+                            var preview = field(summary, 'previewOnly');
+                            var result = { operation: preview ? 'Preview' : 'Apply', invocation: field(run, 'invocation'),
+                                scope: 'Configured item types across all libraries', outcome: field(summary, 'outcome'), summary: summary };
+                            feedback.textContent = displayOutcome(result.outcome) + '. ' + describeRun(result) +
+                                (hasUnsavedChanges ? ' Your later edits remain unsaved.' : '');
+                            setFeedbackTone('TaskFeedback', summaryTone(summary));
+                            if (!preview) { pendingFeedOpen = id; }
+                            if (preview && settingsReady()) { loadLatestPreview(id); }
+                        }
+                        loadRuns();
+                        return;
+                    }
+                    following = run;
+                    if (itemId) { displayItemRun(run); }
+                    else {
+                        var action = field(run, 'previewOnly') ? 'Checking changes' : 'Applying tags';
+                        feedback.textContent = (state === 'Cancelling' ? 'Stopping run' : state === 'Queued' ? 'Waiting to start' : action) +
+                            '. Items checked: ' + (field(run, 'itemsScanned') || 0) + ' · Items updated: ' + (field(run, 'writesApplied') || 0);
+                        setFeedbackTone('TaskFeedback', 'neutral');
+                    }
+                    runTimer = setTimeout(pollRun, 1000);
+                }
+                function pollRun() {
+                    if (!active || !following) { return; }
+                    var path = handles + encodeURIComponent(field(following, 'runId'));
+                    runRequest('runPoll', function () { return ApiClient.getJSON(ApiClient.getUrl(path)); }, followRun, function (error) {
+                        if (error && error.status === 404) {
+                            var feedbackId = runFeedback(following);
+                            following = null;
+                            delete pendingRequests.runStop;
+                            recoverRun(feedbackId);
+                            return;
+                        }
+                        document.querySelector('#' + runFeedback(following)).textContent = 'Run status unavailable. Retrying…';
+                        runTimer = setTimeout(pollRun, 1000);
+                    });
+                }
+                function startRun(path, feedbackId) {
+                    delete pendingRequests.runs;
                     delete pendingRequests.preview;
-                    document.querySelector('#TaskFeedback').textContent = (apply ? 'Starting Apply' : 'Starting check') + ' for the configured item types across all libraries…';
-                    runRequest('taskStart', function () {
-                        return ApiClient.getPluginConfiguration(MetaTaggerConfig.pluginUniqueId).then(function (config) {
-                            return ApiClient.getJSON(ApiClient.getUrl('ScheduledTasks')).then(function (tasks) {
-                                return { configuration: config, tasks: tasks };
-                            });
+                    runRequest('runStart', function () {
+                        return postJson(handles + path, {}).catch(function (error) {
+                            if (error && error.status === 409 && error.json) { return error.json(); }
+                            throw error;
                         });
-                    }, function (result) {
-                        var task = result.tasks.filter(function (entry) { return field(entry, 'key') === (apply ? 'MetaTaggerApplyTags' : 'MetaTaggerPreviewTags'); })[0];
-                        if (!task) { setFeedbackTone('TaskFeedback', 'error'); document.querySelector('#TaskFeedback').textContent = 'The Preview task is unavailable. Check Scheduled Tasks.'; return; }
-                        requestedTask = { id: field(task, 'id'), apply: apply, revision: requestRevision, epoch: requestEpoch,
-                            configurationRevision: field(result.configuration, 'configurationRevision'),
-                            previousEnd: field(field(task, 'lastExecutionResult'), 'endTimeUtc') };
-                        if (field(task, 'state') !== 'Idle') {
-                            document.querySelector('#TaskFeedback').textContent = (apply ? 'Apply' : 'Check') + ' is already running.';
-                            pollGenerationTask();
-                            return;
+                    }, function (run) {
+                        if (feedbackId !== runFeedback(run)) {
+                            document.querySelector('#' + feedbackId).textContent = field(run, 'itemId')
+                                ? 'An item run is active. Follow it in Items.' : 'A library run is active. Follow it in Activity.';
                         }
-                        runRequest('taskLaunch', function () { return taskRequest('POST', 'ScheduledTasks/Running/' + requestedTask.id); }, function () {
-                            document.querySelector('#TaskFeedback').textContent = (apply ? 'Apply' : 'Check') + ' requested. Waiting for Jellyfin…';
-                            taskTimer = setTimeout(pollGenerationTask, 1000);
-                        }, function () {
-                            requestedTask.launchUncertain = true;
-                            requestedTask.idlePolls = 0;
-                            document.querySelector('#TaskFeedback').textContent = 'Start response unavailable. Checking Jellyfin for this run…';
-                            pollGenerationTask();
-                        });
-                    }, function () { document.querySelector('#TaskFeedback').textContent = 'Scheduled Tasks could not be loaded. Select Check changes first to try again.'; });
-                }
-                function pollGenerationTask() {
-                    if (!active || !requestedTask) { return; }
-                    var request = requestedTask;
-                    runRequest('taskPoll', function () { return ApiClient.getJSON(ApiClient.getUrl('ScheduledTasks/' + request.id)); }, function (task) {
-                        var state = field(task, 'state');
-                        var completed = field(task, 'lastExecutionResult');
-                        var end = field(completed, 'endTimeUtc');
-                        if (state !== 'Idle' || !end || end === request.previousEnd) {
-                            if (request.launchUncertain && state === 'Idle' && ++request.idlePolls >= 3) {
-                                requestedTask = null;
-                                delete pendingRequests.taskStop;
-                                setFeedbackTone('TaskFeedback', 'warning');
-                                document.querySelector('#TaskFeedback').textContent = 'Start could not be confirmed. Jellyfin reports no new run. Check Earlier activity before retrying.';
-                                return;
-                            }
-                            if (state !== 'Idle') { request.launchUncertain = false; }
-                            document.querySelector('#TaskFeedback').textContent = ({ Running: request.apply ? 'Applying tags' : 'Checking changes', Cancelling: 'Stopping run', Idle: 'Waiting for run to start' }[state] || 'Waiting for run status') + (field(task, 'currentProgressPercentage') != null ? ' · ' + Math.round(field(task, 'currentProgressPercentage')) + '%' : '');
-                            taskTimer = setTimeout(pollGenerationTask, 1000);
-                            return;
-                        }
-                        requestedTask = null;
-                        delete pendingRequests.taskStop;
-                        document.querySelector('#TaskFeedback').textContent = (field(completed, 'status') === 'Cancelled' ? (request.apply ? 'Apply stopped. Some tags may have changed' : 'Check stopped. Results may be incomplete. No tags changed') : displayOutcome(field(completed, 'status'))) + '. Loading run results…';
-                        if (request.apply) {
-                            runRequest('taskResult', function () { return ApiClient.getJSON(ApiClient.getUrl('MetaTagger/Runs')); }, function (runs) {
-                                if (request.epoch !== generationEpoch) { return; }
-                                var run = runs.find(function (entry) {
-                                    var started = Date.parse(field(entry, 'startedUtc'));
-                                    return field(entry, 'invocation') === 'MetaTaggerApplyTags' && field(entry, 'configurationRevision') === request.configurationRevision
-                                        && started >= Date.parse(field(completed, 'startTimeUtc')) && started <= Date.parse(end);
-                                });
-                                if (run) {
-                                    document.querySelector('#TaskFeedback').textContent = displayOutcome(field(run, 'outcome')) + '. ' + describeRun(run) +
-                                        (hasUnsavedChanges ? ' Your later edits remain unsaved.' : '');
-                                    setFeedbackTone('TaskFeedback', summaryTone(field(run, 'summary') || {}));
-                                    if (field(run, 'runId')) {
-                                        pendingFeedOpen = field(run, 'runId');
-                                        showRunHistory(runs);
-                                    }
-                                } else {
-                                    document.querySelector('#TaskFeedback').textContent = 'Apply finished, but its saved writes could not be confirmed. Some tags may have changed. Check Earlier activity and the affected items before retrying.';
-                                    setFeedbackTone('TaskFeedback', 'warning');
-                                }
-                                loadRuns();
-                            }, function () {
-                                if (request.epoch !== generationEpoch) { return; }
-                                document.querySelector('#TaskFeedback').textContent = 'Apply results could not be confirmed. Some tags may have changed. Check Earlier activity before retrying.';
-                            });
-                            return;
-                        }
-                        if (request.revision !== revision || !settingsReady()) {
-                            setFeedbackTone('TaskFeedback', 'warning');
-                            document.querySelector('#TaskFeedback').textContent = 'Run finished using saved settings. Your later edits remain unsaved. See Earlier activity for results.';
-                            return;
-                        }
-                        runRequest('preview', function () { return ApiClient.getJSON(ApiClient.getUrl('MetaTagger/Preview')); }, function (result) {
-                            var summary = field(result, 'summary') || {};
-                            var started = Date.parse(field(summary, 'lastRunUtc'));
-                            var matches = field(summary, 'invocation') === (request.apply ? 'MetaTaggerApplyTags' : 'MetaTaggerPreviewTags') && field(summary, 'previewOnly') === !request.apply && field(summary, 'configurationRevision') === request.configurationRevision
-                                && started >= Date.parse(field(completed, 'startTimeUtc')) && started <= Date.parse(end);
-                            document.querySelector('#TaskFeedback').textContent = (field(completed, 'status') === 'Cancelled' ? (request.apply ? 'Apply stopped. Some tags may have changed' : 'Check stopped. Results may be incomplete. No tags changed') : displayOutcome(field(completed, 'status'))) + (matches
-                                ? '. Items updated: ' + (field(summary, 'writesApplied') || 0) + '. ' + (field(summary, 'failures') || 0) + ' item failures. ' + (field(summary, 'budgetLimitReached') ? 'Run limit reached; items remain.' : '')
-                                : '. Matching preview details are unavailable. See Earlier activity or start a new preview.');
-                            setFeedbackTone('TaskFeedback', matches ? summaryTone(summary) : 'warning');
-                            if (matches && !request.apply) { latestPreviewResult = result; latestPreviewFailed = false; renderReview(); }
-                            loadRuns();
-                        }, function () { document.querySelector('#TaskFeedback').textContent = 'Run finished. Results could not be loaded; check Earlier activity.'; });
+                        followRun(run);
                     }, function () {
-                        document.querySelector('#TaskFeedback').textContent = 'Task status unavailable. Retrying…';
-                        taskTimer = setTimeout(pollGenerationTask, 3000);
-                    });
+                        document.querySelector('#' + feedbackId).textContent = 'Checking for an existing run…';
+                        recoverRun(feedbackId);
+                    }, feedbackId);
                 }
-                document.querySelector('#RunPreviewButton').addEventListener('click', function () { startGenerationTask(false); });
-                document.querySelector('#CheckAgainButton').addEventListener('click', function () { startGenerationTask(false); });
-                document.querySelector('#RunApplyButton').addEventListener('click', function () { startGenerationTask(true); });
-                document.querySelector('#StopPreviewButton').addEventListener('click', function () {
-                    if (!requestedTask || pendingRequests.taskStop) { return; }
-                    var id = requestedTask.id;
-                    document.querySelector('#TaskFeedback').textContent = 'Stop requested. Waiting for Jellyfin to finish stopping…';
-                    runRequest('taskStop', function () { return taskRequest('DELETE', 'ScheduledTasks/Running/' + id); }, function () {}, function () {
-                        document.querySelector('#TaskFeedback').textContent = 'Stop request failed. Check Scheduled Tasks.';
-                    });
-                });
+                function startLibraryRun(apply, useSavedDraft) {
+                    if (!(useSavedDraft ? active && settingsLoaded && !pendingRequests.settings : settingsReady()) || !field(savedConfiguration, 'isEnabled') || runBusy()) { return; }
+                    document.querySelector('#TaskFeedback').textContent = (apply ? 'Starting Apply' : 'Starting check') + ' for the configured item types across all libraries…';
+                    startRun(apply ? 'Apply' : 'Preview', 'TaskFeedback');
+                }
+                document.querySelector('#RunPreviewButton').addEventListener('click', function () { startLibraryRun(false); });
+                document.querySelector('#CheckAgainButton').addEventListener('click', function () { startLibraryRun(false); });
+                document.querySelector('#RunApplyButton').addEventListener('click', function () { startLibraryRun(true); });
                 var itemStatus = null;
                 var hasItemChanges = null;
                 var selectionRevision = 0;
@@ -3150,23 +3108,17 @@
                     if (reviewed) { hasItemChanges = !!((field(result, 'addedTags') || []).length || (field(result, 'removedTags') || []).length || (field(result, 'previewRemovedTags') || []).length); if (field(result, 'configurationRevision')) { savedConfigurationRevision = field(result, 'configurationRevision'); } }
                 }
                 function previewItem() {
-                    if (!settingsReady() || !selectedItem || pendingRequests.itemPreview || itemRunBusy() || pendingRequests.itemStart) { return; }
+                    if (!settingsReady() || !selectedItem || pendingRequests.itemPreview || runBusy()) { return; }
                     invalidateItem('Checking this item with saved settings…');
                     var id = field(selectedItem, 'itemId');
-                    runRequest('itemPreview', function () { return cleanupPost('MetaTagger/Items/' + encodeURIComponent(id) + '/Preview', {}); }, function (result) {
+                    runRequest('itemPreview', function () { return postJson('MetaTagger/Items/' + encodeURIComponent(id) + '/Preview', {}); }, function (result) {
                         renderInspection(result, true);
                     }, function () { invalidateItem('Could not preview this item. Select Check changes first to try again.'); });
                 }
                 document.querySelector('#PreviewItemButton').addEventListener('click', previewItem);
-                var itemRun = null;
-                var itemRunTimer;
-                function itemRunBusy() { return itemRun && !field(itemRun, 'summary'); }
                 function displayItemRun(run) {
-                    if (field(itemRun, 'runId') !== field(run, 'runId') || field(run, 'summary')) { delete pendingRequests.itemStop; }
-                    itemRun = run;
                     var summary = field(run, 'summary');
                     var feedback = document.querySelector('#ItemRunFeedback');
-                    if (!run) { feedback.textContent = ''; return; }
                     var target = 'Item ' + field(run, 'itemId') + '. ';
                     if (!summary) {
                         feedback.textContent = target + ({ Queued: 'Waiting for another run. You can stop this request.', Running: 'Applying current tags…', Cancelling: 'Stopping item run…' }[field(run, 'state')] || 'Waiting for item run status…');
@@ -3179,49 +3131,40 @@
                         (field(summary, 'outcome') === 'Uncertain' ? ' Some writes or tag records could not be confirmed. Inspect the item before retrying.' : '');
                     setFeedbackTone('ItemRunFeedback', summaryTone(summary));
                 }
-                function pollItemRun() {
-                    if (!active || !itemRunBusy()) { return; }
-                    var id = field(itemRun, 'runId');
-                    runRequest('itemPoll', function () { return ApiClient.getJSON(ApiClient.getUrl('MetaTagger/ItemRuns/' + encodeURIComponent(id))); }, function (run) {
-                        if (field(itemRun, 'runId') !== id) { return; }
-                        displayItemRun(run);
-                        if (itemRunBusy()) { itemRunTimer = setTimeout(pollItemRun, 500); }
-                        else { loadRuns(); }
-                    }, function () {
-                        document.querySelector('#ItemRunFeedback').textContent = 'Item run status could not be confirmed. Retrying; do not start another Apply.';
-                        itemRunTimer = setTimeout(pollItemRun, 2000);
-                    });
-                }
                 document.querySelector('#ApplyItemButton').addEventListener('click', function () {
-                    if (!settingsReady() || !selectedItem || itemRunBusy() || pendingRequests.itemStart || pendingRequests.itemRecovery) { return; }
+                    if (!settingsReady() || !selectedItem || runBusy()) { return; }
                     var id = field(selectedItem, 'itemId');
                     delete pendingRequests.itemPreview;
                     invalidateItem();
                     document.querySelector('#ItemRunFeedback').textContent = 'Requesting Apply for this item…';
-                    runRequest('itemStart', function () { return cleanupPost('MetaTagger/Items/' + encodeURIComponent(id) + '/ApplyRuns', {}); }, function (run) {
-                        displayItemRun(run);
-                        itemRunTimer = setTimeout(pollItemRun, 500);
-                    }, function () {
-                        document.querySelector('#ItemRunFeedback').textContent = 'The request could not be confirmed. Checking the current item run before retrying…';
-                        recoverItemRun(true);
-                    });
+                    startRun('Items/' + encodeURIComponent(id) + '/Apply', 'ItemRunFeedback');
                 });
-                function recoverItemRun(unconfirmed) {
-                    runRequest('itemRecovery', function () { return ApiClient.getJSON(ApiClient.getUrl('MetaTagger/ItemRuns/Current')); }, function (run) {
-                        displayItemRun(run);
-                        if (!run && unconfirmed) { document.querySelector('#ItemRunFeedback').textContent = 'No current item run was found. You can retry Apply.'; }
-                        if (itemRunBusy()) { itemRunTimer = setTimeout(pollItemRun, 500); }
-                    }, function () { document.querySelector('#ItemRunFeedback').textContent = 'The current item run is unavailable. Reload the page or check Earlier activity before retrying.'; });
-                }
-                document.querySelector('#StopItemButton').addEventListener('click', function () {
-                    if (!itemRunBusy() || pendingRequests.itemStop) { return; }
-                    var id = field(itemRun, 'runId');
-                    runRequest('itemStop', function () { return taskRequest('DELETE', 'MetaTagger/ItemRuns/' + encodeURIComponent(id)); }, function () {
-                        if (field(itemRun, 'runId') === id && itemRunBusy()) {
-                            document.querySelector('#ItemRunFeedback').textContent = 'Stop requested. Waiting for the item run to finish…';
+                function recoverRun(feedbackId) {
+                    return runRequest('runRecovery', function () { return ApiClient.getJSON(ApiClient.getUrl(handles + 'Current')); }, function (run) {
+                        if (run && !field(run, 'summary')) { followRun(run); }
+                        else if (!feedbackId && field(run, 'itemId')) { displayItemRun(run); }
+                        else if (feedbackId) {
+                            document.querySelector('#' + feedbackId).textContent = 'No active run was found. Check Earlier activity before you retry Apply.';
                         }
-                    }, function () { document.querySelector('#ItemRunFeedback').textContent = 'Stop could not be confirmed. Check the run status and retry if it is still active.'; });
-                });
+                    }, function () {
+                        document.querySelector('#' + (feedbackId || 'TaskFeedback')).textContent = 'Current run unavailable. Reload to check again.';
+                    });
+                }
+                function stopRun() {
+                    if (!following || pendingRequests.runStop) { return; }
+                    var id = field(following, 'runId');
+                    var feedbackId = runFeedback(following);
+                    var feedback = document.querySelector('#' + feedbackId);
+                    runRequest('runStop', function () {
+                        return ApiClient.ajax({ type: 'DELETE', url: ApiClient.getUrl(handles + encodeURIComponent(id)) });
+                    }, function () {
+                        feedback.textContent = 'Stop requested. Waiting for the run to finish…';
+                    }, function () {
+                        feedback.textContent = 'Stop could not be confirmed. Check the run status and retry if it is still active.';
+                    }, feedbackId);
+                }
+                document.querySelector('#StopPreviewButton').addEventListener('click', stopRun);
+                document.querySelector('#StopItemButton').addEventListener('click', stopRun);
                 document.querySelector('#ClearItemButton').addEventListener('click', function () {
                     if (!selectedItem) { return; }
                     document.querySelector('#CleanupScope').value = 'item';
@@ -3396,7 +3339,7 @@
                 function loadRunDetails(id, focus) {
                     var state = feedState[id];
                     var channel = 'runDetail:' + id;
-                    if (!state || state.status === 'ready' || pendingRequests[channel]) { return; }
+                    if (runBusy() || !state || state.status === 'ready' || pendingRequests[channel]) { return; }
                     state.status = 'loading';
                     state.run = null;
                     runRequest(channel, function () { return ApiClient.getJSON(ApiClient.getUrl('MetaTagger/Runs/' + id)); }, function (run) {
@@ -3524,7 +3467,7 @@
                     resumeFeedReads();
                 }
                 function loadRuns() {
-                    if (!active || !settingsLoaded) { return; }
+                    if (!active || !settingsLoaded || runBusy()) { return; }
                     historyStatus = 'loading';
                     setFeedbackTone('RunsFeedback', 'neutral');
                     document.querySelector('#RunsFeedback').textContent = 'Loading earlier activity…';
@@ -3817,7 +3760,7 @@
                     var feedback = document.querySelector('#ExampleFeedback');
                     feedback.textContent = 'Calculating tags…';
                     runRequest('example', function () {
-                        return cleanupPost('MetaTagger/Example', { itemId: id, configuration: draft });
+                        return postJson('MetaTagger/Example', { itemId: id, configuration: draft });
                     }, function (result) {
                         var container = document.querySelector('#ExampleTags');
                         container.replaceChildren();
@@ -3917,22 +3860,23 @@
                         : !settingsLoaded ? 'Load settings before choosing a tagging task.'
                         : !field(savedConfiguration, 'isEnabled') ? 'Turn on tagging and save settings before running the Apply task.'
                         : '';
-                    document.querySelector('#PreviewItemButton').disabled = !settingsReady() || !selectedItem || !!pendingRequests.itemPreview || itemRunBusy() || !!pendingRequests.itemStart;
+                    document.querySelector('#PreviewItemButton').disabled = !settingsReady() || !selectedItem || !!pendingRequests.itemPreview || runBusy();
                     document.querySelector('#ItemApplyHelp').hidden = !hasItemChanges;
-                    document.querySelector('#ApplyItemButton').disabled = ['InvalidSettings', 'Protected', 'Unavailable', 'Disabled', 'OutOfScope', 'InstallationUnavailable'].includes(itemStatus) || !settingsReady() || !selectedItem || itemRunBusy() || !!pendingRequests.itemStart || !!pendingRequests.itemRecovery;
-                    document.querySelector('#StopItemButton').disabled = !itemRunBusy() || !!pendingRequests.itemStop;
+                    document.querySelector('#ApplyItemButton').disabled = ['InvalidSettings', 'Protected', 'Unavailable', 'Disabled', 'OutOfScope', 'InstallationUnavailable'].includes(itemStatus) || !settingsReady() || !selectedItem || runBusy();
+                    document.querySelector('#StopItemButton').disabled = !field(following, 'itemId') || !!pendingRequests.runStop;
                     document.querySelector('#ClearItemButton').disabled = !selectedItem;
-                    document.querySelector('#RunPreviewButton').disabled = !settingsReady() || !field(savedConfiguration, 'isEnabled') || !!requestedTask || !!pendingRequests.taskStart || !!pendingRequests.taskLaunch;
+                    document.querySelector('#RunPreviewButton').disabled = !settingsReady() || !field(savedConfiguration, 'isEnabled') || runBusy();
                     document.querySelector('#RunApplyButton').disabled = document.querySelector('#RunPreviewButton').disabled;
                     document.querySelector('#CheckAgainButton').disabled = document.querySelector('#RunPreviewButton').disabled;
-                    document.querySelector('#OutdatedCheckNotice').hidden = !checkOutdated || !!requestedTask;
+                    document.querySelector('#OutdatedCheckNotice').hidden = !checkOutdated || !!following;
                     document.querySelector('#UnsavedEditsNotice').hidden = !hasUnsavedChanges;
                     document.querySelector('#SaveBar').hidden = !hasUnsavedChanges;
                     document.querySelector('#SettingsFeedback').setAttribute('data-unsaved', String(hasUnsavedChanges));
                     document.querySelector('#TurnTaggingOffButton').disabled = !active || !settingsLoaded;
-                    document.querySelector('#StopPreviewButton').disabled = !requestedTask || !!pendingRequests.taskStop;
+                    document.querySelector('#StopPreviewButton').disabled = !following || !!field(following, 'itemId') || !!pendingRequests.runStop;
                     setSavePending(!active || !settingsLoaded || !!pendingRequests.settings);
-                    var libraryBusy = !!requestedTask || !!pendingRequests.taskStart || !!pendingRequests.taskLaunch;
+                    var libraryBusy = runBusy();
+                    document.querySelector('#RefreshRunsButton').disabled = libraryBusy;
                     document.querySelector('#SaveApplyButton').disabled = document.querySelector('#SaveApplyButton').disabled || libraryBusy;
                     document.querySelector('#SaveApplyFeedback').textContent = libraryBusy ? 'Wait for the current library run before using Save & apply tags now.' : '';
                     MetaTaggerConfig.fields.concat(['EarlierInstallationChoice']).forEach(function (field) {
@@ -3952,7 +3896,7 @@
                 // Invalidation owns pending responses as well as displayed results.
                 // Rejections from obsolete requests must not replace current feedback.
                 function runRequest(channel, request, accept, reject, feedbackOverride) {
-                    var feedbackId = feedbackOverride || { itemStart: 'ItemRunFeedback', itemPoll: 'ItemRunFeedback', itemStop: 'ItemRunFeedback', itemRecovery: 'ItemRunFeedback', taskResult: 'TaskFeedback', taskStart: 'TaskFeedback', taskLaunch: 'TaskFeedback', taskPoll: 'TaskFeedback', taskStop: 'TaskFeedback',
+                    var feedbackId = feedbackOverride || {
                         itemPreview: 'InspectorFeedback', cleanup: 'CleanupFeedback', apply: 'CleanupFeedback',
                         search: 'CleanupSearchFeedback', cleanupSearch: 'CleanupSearchFeedback', example: 'ExampleFeedback', exampleSearch: 'ExampleSearchFeedback',
                         items: 'ItemBrowserFeedback', libraries: 'ItemBrowserFeedback', preview: 'PreviewFeedback', settings: 'SettingsFeedback',
@@ -3962,7 +3906,7 @@
                         return active && pendingRequests[channel] === pending && pending.sessionEpoch === sessionEpoch
                             && (!['example', 'exampleSearch'].includes(channel) || exampleIsVisible())
                             && (!['cleanup', 'apply'].includes(channel) || selectedView === 'Maintenance')
-                            && (channel.indexOf('runDetail:') === 0 || ['taskStart', 'taskLaunch', 'taskPoll', 'taskStop', 'taskResult', 'itemStart', 'itemPoll', 'itemStop', 'itemRecovery'].includes(channel) || pending.revision === revision)
+                            && (channel.indexOf('runDetail:') === 0 || ['runStart', 'runPoll', 'runStop', 'runRecovery'].includes(channel) || pending.revision === revision)
                             && (channel !== 'itemPreview' || pending.selectionRevision === selectionRevision)
                             && ((channel !== 'cleanup' && channel !== 'apply') || pending.cleanupRevision === cleanupRevision);
                     }
@@ -4011,6 +3955,16 @@
                     document.querySelector('#ReviewAllItemsButton').hidden = true;
                 }
 
+                function updateActivitySettingsFeedback() {
+                    // Only library progress shares Activity's status with settings.
+                    if (following && !field(following, 'itemId')) { return; }
+                    setFeedbackTone('TaskFeedback', hasUnsavedChanges ? 'warning' : 'neutral');
+                    document.querySelector('#TaskFeedback').textContent = hasUnsavedChanges
+                        ? 'Save settings before running a preview.'
+                        : field(savedConfiguration, 'isEnabled') ? 'Ready to preview with saved settings.'
+                        : 'Tagging is off. Turn it on in Settings and save to run a preview.';
+                }
+
                 function markSettingsChanged(event) {
                     // The form also holds removal controls and the example search. Only settings are drafts.
                     if (event && event.target && !isSettingsControl(event.target.id)) { return; }
@@ -4019,15 +3973,12 @@
                     hasUnsavedChanges = true;
                     setSettingsFeedback(unsavedMessage, false);
                     setFeedbackTone('SettingsFeedback', 'warning');
-                    if (!requestedTask) {
-                        document.querySelector('#TaskFeedback').textContent = 'Save settings before running a preview.';
-                        setFeedbackTone('TaskFeedback', 'warning');
-                    }
+                    updateActivitySettingsFeedback();
                     markPreviewOutOfDate();
                     renderRecordedStatus();
                 }
 
-                function loadLatestPreview() {
+                function loadLatestPreview(runId) {
                     if (!settingsReady()) { return; }
                     var feedback = document.querySelector('#PreviewFeedback');
                     var changesContainer = document.querySelector('#PreviewChanges');
@@ -4041,6 +3992,10 @@
                     return runRequest('preview', function () {
                         return ApiClient.getJSON(ApiClient.getUrl('MetaTagger/Preview'));
                     }, function (result) {
+                        if (runId && field(field(result, 'summary'), 'runId') !== runId) {
+                            feedback.textContent = 'Matching preview details are unavailable. See Earlier activity.';
+                            return;
+                        }
                         latestPreviewResult = result;
                         latestPreviewFailed = false;
                         renderReview();
@@ -4083,7 +4038,7 @@
                     return text;
                 }
 
-                function cleanupPost(path, body) {
+                function postJson(path, body) {
                     return ApiClient.ajax({
                         type: 'POST',
                         url: ApiClient.getUrl(path),
@@ -4139,7 +4094,7 @@
                     }
                     invalidateCleanup('Finding plugin tags to remove…');
                     runRequest('cleanup', function () {
-                        return cleanupPost('MetaTagger/Cleanup/Preview', { itemId: itemId });
+                        return postJson('MetaTagger/Cleanup/Preview', { itemId: itemId });
                     }, function (result) {
                         var summary = previewProperty(result, 'summary', 'Summary');
                         setFeedbackTone('CleanupFeedback', summaryTone(summary));
@@ -4186,7 +4141,7 @@
                     var feedback = document.querySelector('#CleanupFeedback');
                     invalidateCleanup('Removing previewed tags…');
                     runRequest('apply', function () {
-                        return cleanupPost('MetaTagger/Cleanup/Apply', { token: token });
+                        return postJson('MetaTagger/Cleanup/Apply', { token: token });
                     }, function (summary) {
                         setFeedbackTone('CleanupFeedback', summaryTone(summary));
                         if (previewProperty(summary, 'outcome', 'Outcome') === 'Run in progress') {
@@ -4236,7 +4191,9 @@
                         discardRunDetails();
                         selectTab('Activity');
                         renderFeed();
-                        recoverItemRun();
+                        document.querySelector('#ItemRunFeedback').textContent = '';
+                        var recovery = recoverRun();
+                        var loadEpoch = sessionEpoch;
                         loadInstallationStatus();
                         settingsLoaded = false;
                         document.querySelector('#PageLoadError').hidden = true;
@@ -4269,9 +4226,11 @@
                             renderSavedConfiguration(config);
                             savedConfigurationRevision = field(config, 'configurationRevision');
                             loadLibraries();
-                            loadRuns();
+                            recovery.then(function () {
+                                if (loadEpoch === sessionEpoch && !runBusy()) { loadRuns(); }
+                            });
                             setSettingsFeedback('Settings loaded.', false);
-                            document.querySelector('#TaskFeedback').textContent = field(config, 'isEnabled') ? 'Ready to preview with saved settings.' : 'Tagging is off. Turn it on in Settings and save to run a preview.';
+                            updateActivitySettingsFeedback();
                         }, function () {
                             document.querySelector('#PageLoadError').hidden = false;
                             document.querySelector('#TaskFeedback').textContent = 'Settings unavailable. Reload the page to enable previews.';
@@ -4294,9 +4253,12 @@
                     clearTimeout(exampleSearchTimer);
                     clearTimeout(searchTimer);
                     searchTimer = null;
-                    clearTimeout(taskTimer);
-                    clearTimeout(itemRunTimer);
-                    requestedTask = null;
+                    clearTimeout(runTimer);
+                    following = null;
+                    delete pendingRequests.runStart;
+                    delete pendingRequests.runStop;
+                    delete pendingRequests.runPoll;
+                    delete pendingRequests.runRecovery;
                     revision++;
                     cleanupRevision++;
                     cleanupToken = null;
@@ -4310,7 +4272,7 @@
                 });
 
                 function saveSettings(andApply) {
-                        if (andApply && (requestedTask || pendingRequests.taskStart || pendingRequests.taskLaunch)) { return; }
+                        if (andApply && runBusy()) { return; }
                         if (!active || !settingsLoaded || pendingRequests.settings) { return; }
                         if (!document.querySelector('#MetaTaggerConfigForm').reportValidity()) { return; }
                         // Capture what this save means before any asynchronous read.
@@ -4361,7 +4323,7 @@
                             hasUnsavedChanges = false;
                             savedConfigurationRevision = null;
                             setSettingsFeedback(field(draft, 'isEnabled') ? 'Settings saved. Select Check changes first to check for tag differences.' : 'Settings saved. Tagging is off. Maintenance is still available.', false);
-                            if (!requestedTask) { setFeedbackTone('TaskFeedback', 'neutral'); document.querySelector('#TaskFeedback').textContent = field(draft, 'isEnabled') ? 'Ready to preview with saved settings.' : 'Tagging is off. Turn it on in Settings and save to run a preview.'; }
+                            updateActivitySettingsFeedback();
                             markPreviewOutOfDate(true);
                             runRequest('configurationRevision', function () {
                                 return ApiClient.getJSON(ApiClient.getUrl('MetaTagger/ConfigurationRevision'));
@@ -4376,7 +4338,7 @@
                         settingsWrite.then(function () {
                             if (andApply && savedSuccessfully && active && sessionEpoch === saveSessionEpoch) {
                                 selectTab('Activity');
-                                startGenerationTask(true, true);
+                                startLibraryRun(true, true);
                             }
                         });
                         return false;
@@ -4392,10 +4354,7 @@
                     invalidateItem('Unsaved settings discarded. Preview this item again.');
                     invalidateCleanup('Unsaved settings discarded. Preview tag removal again.');
                     scheduleExample();
-                    if (!requestedTask) {
-                        setFeedbackTone('TaskFeedback', 'neutral');
-                        document.querySelector('#TaskFeedback').textContent = field(savedConfiguration, 'isEnabled') ? 'Ready to preview with saved settings.' : 'Tagging is off. Turn it on in Settings and save to run a preview.';
-                    }
+                    updateActivitySettingsFeedback();
                     setSettingsFeedback('Unsaved settings discarded.', false);
                     setFeedbackTone('SettingsFeedback', 'neutral');
                     renderRecordedStatus();

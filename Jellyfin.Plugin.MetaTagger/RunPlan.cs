@@ -13,7 +13,7 @@ internal sealed record RunRequest
 {
     private RunRequest(string invocation) => Invocation = invocation;
 
-    internal string Invocation { get; }
+    internal string Invocation { get; private init; }
     internal bool GrantsBackfill { get; private init; }
     private GenerationSource Source { get; init; }
     private bool? PreviewOnly { get; init; }
@@ -32,6 +32,8 @@ internal sealed record RunRequest
         PreviewOnly = false, GrantsBackfill = true, Source = GenerationSource.ApplyTask
     };
     internal static RunRequest Preview { get; } = new("MetaTaggerPreviewTags") { PreviewOnly = true };
+    internal static RunRequest DashboardPreview { get; } = Preview with { Invocation = "Dashboard" };
+    internal static RunRequest DashboardApply { get; } = Apply with { Invocation = "Dashboard", GrantsBackfill = true };
     internal static RunRequest CheckAll { get; } = new("MetaTaggerForceFullScan") { Mode = MetadataTagRunMode.FullScan, Force = true };
     internal static RunRequest Rebuild { get; } = new("MetaTaggerRebuildLedger")
     {
