@@ -3,6 +3,19 @@ using System.Text.Json;
 
 namespace Jellyfin.Plugin.MetaTagger;
 
+internal sealed class LedgerLookup(IReadOnlyDictionary<string, MetaTaggerStateItem> items)
+{
+    // Callers can keep this snapshot after the file gate is released. Never expose its mutable records.
+    internal void CopyItemTo(Guid itemId, MetaTaggerState destination)
+    {
+        var key = itemId.ToString("N");
+        if (items.TryGetValue(key, out var entry) && entry is not null)
+        {
+            destination.Items[key] = entry.Copy();
+        }
+    }
+}
+
 public sealed partial class MetaTaggerStateStore
 {
     // The separator cannot occur literally in JSON. A newline ends a committed frame.
@@ -14,12 +27,45 @@ public sealed partial class MetaTaggerStateStore
     private string LedgerPath => Path.Combine(_directory, "meta-tagger-state.json");
     private bool _recoveredFromBackup;
     private LedgerPosition? _position;
+    private LedgerLookup? _inspectionLedger;
 
-    private sealed record LedgerPosition(long Length, long CommittedLength, DateTime LastWriteUtc);
+    private sealed record LedgerPosition(long Length, long CommittedLength, DateTime LastWriteUtc)
+    {
+        public bool Matches(FileInfo file) => file.Exists && file.Length == Length && file.LastWriteTimeUtc == LastWriteUtc;
+    }
 
     private sealed record CursorAdvance(string ProfileKey, int NextIndex);
 
     private sealed record Checkpoint(long Offset, IReadOnlyList<MetaTaggerStateItem> Records, CursorAdvance? Cursor);
+
+    async Task<LedgerLookup> IMetaTaggerStateStore.LoadForInspectionAsync(CancellationToken cancellationToken)
+    {
+        await _stateFileGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var file = new FileInfo(LedgerPath);
+            file.Refresh();
+            if (_inspectionLedger is { } cached && _position?.Matches(file) == true)
+            {
+                return cached;
+            }
+
+            _inspectionLedger = null;
+            var state = await LoadLedgerAsync(cancellationToken).ConfigureAwait(false);
+            var lookup = new LedgerLookup(state.Items);
+            // Cache only a primary that still matches the metadata captured before the read.
+            if (_position?.Matches(file) == true)
+            {
+                _inspectionLedger = lookup;
+            }
+
+            return lookup;
+        }
+        finally
+        {
+            _stateFileGate.Release();
+        }
+    }
 
     public async Task<MetaTaggerState> LoadAsync(CancellationToken cancellationToken)
     {
@@ -40,6 +86,7 @@ public sealed partial class MetaTaggerStateStore
         var backup = BackupPath(path);
         if (!File.Exists(path) && !File.Exists(backup))
         {
+            _inspectionLedger = null;
             _position = null;
             _recoveredFromBackup = false;
             return new MetaTaggerState();
@@ -48,13 +95,16 @@ public sealed partial class MetaTaggerStateStore
         try
         {
             var (state, committedLength, length) = await ReadLedgerAsync(path, cancellationToken).ConfigureAwait(false);
-            _position = new(length, committedLength, File.GetLastWriteTimeUtc(path));
+            var position = new LedgerPosition(length, committedLength, File.GetLastWriteTimeUtc(path));
+            if (_position != position) { _inspectionLedger = null; }
+            _position = position;
             _recoveredFromBackup = false;
             return state;
         }
         catch (Exception exception) when (exception is not OperationCanceledException && File.Exists(backup))
         {
             var (state, _, _) = await ReadLedgerAsync(backup, cancellationToken).ConfigureAwait(false);
+            _inspectionLedger = null;
             _position = null;
             _recoveredFromBackup = true;
             return state;
@@ -80,6 +130,7 @@ public sealed partial class MetaTaggerStateStore
         MetaTaggerState state, bool createBackup, CancellationToken cancellationToken)
     {
         var path = LedgerPath;
+        _inspectionLedger = null;
         await AtomicWriteAsync(path, state, createBackup, cancellationToken).ConfigureAwait(false);
         var snapshot = new FileInfo(path);
         _position = new(snapshot.Length, snapshot.Length, snapshot.LastWriteTimeUtc);
@@ -98,6 +149,7 @@ public sealed partial class MetaTaggerStateStore
         try
         {
             using var writer = AcquireWriteAccess();
+            _inspectionLedger = null;
             if (_recoveredFromBackup)
             {
                 // The first checkpoint after backup recovery repairs the primary in one publication.

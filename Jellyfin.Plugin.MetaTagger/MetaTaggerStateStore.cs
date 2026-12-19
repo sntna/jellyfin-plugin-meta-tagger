@@ -19,6 +19,9 @@ internal interface IMetaTaggerStateStore
 {
     Task<MetaTaggerState> LoadAsync(CancellationToken cancellationToken);
 
+    async Task<LedgerLookup> LoadForInspectionAsync(CancellationToken cancellationToken)
+        => new((await LoadAsync(cancellationToken).ConfigureAwait(false)).Items);
+
     Task SaveAsync(MetaTaggerState state, CancellationToken cancellationToken);
 
     Task SaveCheckpointAsync(

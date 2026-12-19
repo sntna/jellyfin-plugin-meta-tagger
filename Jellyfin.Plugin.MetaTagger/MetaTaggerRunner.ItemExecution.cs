@@ -66,7 +66,7 @@ public sealed partial class MetaTaggerRunner
                 return new(initial.Inspection, initial.Configuration, null);
             }
 
-            var plan = await evaluation.PlanAsync(initial.Inspection.ItemId, null, cancellationToken).ConfigureAwait(false);
+            var plan = await evaluation.PlanAsync(initial.Inspection.ItemId, null, forApply: true, cancellationToken).ConfigureAwait(false);
             if (plan.Result is null) { return new(plan.Inspection, null, null); }
             var configuration = plan.Configuration!;
             if (!plan.BaselineVerified)

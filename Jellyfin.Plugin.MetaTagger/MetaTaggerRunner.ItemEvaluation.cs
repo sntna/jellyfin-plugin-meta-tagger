@@ -23,7 +23,7 @@ public sealed partial class MetaTaggerRunner
         private readonly ILogger<MetaTaggerRunner> _logger = logger;
         private readonly IMetaTaggerClock _clock = clock;
 
-        internal async Task<ItemPlan> PlanAsync(Guid itemId, PluginConfiguration? draft, CancellationToken cancellationToken)
+        internal async Task<ItemPlan> PlanAsync(Guid itemId, PluginConfiguration? draft, bool forApply, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var item = _host.GetItem(itemId);
@@ -54,7 +54,18 @@ public sealed partial class MetaTaggerRunner
             inspection.ConfigurationRevision = configuration.ConfigurationRevision;
             // The reported decision reads the same records a run would, so inspection and preview
             // report the eligibility a run acts on.
-            var state = await _stateStore.LoadAsync(cancellationToken).ConfigureAwait(false);
+            LedgerLookup? lookup = null;
+            MetaTaggerState state;
+            if (forApply)
+            {
+                state = await _stateStore.LoadAsync(cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                lookup = await _stateStore.LoadForInspectionAsync(cancellationToken).ConfigureAwait(false);
+                state = new MetaTaggerState();
+                lookup.CopyItemTo(item.Id, state);
+            }
             var baselineItemIds = await LoadBaselineItemIdsAsync(
                 _stateStore, configuration.Installation?.Generation, cancellationToken).ConfigureAwait(false);
             inspection.GenerationEligibility = new GenerationEligibilitySnapshot(
@@ -84,7 +95,7 @@ public sealed partial class MetaTaggerRunner
             configuration.ClaimExistingGeneratedTagsForCleanup = false;
             configuration.LastRunSummaryText = string.Empty;
             MetadataTagInput input;
-            try { input = ProjectMetadata(item, configuration, state, cancellationToken); }
+            try { input = ProjectMetadata(item, configuration, state, cancellationToken, lookup); }
             catch (MediaStreamLookupException exception)
             {
                 _logger.LogError(exception, "Meta Tagger could not read media streams for item {ItemId}.", itemId);
@@ -128,7 +139,8 @@ public sealed partial class MetaTaggerRunner
                 HasVerifiedBaseline(configuration.Installation, baselineItemIds));
         }
 
-        internal MetadataTagInput ProjectMetadata(BaseItem item, PluginConfiguration configuration, MetaTaggerState state, CancellationToken cancellationToken)
+        internal MetadataTagInput ProjectMetadata(BaseItem item, PluginConfiguration configuration, MetaTaggerState state,
+            CancellationToken cancellationToken, LedgerLookup? lookup = null)
         {
             cancellationToken.ThrowIfCancellationRequested();
             IReadOnlyList<MediaStream> streams = [];
@@ -142,7 +154,10 @@ public sealed partial class MetaTaggerRunner
                 }
             }
             cancellationToken.ThrowIfCancellationRequested();
-            return _metadataProjectionService.Project(item, configuration.IncludeParentSeriesMetadataOnEpisodes, state.Items, streams);
+            var parent = _metadataProjectionService.ParentSeries(item, configuration.IncludeParentSeriesMetadataOnEpisodes);
+            // Exclude recorded series tags from inherited keywords using the same snapshot.
+            if (parent is not null) { lookup?.CopyItemTo(parent.Id, state); }
+            return MetadataProjectionService.Project(item, parent, state.Items, streams);
         }
     }
 
