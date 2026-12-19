@@ -3758,6 +3758,116 @@ test('reload recovers a library run handle before settings arrive without loadin
     assert.equal(page.sent('MetaTagger/RunHandles/saved').length, 1);
 });
 
+test('reload during a library run says Earlier activity and Latest run load when the run ends', async () => {
+    const page = dashboard();
+    await page.event('MetaTaggerConfigPage', 'pageshow');
+    await page.respond('MetaTagger/RunHandles/Current', { ...applying, ItemsScanned: 6 });
+    await page.respond('load-settings', { IsEnabled: true });
+    assert.equal(page.element('RunsFeedback').textContent, 'Earlier activity loads when the current run ends.');
+    assert.equal(page.element('OverviewOutcome').textContent, 'Run in progress');
+    assert.equal(page.element('OverviewCounts').textContent, 'Results show when the current run ends.');
+    await page.tick();
+    await page.respond('MetaTagger/RunHandles/saved', applied);
+    await page.respond('MetaTagger/Runs', []);
+    assert.equal(page.element('RunsFeedback').textContent, 'No runs yet. Select Check changes first.');
+    assert.equal(page.element('OverviewOutcome').textContent, 'No runs recorded');
+});
+
+test('returning to the dashboard during a run replaces the latest run shown on the earlier visit', async () => {
+    const page = await readyDashboard();
+    await page.respond('MetaTagger/Runs', [runView(libraryApply, { RunId: 'earlier', StartedUtc: '2026-10-03T12:00:01Z' })]);
+    await page.event('MetaTaggerConfigPage', 'pagehide');
+    await page.event('MetaTaggerConfigPage', 'pageshow');
+    await page.respond('MetaTagger/RunHandles/Current', applying);
+    await page.respond('load-settings', { IsEnabled: true });
+    assert.equal(page.element('OverviewOutcome').textContent, 'Run in progress');
+    assert.equal(page.element('OverviewWhen').textContent, '');
+    assert.equal(page.element('LatestRunDetailsButton').hidden, true);
+});
+
+test('reload that finds an item Apply after settings load says Earlier activity loads when the run ends', async () => {
+    const page = dashboard();
+    await page.event('MetaTaggerConfigPage', 'pageshow');
+    await page.respond('load-settings', { IsEnabled: true });
+    await page.respond('MetaTagger/RunHandles/Current', runningStatus({ RunId: 'single', ItemId: 'movie' }));
+    assert.equal(page.element('RunsFeedback').textContent, 'Earlier activity loads when the current run ends.');
+    assert.equal(page.element('OverviewOutcome').textContent, 'Run in progress');
+    assert.equal(page.sent('MetaTagger/Runs').length, 0);
+});
+
+// The server's Review already names the recorded preview, so the Review does not wait for Earlier activity.
+test('reload during a run shows the recorded preview Review while Earlier activity waits for the run', async () => {
+    const page = dashboard();
+    await page.event('MetaTaggerConfigPage', 'pageshow');
+    await page.respond('load-settings', { IsEnabled: true });
+    await page.respond('MetaTagger/Preview', reviewView({ Source: 'Recorded', Run: { RunId: 'recorded', StartedUtc: '2026-09-14T12:00:00Z' },
+        Changes: [previewChange({ ItemName: 'Recorded movie', AddedTags: ['meta:genre:drama'] })] }));
+    await page.respond('MetaTagger/RunHandles/Current', applying);
+    assert.equal(page.element('RunsFeedback').textContent, 'Earlier activity loads when the current run ends.');
+    assert.equal(page.element('PreviewRunId').textContent, 'Run recorded');
+    assert.match(page.element('PreviewContext').textContent, /^Recorded tag preview/);
+    assert.match(page.element('PreviewChanges').textContent, /Recorded movie/);
+    assert.equal(page.sent('MetaTagger/Runs').length, 0);
+});
+
+test('Reload preview results during a run keeps the Earlier activity and Latest run already loaded', async () => {
+    const page = await readyDashboard();
+    await page.respond('MetaTagger/Runs', [runView(libraryApply, { RunId: 'earlier', Summary: { WritesApplied: 1 } })]);
+    await page.click('RunApplyButton');
+    await page.respond('MetaTagger/RunHandles/Apply', applying);
+    await page.click('RefreshPreviewButton');
+    assert.equal(page.sent('MetaTagger/Preview').length, 2);
+    assert.equal(page.element('RunsFeedback').textContent, 'Latest 1 runs. Up to 20 runs are retained.');
+    assert.equal(page.element('OverviewOutcome').textContent, 'Apply tag changes · Completed');
+    assert.equal(page.sent('MetaTagger/Runs').length, 1);
+});
+
+test('starting Apply after Earlier activity failed replaces the error with the waiting status', async () => {
+    const page = await readyDashboard();
+    await page.fail('MetaTagger/Runs');
+    await page.click('RunApplyButton');
+    await page.respond('MetaTagger/RunHandles/Apply', applying);
+    assert.equal(page.element('RunsFeedback').textContent, 'Earlier activity loads when the current run ends.');
+    assert.equal(page.element('RunsFeedback').getAttribute('role'), 'status');
+    assert.equal(page.element('RunsFeedback').getAttribute('data-feedback-tone'), 'neutral');
+});
+
+test('starting Apply while Earlier activity loads says it loads when the run ends', async () => {
+    const page = await readyDashboard();
+    await page.click('RunApplyButton');
+    await page.respond('MetaTagger/RunHandles/Apply', applying);
+    await page.respond('MetaTagger/Runs', []);
+    assert.equal(page.element('RunsFeedback').textContent, 'Earlier activity loads when the current run ends.');
+    assert.equal(page.element('OverviewOutcome').textContent, 'Run in progress');
+    await page.tick();
+    await page.respond('MetaTagger/RunHandles/saved', applied);
+    await page.respond('MetaTagger/Runs', []);
+    assert.equal(page.element('RunsFeedback').textContent, 'No runs yet. Select Check changes first.');
+});
+
+test('an Apply that finishes before its start response loads the Earlier activity it interrupted', async () => {
+    const page = await readyDashboard();
+    await page.click('RunApplyButton');
+    await page.respond('MetaTagger/RunHandles/Apply', applied);
+    assert.equal(page.sent('MetaTagger/Runs').length, 2);
+    await page.respond('MetaTagger/Runs', []);
+    await page.respond('MetaTagger/Runs', [savedRun]);
+    assert.equal(page.element('RunsFeedback').textContent, 'Latest 1 runs. Up to 20 runs are retained.');
+    assert.equal(page.element('OverviewOutcome').textContent, 'Apply tag changes · Completed');
+});
+
+test('an unconfirmed Apply with no current run reloads the Earlier activity it interrupted', async () => {
+    const page = await readyDashboard();
+    await page.click('RunApplyButton');
+    await page.fail('MetaTagger/RunHandles/Apply');
+    await page.respond('MetaTagger/RunHandles/Current', null);
+    assert.equal(page.sent('MetaTagger/Runs').length, 2);
+    await page.respond('MetaTagger/Runs', []);
+    await page.respond('MetaTagger/Runs', [runView(libraryApply, { RunId: 'earlier' })]);
+    assert.equal(page.element('RunsFeedback').textContent, 'Latest 1 runs. Up to 20 runs are retained.');
+    assert.equal(page.element('OverviewOutcome').textContent, 'Apply tag changes · Completed');
+});
+
 test('stop targets the scheduled run handle returned by Current', async () => {
     const page = dashboard();
     await page.event('MetaTaggerConfigPage', 'pageshow');

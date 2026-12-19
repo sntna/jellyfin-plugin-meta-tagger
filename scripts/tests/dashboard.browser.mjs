@@ -288,6 +288,8 @@ export async function developmentContract(browser, diagnostics, onPage = () => {
         await page.locator('#TabActivity').click();
         await feedback.filter({ hasText: 'Items checked: 6' }).waitFor();
         assert.equal(await page.locator('#RunApplyButton').isDisabled(), true);
+        await page.locator('#RunsFeedback').filter({ hasText: 'Earlier activity loads when the current run ends.' }).waitFor();
+        assert.equal(await page.locator('#OverviewOutcome').textContent(), 'Run in progress');
         current = finished('library');
         await feedback.filter({ hasText: 'Completed' }).waitFor();
         diagnostics.push({ scenario: 'reload during a library run', passed: true });
