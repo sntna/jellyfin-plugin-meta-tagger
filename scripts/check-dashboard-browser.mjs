@@ -76,6 +76,7 @@ try {
         await context.close();
     }
     await developmentContract(browser, diagnostics, observe);
+    if (browser.contexts().length) throw new Error('Dashboard checks left a browser context open');
     if (errors.length) throw new Error('Browser reported script or console errors; see browser-errors.json');
     result.passed = true;
 } catch (error) {

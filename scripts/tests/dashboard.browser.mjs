@@ -209,11 +209,11 @@ export async function developmentContract(browser, diagnostics, onPage = () => {
         response.end(JSON.stringify(fixtures[path]));
     });
     await new Promise(resolve => host.listen(0, '127.0.0.1', resolve));
-    const context = await browser.newContext();
-    const page = await context.newPage();
-    onPage(page);
-    page.setDefaultTimeout(10000);
     try {
+        const context = await browser.newContext();
+        const page = await context.newPage();
+        onPage(page);
+        page.setDefaultTimeout(10000);
         await page.goto(`http://127.0.0.1:${host.address().port}/`);
         await ready(page);
         assert.equal(await page.locator('[role="tab"]').count(), 4);
@@ -238,7 +238,14 @@ export async function developmentContract(browser, diagnostics, onPage = () => {
         assert.equal(await page.locator('#ApplyCleanupButton').isDisabled(), true);
         assert.equal(await page.locator('#InspectorHeading').textContent(), 'Select an item');
         diagnostics.push({ scenario: 'development reload against actual markup', passed: true });
+        // Stop the dev client's status polling before waiting for the server to drain.
+        await context.close();
     } finally {
-        await new Promise(resolve => host.close(resolve));
+        // On failure the caller still needs the page for its screenshot. Close any
+        // connections that Chromium can reuse for polling while the server shuts down.
+        await new Promise(resolve => {
+            host.close(resolve);
+            host.closeAllConnections();
+        });
     }
 }
