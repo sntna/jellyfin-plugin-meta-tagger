@@ -26,13 +26,20 @@ public sealed class MetadataProjectionService
     {
         ArgumentNullException.ThrowIfNull(item);
 
+        return Project(item, ParentSeries(item, includeParentSeriesMetadataOnEpisodes), trackedItems, itemMediaStreams);
+    }
+
+    internal Series? ParentSeries(BaseItem item, bool includeParent)
+        => includeParent && item is Episode ? _parentResolver(item) as Series : null;
+
+    internal static MetadataTagInput Project(
+        BaseItem item,
+        Series? parent,
+        IReadOnlyDictionary<string, MetaTaggerStateItem>? trackedItems,
+        IReadOnlyList<MediaStream>? itemMediaStreams)
+    {
         var sourceItems = new List<BaseItem> { item };
-        if (includeParentSeriesMetadataOnEpisodes
-            && item is Episode
-            && _parentResolver(item) is Series series)
-        {
-            sourceItems.Add(series);
-        }
+        if (parent is not null) { sourceItems.Add(parent); }
 
         return new MetadataTagInput
         {

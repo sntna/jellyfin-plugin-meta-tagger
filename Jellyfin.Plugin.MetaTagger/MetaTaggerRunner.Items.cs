@@ -22,9 +22,9 @@ public sealed partial class MetaTaggerRunner
     public async Task<MetaTaggerItemInspection> InspectItemAsync(
         Guid itemId, PluginConfiguration? draft, CancellationToken cancellationToken)
     {
-        // Inspection only reads: the ledger loads as a private copy and settings are cloned, so it
-        // does not wait for a library run. Writes and history stay behind the run gate.
-        return (await _itemEvaluation.PlanAsync(itemId, draft, cancellationToken).ConfigureAwait(false)).Inspection;
+        // Inspection copies the item record and settings without waiting for a library run.
+        // Writes and history stay behind the run gate.
+        return (await _itemEvaluation.PlanAsync(itemId, draft, forApply: false, cancellationToken).ConfigureAwait(false)).Inspection;
     }
 
     public async Task<MetaTaggerItemInspection> PreviewItemAsync(Guid itemId, CancellationToken cancellationToken)
@@ -66,7 +66,7 @@ public sealed partial class MetaTaggerRunner
                 record.AddItem(InspectionHistory(limited, "Not checked", "NotAttempted"));
                 return limited;
             }
-            var plan = await _itemEvaluation.PlanAsync(itemId, configuration, cancellationToken).ConfigureAwait(false);
+            var plan = await _itemEvaluation.PlanAsync(itemId, configuration, forApply: false, cancellationToken).ConfigureAwait(false);
             var inspection = plan.Inspection;
             summary.ItemsScanned = 1;
             if (plan.Result is not null)
@@ -121,7 +121,7 @@ public sealed partial class MetaTaggerRunner
             summary.ItemsRemaining = 1;
             record = CreateRunRecord(summary, "Apply", itemId.ToString("N"), configuration: CloneConfiguration(savedConfiguration));
             await PublishHistoryAsync(record).ConfigureAwait(false);
-            plan = await _itemEvaluation.PlanAsync(itemId, null, cancellationToken).ConfigureAwait(false);
+            plan = await _itemEvaluation.PlanAsync(itemId, null, forApply: true, cancellationToken).ConfigureAwait(false);
             inspection = plan.Inspection;
             if (plan.Result is null)
             {

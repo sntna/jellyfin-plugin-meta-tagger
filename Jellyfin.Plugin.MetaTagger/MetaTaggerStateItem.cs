@@ -2,6 +2,14 @@ namespace Jellyfin.Plugin.MetaTagger;
 
 public sealed class MetaTaggerStateItem
 {
+    internal MetaTaggerStateItem Copy()
+    {
+        var copy = (MetaTaggerStateItem)MemberwiseClone();
+        copy.LastAppliedTags = LastAppliedTags?.ToArray() ?? [];
+        copy.LastGeneratedTags = LastGeneratedTags?.ToArray() ?? [];
+        return copy;
+    }
+
     public string ItemId { get; set; } = string.Empty;
 
     public string? ItemPath { get; set; }
