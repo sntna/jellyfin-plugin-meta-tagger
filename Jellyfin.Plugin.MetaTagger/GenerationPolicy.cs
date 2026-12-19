@@ -54,6 +54,17 @@ internal sealed class GenerationPolicy(
 
     internal const string BaselineUnavailableOutcome = "Baseline unavailable";
 
+    // Explicit Apply requests grant Backfill. Versions before run handles recorded dashboard Apply as ExplicitOptions.
+    private static readonly HashSet<string> BackfillInvocations = new[] { RunRequest.Apply, RunRequest.DashboardApply, RunRequest.ItemApply }
+        .Where(request => request.GrantsBackfill).Select(request => request.Invocation)
+        .Append("ExplicitOptions").ToHashSet(StringComparer.Ordinal);
+
+    // A recorded explicit Apply that stopped before verifying the library baseline granted nothing.
+    // Only retrying explicit Apply can authorize Backfill for the items it did not reach.
+    internal static bool NeedsBackfillAuthorization(string operation, string invocation, MetaTaggerRunSummary summary)
+        => operation == "Apply" && BackfillInvocations.Contains(invocation)
+            && summary.BaselineStatus is "NotCaptured" or "Incomplete" && summary.BackfillAuthorization == "None";
+
     private static void MarkBaselineUnavailable(MetaTaggerRunSummary summary)
     {
         DescribeUnverifiableBaseline(summary);

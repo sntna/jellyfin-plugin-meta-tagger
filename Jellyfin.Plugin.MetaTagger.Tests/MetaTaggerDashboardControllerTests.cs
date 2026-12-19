@@ -24,12 +24,12 @@ public sealed class MetaTaggerDashboardControllerTests : IDisposable
         var controller = new MetaTaggerDashboardController(new MetaTaggerStateStore(_directory),
             () => throw new InvalidOperationException("History must not read current settings."));
         Assert.Equal(run.RunId, Assert.Single(await controller.GetRunsAsync(CancellationToken.None)).RunId);
-        var retained = (await controller.GetRunAsync(run.RunId, CancellationToken.None)).Value!;
+        var retained = (await controller.GetRunAsync(run.RunId, null, CancellationToken.None)).Value!;
         Assert.Equal("On", retained.RecordedRules!["Genres"]);
-        Assert.Equal("Proposal", Assert.Single(retained.Items).WriteOutcome);
+        Assert.Equal("Preview proposal. No tags changed.", Assert.Single(retained.Items).WriteLabel);
         Assert.Equal(["Favorites"], retained.Items[0].KeptTags);
         Assert.Equal("None", retained.Summary.BackfillAuthorization);
-        Assert.IsType<Microsoft.AspNetCore.Mvc.NotFoundResult>((await controller.GetRunAsync(Guid.NewGuid(), CancellationToken.None)).Result);
+        Assert.IsType<Microsoft.AspNetCore.Mvc.NotFoundResult>((await controller.GetRunAsync(Guid.NewGuid(), null, CancellationToken.None)).Result);
     }
 
     [Fact]
@@ -113,7 +113,7 @@ public sealed class MetaTaggerDashboardControllerTests : IDisposable
     }
 
     [Fact]
-    public async Task GetLatestPreviewAsync_ConfigurationChangedAfterPreview_ReturnsUnavailable()
+    public async Task GetLatestPreviewAsync_ConfigurationChangedAfterPreview_ReturnsStale()
     {
         var store = new MetaTaggerStateStore(_directory);
         var changes = new[]
@@ -138,7 +138,7 @@ public sealed class MetaTaggerDashboardControllerTests : IDisposable
 
         var result = await controller.GetLatestPreviewAsync(CancellationToken.None);
 
-        Assert.Equal("Unavailable", result.Status);
+        Assert.Equal("Stale", result.Status);
         Assert.Empty(result.Changes);
     }
 

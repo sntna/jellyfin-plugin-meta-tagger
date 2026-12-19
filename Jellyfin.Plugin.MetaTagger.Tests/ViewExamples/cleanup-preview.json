@@ -1,0 +1,55 @@
+{
+  "Token": "cleanup-token",
+  "MissingRecordedTags": [],
+  "Summary": {
+    "RunId": "8f2c9d4e1a3b4c5d9e6f7a8b9c0d1e2f",
+    "Invocation": "ExplicitOptions",
+    "Outcome": "Completed",
+    "OutcomeLabel": "Completed",
+    "Tone": "neutral",
+    "ConfigurationRevision": "revision",
+    "LastRunUtc": "2026-09-13T12:00:00+00:00",
+    "RunMode": "ClearGeneratedTags",
+    "ItemsScanned": 2,
+    "ItemsProcessed": 2,
+    "ItemsSkippedBaseline": 0,
+    "ItemsPreviewedBaseline": 0,
+    "ItemsSkippedEligibilityUnavailable": 0,
+    "BackfillAuthorization": "None",
+    "AuthorizedItemTypes": [],
+    "BaselineStatus": "Complete",
+    "BaselineItemCount": 2,
+    "EligibilityRevision": 1,
+    "ItemsSkippedUnchanged": 0,
+    "ItemsSkippedManual": 0,
+    "ItemsSkippedLocked": 0,
+    "ItemsChanged": 1,
+    "TagsAdded": 1,
+    "TagsRemoved": 0,
+    "WritesApplied": 0,
+    "EstimatedWrites": 1,
+    "StaleTagsPreviewed": 0,
+    "LegacyTagsKept": 0,
+    "LegacyTagsClaimed": 0,
+    "Failures": 0,
+    "PreviewOnly": true,
+    "BudgetLimitReached": false,
+    "ItemsRemaining": 0,
+    "LedgerEntriesPruned": 0,
+    "PreviewChangesExported": 0,
+    "TagsAddedBySource": {},
+    "ElapsedMilliseconds": 1250
+  },
+  "Changes": [
+    {
+      "ItemId": "0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+      "ItemName": "Example movie",
+      "ItemType": "Movie",
+      "AddedTags": [],
+      "RemovedTags": [
+        "meta:genre:drama"
+      ],
+      "PreviewRemovedTags": []
+    }
+  ]
+}

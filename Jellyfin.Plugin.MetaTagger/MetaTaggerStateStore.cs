@@ -34,6 +34,9 @@ public interface IMetaTaggerStateStore : IGenerationBaselineStore
 
     Task<MetaTaggerRunRecord?> LoadRunAsync(Guid runId, CancellationToken cancellationToken);
 
+    // The index entry, without reading item details, while the index still holds this publication of the run.
+    Task<MetaTaggerRunRecord?> LoadUnchangedRunAsync(Guid runId, long publicationRevision, CancellationToken cancellationToken);
+
     Task<MetaTaggerRunSummary?> LoadSummaryAsync(CancellationToken cancellationToken);
 
     Task<IReadOnlyCollection<MetaTaggerPreviewChange>> LoadPreviewChangesAsync(CancellationToken cancellationToken);

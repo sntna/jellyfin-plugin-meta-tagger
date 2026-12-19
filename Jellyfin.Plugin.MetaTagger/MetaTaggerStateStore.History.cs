@@ -116,6 +116,20 @@ public sealed partial class MetaTaggerStateStore
         finally { _historyGate.Release(); }
     }
 
+    public async Task<MetaTaggerRunRecord?> LoadUnchangedRunAsync(Guid runId, long publicationRevision,
+        CancellationToken cancellationToken)
+    {
+        await _historyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var entry = (await ReadHistoryIndexAsync(cancellationToken).ConfigureAwait(false)).FirstOrDefault(run => run.RunId == runId);
+            // A running entry this process no longer runs now reads as interrupted, which is a change.
+            return entry is not null && entry.PublicationRevision == publicationRevision
+                && (entry.Outcome != "Running" || _activeRuns.Contains(runId)) ? entry : null;
+        }
+        finally { _historyGate.Release(); }
+    }
+
     private async Task<IReadOnlyList<MetaTaggerRunRecord>> ReadHistoryIndexAsync(CancellationToken cancellationToken)
     {
         try

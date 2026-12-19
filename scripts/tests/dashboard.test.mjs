@@ -176,11 +176,45 @@ function dashboard() {
     };
 }
 
-const preview = {
-    status: 'Ready', summary: {}, changes: [
-        { itemId: 'movie', itemName: 'Old preview', itemType: 'Movie', addedTags: ['meta:genre:drama'] }
-    ]
+// View fixtures start from the JSON examples that C# serializes from the server's view types
+// (Jellyfin.Plugin.MetaTagger.Tests/ViewExampleTests.cs). Server-decided labels, tones and codes
+// are written into each fixture as the server would send them; tests never derive them.
+function viewExample(name) {
+    return JSON.parse(readFileSync(new URL(`../../Jellyfin.Plugin.MetaTagger.Tests/ViewExamples/${name}.json`, import.meta.url), 'utf8'));
+}
+const examples = {
+    run: viewExample('run-detail'), review: viewExample('review'), status: viewExample('run-status'), cleanup: viewExample('cleanup-preview')
 };
+// Objects merge; arrays, null and undefined replace.
+function merge(base, overrides = {}) {
+    const result = structuredClone(base);
+    for (const [key, value] of Object.entries(overrides)) {
+        const nested = value && typeof value === 'object' && !Array.isArray(value);
+        const target = result[key];
+        result[key] = nested && target && typeof target === 'object' && !Array.isArray(target) ? merge(target, value) : value;
+    }
+    return result;
+}
+function summaryView(overrides) { return merge(examples.run.Summary, overrides); }
+function runItem(overrides) { return merge(examples.run.Items[0], overrides); }
+// Later layers override earlier ones, so a shared base keeps its summary fields under a test's own.
+function runView(...layers) { return layers.reduce((view, layer) => merge(view, layer), { ...examples.run, Items: [] }); }
+function reviewView(overrides) { return merge(examples.review, overrides); }
+// A finished run handle; runningStatus is one still in progress, without a summary.
+function runStatus(overrides) { return merge(examples.status, overrides); }
+function runningStatus(overrides) {
+    const { ScopeLabel, Guidance, Summary, ...status } = examples.status;
+    return merge({ ...status, State: 'Running', ItemsScanned: 0, WritesApplied: 0 }, overrides);
+}
+function cleanupView(overrides) { return merge(examples.cleanup, overrides); }
+function previewChange(overrides) {
+    return { ItemId: 'movie', ItemName: 'Movie', ItemType: 'Movie', AddedTags: [], RemovedTags: [], PreviewRemovedTags: [], ...overrides };
+}
+const noReview = { Status: 'None', Source: 'None', Tone: 'neutral', Changes: [] };
+
+const preview = reviewView({
+    Changes: [previewChange({ ItemName: 'Old preview', AddedTags: ['meta:genre:drama'] })]
+});
 
 test('the unsaved bar can stick to the viewport inside Jellyfin page chrome', () => {
     // Jellyfin clips [data-role="content"], which makes a sticky bar scroll with the content instead. The page must lift that clip.
@@ -203,11 +237,15 @@ test('every style selector names an element or class the page uses', () => {
 test('public docs name only labels the page shows', () => {
     const docs = ['README.md', 'docs/dashboard.md', 'docs/meta-tagger-plugin.md']
         .map(path => [path, readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8')]);
-    const pageText = markup.replace(/&amp;/g, '&').replace(/\s+/g, ' ');
+    // The page also shows the labels the server sends: those from its one label formatter, and
+    // outcomes the formatter passes through unchanged.
+    const formatter = readFileSync(new URL('../../Jellyfin.Plugin.MetaTagger/MetaTaggerRunSummaryFormatter.cs', import.meta.url), 'utf8');
+    const serverLabels = [...formatter.matchAll(/=> "([^"\n]+)"/g)].map(match => match[1]).concat(['Skipped: cooldown', 'Baseline unavailable']);
+    const pageText = [markup.replace(/&amp;/g, '&'), ...serverLabels].join(' ').replace(/\s+/g, ' ');
     // Bold text that is not this page's: Jellyfin navigation, a task name, the supported server
-    // version, and Jellyfin's own metadata refresh options.
+    // version, Jellyfin's own metadata refresh options, and the docs' word for an unusable control.
     const jellyfinLabels = ['Dashboard → Plugins → Repositories', 'Apply metadata tag changes', '12.0.0',
-        'Replace all metadata', 'Scan for new and updated files', 'Search for missing metadata', 'Identify'];
+        'Replace all metadata', 'Scan for new and updated files', 'Search for missing metadata', 'Identify', 'Disabled'];
     // Labels and navigation the four-tab redesign removed.
     const removed = ['Overview', 'Browse items', 'History', 'Try these settings', 'Try unsaved settings on an item', 'More sources',
         'Edit settings', 'Review removal', 'Recent runs', 'Refresh history', 'Tracking and legacy tag settings', 'workspace',
@@ -251,11 +289,9 @@ test('editing settings keeps an earlier preview response out of the displayed re
     assert.match(page.element('PreviewFeedback').textContent, /Settings changed/);
 });
 
-const cleanupPreview = {
-    token: 'approved-movie', summary: {}, changes: [
-        { itemId: 'movie', itemName: 'Movie', itemType: 'Movie', removedTags: ['meta:genre:drama'] }
-    ]
-};
+const cleanupPreview = cleanupView({
+    Token: 'approved-movie', Changes: [previewChange({ RemovedTags: ['meta:genre:drama'] })]
+});
 
 test('editing settings prevents a pending cleanup preview from restoring approval', async () => {
     const page = dashboard();
@@ -369,7 +405,7 @@ test('a fresh cleanup requires confirmation and consumes approval before sending
     assert.equal(page.sent('MetaTagger/Cleanup/Apply').length, 1);
     assert.deepEqual(page.sent('MetaTagger/Cleanup/Apply')[0].body, { token: 'approved-movie' });
     assert.equal(page.element('ConfirmCleanup').checked, false);
-    await page.respond('MetaTagger/Cleanup/Apply', { writesApplied: 1 });
+    await page.respond('MetaTagger/Cleanup/Apply', summaryView({ Invocation: 'ExplicitOptions', RunMode: 'ClearGeneratedTags', PreviewOnly: false, WritesApplied: 1 }));
     assert.match(page.element('CleanupFeedback').textContent, /Items updated: 1/);
     assert.equal(page.element('ApplyCleanupButton').disabled, true);
 });
@@ -378,7 +414,8 @@ test('a removal preview during another run says to wait and offers no confirmati
     const page = await readyDashboard();
     await page.go('Maintenance');
     await page.click('PreviewCleanupButton');
-    await page.respond('MetaTagger/Cleanup/Preview', { token: null, changes: [], summary: { outcome: 'Run in progress', previewOnly: true } });
+    await page.respond('MetaTagger/Cleanup/Preview', cleanupView({ Token: null, Changes: [],
+        Summary: { Outcome: 'Run in progress', OutcomeLabel: 'Run in progress', Tone: 'warning', PreviewOnly: true } }));
     assert.match(page.element('CleanupFeedback').textContent, /Another tag run is in progress\. No tags were changed\. Preview tag removal again after it finishes\./);
     assert.equal(page.element('CleanupFeedback').getAttribute('data-feedback-tone'), 'warning');
     assert.equal(page.element('ConfirmCleanup').disabled, true);
@@ -392,7 +429,7 @@ test('a removal during another run reports that no tags were removed', async () 
     await page.respond('MetaTagger/Cleanup/Preview', cleanupPreview);
     await confirmCleanup(page);
     await page.click('ApplyCleanupButton');
-    await page.respond('MetaTagger/Cleanup/Apply', { outcome: 'Run in progress', writesApplied: 0, previewOnly: false });
+    await page.respond('MetaTagger/Cleanup/Apply', summaryView({ Outcome: 'Run in progress', OutcomeLabel: 'Run in progress', Tone: 'warning', WritesApplied: 0, PreviewOnly: false }));
     assert.match(page.element('CleanupFeedback').textContent, /Another tag run is in progress\. No tags were removed\. Preview tag removal again after it finishes\./);
     assert.equal(page.element('CleanupFeedback').getAttribute('data-feedback-tone'), 'warning');
     assert.equal(page.element('ApplyCleanupButton').disabled, true);
@@ -404,7 +441,7 @@ test('an item check during another run explains the wait and keeps Apply availab
     const article = page.element('PreviewChanges').children[0];
     await page.activate(article.children.find(child => child.textContent === 'Preview this item'));
     await page.click('PreviewItemButton');
-    await page.respond('MetaTagger/Items/movie/Preview', { itemId: 'movie', status: 'RunInProgress', reason: 'Another tag run is in progress. Select Check changes first again after it finishes.' });
+    await page.respond('MetaTagger/Items/movie/Preview', { itemId: 'movie', status: 'RunInProgress', canApply: true, tone: 'warning', reason: 'Another tag run is in progress. Select Check changes first again after it finishes.' });
     assert.match(page.element('InspectorFeedback').textContent, /Another tag run is in progress/);
     assert.equal(page.element('InspectorFeedback').getAttribute('data-feedback-tone'), 'warning');
     assert.equal(page.element('PreviewItemButton').disabled, false);
@@ -439,9 +476,8 @@ test('a removal preview explains unavailable plugin records instead of implying 
     const page = await readyDashboard();
     await page.go('Maintenance');
     await page.click('PreviewCleanupButton');
-    await page.respond('MetaTagger/Cleanup/Preview', {
-        summary: { outcome: 'Preview fallback', previewOnly: true, itemsScanned: 0 }, changes: []
-    });
+    await page.respond('MetaTagger/Cleanup/Preview', cleanupView({ Token: null, Changes: [],
+        Summary: { Outcome: 'Preview fallback', OutcomeLabel: 'No tags changed; plugin tag records unavailable', Tone: 'error', PreviewOnly: true, ItemsScanned: 0 } }));
     assert.match(page.element('CleanupFeedback').textContent, /plugin could not read or save its tag records/);
     assert.match(page.element('CleanupFeedback').textContent, /No tags were changed/);
     assert.equal(page.element('ApplyCleanupButton').disabled, true);
@@ -464,7 +500,7 @@ test('saving settings keeps old approval invalid and permits a newly calculated 
     assert.equal(page.element('ApplyCleanupButton').disabled, true);
     await page.go('Maintenance');
     await page.click('PreviewCleanupButton');
-    await page.respond('MetaTagger/Cleanup/Preview', { ...cleanupPreview, token: 'new-approval' });
+    await page.respond('MetaTagger/Cleanup/Preview', { ...cleanupPreview, Token: 'new-approval' });
     await confirmCleanup(page);
     await page.click('ApplyCleanupButton');
     assert.deepEqual(page.sent('MetaTagger/Cleanup/Apply')[0].body, { token: 'new-approval' });
@@ -493,7 +529,7 @@ test('reopening the page ignores an earlier preview without unlocking the newer 
     await page.event('MetaTaggerConfigPage', 'focus');
     assert.equal(page.element('PreviewChanges').children.length, 0);
     assert.equal(page.element('RefreshPreviewButton').disabled, true);
-    await page.respond('MetaTagger/Preview', { status: 'NoChanges', summary: {}, changes: [] });
+    await page.respond('MetaTagger/Preview', reviewView({ Status: 'NoChanges', Changes: [] }));
     assert.match(page.element('PreviewFeedback').textContent, /No tag differences found/);
     assert.equal(page.element('RefreshPreviewButton').disabled, false);
 });
@@ -622,10 +658,15 @@ test('item search uses its library and page, discards stale results, and starts 
     assert.match(page.request('MetaTagger/Items').kind, /startIndex=25/);
 });
 
-const checking = { runId: 'check', state: 'Running', previewOnly: true };
-const checked = { runId: 'check', state: 'Completed', summary: { outcome: 'Completed', previewOnly: true } };
-const applying = { runId: 'saved', state: 'Running' };
-const applied = { runId: 'saved', state: 'Completed', summary: { outcome: 'Completed', writesApplied: 1 } };
+const checking = runningStatus({ RunId: 'check', PreviewOnly: true });
+const checked = runStatus({ RunId: 'check', PreviewOnly: true, WritesApplied: 0, Summary: { RunId: 'check', PreviewOnly: true, WritesApplied: 0 } });
+const applying = runningStatus({ RunId: 'saved' });
+const applied = runStatus({ RunId: 'saved', Summary: { RunId: 'saved', WritesApplied: 1 } });
+// Run views for the library-wide outcomes these tests show; labels and codes are the server's.
+const libraryApply = { Operation: 'Apply', OperationLabel: 'Apply tag changes', LibraryPreview: false, Summary: { PreviewOnly: false } };
+// The history entry for the library Apply that `applied` finishes.
+const savedRun = runView(libraryApply, { RunId: 'saved', Invocation: 'MetaTaggerApplyTags', StartedUtc: '2026-10-03T12:00:01Z',
+    Summary: { RunId: 'saved', WritesApplied: 1 } });
 
 for (const previewOnly of [true, false]) {
     test(`Check changes first always starts only a Preview when scheduled preview is ${previewOnly}`, async () => {
@@ -638,9 +679,9 @@ for (const previewOnly of [true, false]) {
         await page.respond('MetaTagger/RunHandles/Preview', checking);
         await page.tick();
         await page.respond('MetaTagger/RunHandles/check', checked);
-        await page.respond('MetaTagger/Preview', { status: 'NoChanges', changes: [], summary: {
-            runId: 'check', invocation: 'Dashboard', configurationRevision: 'revision', previewOnly: true, lastRunUtc: '2026-09-13T12:00:01Z', itemsScanned: 5
-        } });
+        const summary = { RunId: 'check', LastRunUtc: '2026-09-13T12:00:01Z', ItemsScanned: 5 };
+        await page.respond('MetaTagger/Preview', reviewView({ Status: 'NoChanges', Changes: [], Summary: summary,
+            Run: { RunId: 'check', StartedUtc: '2026-09-13T12:00:01Z', Summary: summary } }));
         assert.equal(page.element('PanelReview').hidden, false);
         assert.match(page.element('TaskFeedback').textContent, /Completed/);
     });
@@ -665,9 +706,9 @@ test('item Apply submits no approval and prevents duplicate starts', async () =>
     await page.click('ApplyItemButton');
     assert.equal(page.sent('MetaTagger/RunHandles/Items/movie/Apply').length, 1);
     assert.deepEqual(page.sent('MetaTagger/RunHandles/Items/movie/Apply')[0].body, {});
-    await page.respond('MetaTagger/RunHandles/Items/movie/Apply', { runId: 'item-run', itemId: 'movie', state: 'Queued' });
+    await page.respond('MetaTagger/RunHandles/Items/movie/Apply', runningStatus({ RunId: 'item-run', ItemId: 'movie', State: 'Queued' }));
     await page.tick();
-    await page.respond('MetaTagger/RunHandles/item-run', { runId: 'item-run', itemId: 'movie', state: 'Completed', summary: { outcome: 'Completed', writesApplied: 1 } });
+    await page.respond('MetaTagger/RunHandles/item-run', runStatus({ RunId: 'item-run', ItemId: 'movie', ScopeLabel: 'One item', Summary: { RunId: 'item-run', WritesApplied: 1 } }));
     await page.click('PreviewItemButton');
     assert.equal(page.element('ApplyItemButton').disabled, false);
     await page.respond('MetaTagger/Items/movie/Preview', { name: 'Dune', status: 'Up to date', ownedTags: ['meta:genre:science-fiction'] });
@@ -683,19 +724,21 @@ test('item Apply submits no approval and prevents duplicate starts', async () =>
 
 test('Activity uses persisted outcomes and historical details never authorize Apply', async () => {
     const page = await readyDashboard();
-    await page.respond('MetaTagger/Runs', [{ runId: 'run-a', operation: 'Preview', outcome: 'Budget limited',
-        scope: 'Configured item types across all libraries', configurationRevision: 'revision', startedUtc: '2026-09-13T12:00:00Z',
-        summary: { itemsScanned: 25, itemsChanged: 2, itemsRemaining: 50 } }]);
+    const limited = { RunId: 'run-a', Outcome: 'Budget limited', OutcomeLabel: 'Run limit reached', OutcomeTone: 'warning', Tone: 'warning',
+        Summary: { ItemsScanned: 25, ItemsChanged: 2, ItemsRemaining: 50 } };
+    await page.respond('MetaTagger/Runs', [runView(limited)]);
     assert.match(page.element('OverviewOutcome').textContent, /Run limit reached/);
     assert.match(page.element('OverviewCounts').textContent, /25/);
     await page.activate(feedToggle(page, 'run-a'));
     assert.equal(page.sent('MetaTagger/Runs/run-a').length, 1);
-    await page.respond('MetaTagger/Runs/run-a', { runId: 'run-a', operation: 'Preview', outcome: 'Budget limited', detailsAvailable: true,
-        items: [
-            { name: '<img onerror=alert(1)>', outcome: 'Changes', addedTags: ['<script>literal</script>'] },
-            { name: 'Updated movie', outcome: 'Applied', addedTags: ['meta:year:2023'] },
-            { name: 'Uncertain movie', outcome: 'Uncertain', removedTags: ['meta:year:2022'] }
-        ] });
+    const olderWrite = 'Write confirmation detail is unavailable for this older item result.';
+    await page.respond('MetaTagger/Runs/run-a', runView({ ...limited, Items: [
+        runItem({ Name: '<img onerror=alert(1)>', AddedTags: ['<script>literal</script>'] }),
+        runItem({ Name: 'Updated movie', Outcome: 'Applied', OutcomeLabel: 'Updated', OutcomeTone: 'positive', WriteLabel: olderWrite,
+            TagChanges: 'Saved', AddedTags: ['meta:year:2023'] }),
+        runItem({ Name: 'Uncertain movie', Outcome: 'Uncertain', OutcomeLabel: 'Update not confirmed', OutcomeTone: 'negative', WriteLabel: olderWrite,
+            AddedTags: [], RemovedTags: ['meta:year:2022'] })
+    ] }));
     assert.match(feedItems(page, 'run-a').textContent, /<img onerror=alert\(1\)>/);
     assert.match(feedItems(page, 'run-a').textContent, /<script>literal<\/script>/);
     assert.match(feedItems(page, 'run-a').children[0].textContent, /Tag differences.*Tags to add/);
@@ -705,35 +748,30 @@ test('Activity uses persisted outcomes and historical details never authorize Ap
     assert.equal(page.element('ApplyCleanupButton').disabled, true);
 });
 
-for (const invocation of ['Dashboard', 'MetaTaggerApplyTags']) {
-    test(`Activity explains how to recover an unavailable baseline for ${invocation}`, async () => {
-        const page = await readyDashboard();
-        await page.respond('MetaTagger/Runs', [{ runId: 'blocked-apply', operation: 'Apply', outcome: 'Baseline unavailable',
-            invocation, summary: { baselineStatus: 'Unavailable', backfillAuthorization: 'None', writesApplied: 0 } }]);
-        assert.match(page.element('OverviewOutcome').textContent, /Baseline unavailable/);
-        assert.match(page.element('OverviewCounts').textContent, /Restore the matching Meta Tagger configuration and plugin data directory from the same backup/);
-    });
-}
+// Which runs need these steps is the server's decision (RunViewTests). The page words each code it receives.
+test('Activity explains how to recover an unavailable baseline', async () => {
+    const page = await readyDashboard();
+    await page.respond('MetaTagger/Runs', [runView(libraryApply, { RunId: 'blocked-apply', Outcome: 'Baseline unavailable',
+        OutcomeLabel: 'Baseline unavailable', OutcomeTone: 'warning', Tone: 'warning', Guidance: ['BaselineUnavailable'],
+        Summary: { BaselineStatus: 'Unavailable', WritesApplied: 0 } })]);
+    assert.match(page.element('OverviewOutcome').textContent, /Baseline unavailable/);
+    assert.match(page.element('OverviewCounts').textContent, /Restore the matching Meta Tagger configuration and plugin data directory from the same backup/);
+});
 
-for (const [invocation, baselineStatus] of [
-    ['Dashboard', 'NotCaptured'],
-    ['MetaTaggerApplyTags', 'NotCaptured'],
-    ['ExplicitOptions', 'Incomplete']
-]) {
-    test(`Activity tells administrators to retry explicit Apply after a baseline capture limit for ${invocation}`, async () => {
-        const page = await readyDashboard();
-        await page.respond('MetaTagger/Runs', [{ runId: 'limited-apply', operation: 'Apply', outcome: 'Budget limited',
-            invocation, summary: { baselineStatus, backfillAuthorization: 'None', budgetLimitReached: true } }]);
-        assert.match(page.element('OverviewOutcome').textContent, /Run limit reached/);
-        assert.match(page.element('OverviewCounts').textContent, /Retry explicit Apply to authorize backfill/);
-    });
-}
+test('Activity tells administrators to retry explicit Apply after a baseline capture limit', async () => {
+    const page = await readyDashboard();
+    await page.respond('MetaTagger/Runs', [runView(libraryApply, { RunId: 'limited-apply', Outcome: 'Budget limited',
+        OutcomeLabel: 'Run limit reached', OutcomeTone: 'warning', Tone: 'warning', Guidance: ['RunLimitBackfill'],
+        Summary: { BaselineStatus: 'NotCaptured', BudgetLimitReached: true } })]);
+    assert.match(page.element('OverviewOutcome').textContent, /Run limit reached/);
+    assert.match(page.element('OverviewCounts').textContent, /Retry explicit Apply to authorize backfill/);
+});
 
 test('Activity keeps item run-limit guidance after baseline verification', async () => {
     const page = await readyDashboard();
-    await page.respond('MetaTagger/Runs', [{ runId: 'limited-item-apply', operation: 'Apply', outcome: 'Budget limited',
-        scope: '123456781234123412341234567890ab', invocation: 'Dashboard',
-        summary: { baselineStatus: 'Complete', backfillAuthorization: 'None', budgetLimitReached: true, budgetLimitReason: 'max-run-minutes' } }]);
+    await page.respond('MetaTagger/Runs', [runView(libraryApply, { RunId: 'limited-item-apply', ScopeLabel: 'One item', Outcome: 'Budget limited',
+        OutcomeLabel: 'Run limit reached', OutcomeTone: 'warning', Tone: 'warning', Guidance: ['RunLimitItem'],
+        Summary: { BudgetLimitReached: true, BudgetLimitReason: 'max-run-minutes', RunLimitLabel: 'maximum run time' } })]);
     const guidance = page.element('OverviewCounts').textContent;
     assert.match(guidance, /Run limit reached\. Refresh the item preview before retrying/);
     assert.doesNotMatch(guidance, /authorize backfill/);
@@ -741,10 +779,10 @@ test('Activity keeps item run-limit guidance after baseline verification', async
 
 test('overview counts use the latest run and clear when history becomes unavailable', async () => {
     const page = await readyDashboard();
-    await page.respond('MetaTagger/Runs', [{ runId: 'item-apply', operation: 'Apply', outcome: 'Partial failure',
-        scope: '123456781234123412341234567890ab', summary: {
-            itemsScanned: 7, itemsChanged: 3, writesApplied: 2, itemsSkippedLocked: 1, itemsSkippedManual: 1, failures: 1
-        } }]);
+    await page.respond('MetaTagger/Runs', [runView(libraryApply, { RunId: 'item-apply', ScopeLabel: 'One item', Outcome: 'Partial failure',
+        OutcomeLabel: 'Some items failed', OutcomeTone: 'negative', Tone: 'error', Guidance: ['PartialFailure'], Summary: {
+            ItemsScanned: 7, ItemsChanged: 3, WritesApplied: 2, ItemsSkippedLocked: 1, ItemsSkippedManual: 1, Failures: 1
+        } })]);
     assert.match(page.element('OverviewCounts').textContent, /Items with tag differences: 3.*Items updated: 2.*Items skipped for protection: 2/);
     assert.match(page.element('OverviewCounts').textContent, /One item/);
     assert.match(page.element('OverviewCounts').textContent, /Items with tag differences: 3 · Items updated: 2/);
@@ -768,8 +806,8 @@ test('the saved configuration summary follows an older successful save while new
 
 test('item rows distinguish potential stale removals from applicable removals', async () => {
     const page = await readyDashboard();
-    await page.respond('MetaTagger/Runs', [{ runId: 'r', operation: 'Preview', scope: 'Configured item types across all libraries' }]);
-    await page.respond('MetaTagger/Runs/r', { detailsAvailable: true, items: [{ itemId: 'm', outcome: 'Changes', addedTags: ['meta:genre:drama'], removedTags: [], previewRemovedTags: ['meta:year:2023'] }] });
+    await page.respond('MetaTagger/Runs', [runView({ RunId: 'r' })]);
+    await page.respond('MetaTagger/Runs/r', runView({ RunId: 'r', Items: [runItem({ ItemId: 'm', AddedTags: ['meta:genre:drama'], PreviewRemovedTags: ['meta:year:2023'] })] }));
     await page.event('ItemSearch', 'keydown', { key: 'Enter' });
     await page.respond('MetaTagger/Items', { totalCount: 1, items: [{ itemId: 'm', name: 'Movie' }] });
     assert.match(page.element('ItemList').textContent, /1 outdated tag to keep/);
@@ -780,9 +818,7 @@ test('item rows distinguish potential stale removals from applicable removals', 
 test('preview counts include an item with only stale tags kept for review without claiming an update', async () => {
     const page = dashboard();
     await page.open();
-    await page.respond('MetaTagger/Preview', { status: 'Ready', summary: {}, changes: [
-        { itemId: 'movie', itemName: 'Movie', addedTags: [], removedTags: [], previewRemovedTags: ['meta:year:2023'] }
-    ] });
+    await page.respond('MetaTagger/Preview', reviewView({ Changes: [previewChange({ PreviewRemovedTags: ['meta:year:2023'] })] }));
     assert.match(page.element('PreviewFeedback').textContent, /1 item with tag differences/);
     assert.match(page.element('PreviewFeedback').textContent, /Tags to add: 0. Tags to remove: 0/);
     assert.match(page.element('PreviewFeedback').textContent, /1 outdated tag to keep. No tags were changed/);
@@ -823,8 +859,8 @@ test('a fresh preview after saving uses the confirmed saved configuration revisi
     await page.respond('MetaTagger/ConfigurationRevision', 'new');
     await page.click('RefreshRunsButton');
     page.request('MetaTagger/Runs').resolve([]);
-    await page.respond('MetaTagger/Runs', [{ runId: 'fresh-run', operation: 'Preview', scope: 'Configured item types across all libraries', configurationRevision: 'new' }]);
-    await page.respond('MetaTagger/Runs/fresh-run', { detailsAvailable: true, items: [] });
+    await page.respond('MetaTagger/Runs', [runView({ RunId: 'fresh-run', ConfigurationRevision: 'new' })]);
+    await page.respond('MetaTagger/Runs/fresh-run', runView({ RunId: 'fresh-run', ConfigurationRevision: 'new' }));
     assert.doesNotMatch(page.element('ItemStatusSource').textContent, /Stale/);
 });
 
@@ -1070,7 +1106,7 @@ test('leaving Maintenance rejects a pending removal preview even after returning
     assert.equal(page.element('ConfirmCleanup').disabled, true);
     assert.equal(page.element('ApplyCleanupButton').disabled, true);
     await page.click('PreviewCleanupButton');
-    await page.respond('MetaTagger/Cleanup/Preview', { ...cleanupPreview, token: 'new-review' });
+    await page.respond('MetaTagger/Cleanup/Preview', { ...cleanupPreview, Token: 'new-review' });
     await confirmCleanup(page);
     await page.click('ApplyCleanupButton');
     assert.deepEqual(page.sent('MetaTagger/Cleanup/Apply')[0].body, { token: 'new-review' });
@@ -1117,9 +1153,11 @@ test('saved run action stays explicit and editing settings or opening Scheduled 
 test('Overview describes the actual latest operation once with its time and exceptional outcome', async () => {
     const page = await readyDashboard();
     await page.respond('MetaTagger/Runs', [
-        { runId: 'cleanup', operation: 'Cleanup apply', outcome: 'Uncertain', scope: 'Entire library', startedUtc: '2026-09-13T12:00:00Z',
-            summary: { itemsScanned: 7, itemsChanged: 3, writesApplied: 2, itemsSkippedLocked: 1, failures: 1, itemsRemaining: 4, budgetLimitReached: true } },
-        { runId: 'preview', operation: 'Preview', outcome: 'Completed', scope: 'Configured item types across all libraries', summary: { itemsChanged: 99 } }
+        runView({ RunId: 'cleanup', Operation: 'Cleanup apply', OperationLabel: 'Remove plugin tags', Outcome: 'Uncertain', OutcomeLabel: 'Update not confirmed',
+            OutcomeTone: 'negative', Tone: 'error', ScopeLabel: 'All libraries', LibraryPreview: false, Guidance: ['RunLimitCleanup', 'Uncertain'],
+            StartedUtc: '2026-09-13T12:00:00Z', Summary: { ItemsScanned: 7, ItemsChanged: 3, WritesApplied: 2, ItemsSkippedLocked: 1, Failures: 1,
+                ItemsRemaining: 4, BudgetLimitReached: true, PreviewOnly: false } }),
+        runView({ RunId: 'preview', Summary: { ItemsChanged: 99 } })
     ]);
     assert.match(page.element('OverviewOutcome').textContent, /Remove plugin tags.*Update not confirmed/);
     assert.match(page.element('OverviewWhen').textContent, /Sep.*13/);
@@ -1172,26 +1210,29 @@ test('a preview Inspect action targets its own item without borrowing history ap
     assert.equal(page.element('PanelActivity').hidden, true);
     assert.equal(page.element('InspectorHeading').textContent, 'Old preview');
     assert.equal(page.focused(), page.element('PreviewItemButton'));
-    await page.respond('MetaTagger/Items/movie/Preview', { status: 'Unavailable', reason: 'This item was deleted or is unavailable.' });
+    await page.respond('MetaTagger/Items/movie/Preview', { status: 'Unavailable', canApply: false, tone: 'error', reason: 'This item was deleted or is unavailable.' });
     assert.match(page.element('InspectorFeedback').textContent, /deleted or is unavailable/);
     assert.equal(page.element('ApplyItemButton').disabled, true);
     assert.equal(page.element('ApplyItemButton').disabled, true);
     assert.equal(page.sent('MetaTagger/Items/movie/Preview').length, 1);
 });
 
-test('Review falls back to one identified generation preview after a later Apply in either response order', async () => {
+// Choosing the recorded preview after a later Apply is the server's rule (ReviewViewTests). The page renders it
+// whether activity history arrives before or after the Review.
+test('Review shows the recorded generation preview the server chose after a later Apply in either response order', async () => {
     for (const previewFirst of [true, false]) {
         const page = dashboard();
         await page.open();
-        const respondPreview = () => page.respond('MetaTagger/Preview', { status: 'LatestRunApplied', summary: { runId: 'apply', runMode: 'Incremental', previewOnly: false } });
+        const generation = { RunId: 'generation', Outcome: 'Budget limited', OutcomeLabel: 'Run limit reached', OutcomeTone: 'warning', Tone: 'warning',
+            StartedUtc: '2026-09-13T12:00:00Z', Guidance: ['RunLimitContinue'],
+            Summary: { RunId: 'generation', ItemsScanned: 4, ItemsChanged: 1, BudgetLimitReached: true, ItemsRemaining: 2 } };
+        const respondPreview = () => page.respond('MetaTagger/Preview', reviewView({ Source: 'Recorded', Tone: 'warning',
+            Summary: { RunId: 'apply', PreviewOnly: false, WritesApplied: 1 }, Run: { ...generation, DetailsTruncated: true },
+            Changes: [previewChange({ ItemId: 'kept', ItemName: 'Outdated only', PreviewRemovedTags: ['meta:year:2023'] })] }));
         if (previewFirst) await respondPreview();
-        await page.respond('MetaTagger/Runs', [
-            { runId: 'apply', operation: 'Apply', outcome: 'Completed', scope: 'Configured item types across all libraries', summary: { writesApplied: 1 } },
-            { runId: 'generation', operation: 'Preview', outcome: 'Budget limited', scope: 'Configured item types across all libraries', configurationRevision: 'revision', startedUtc: '2026-09-13T12:00:00Z',
-                summary: { runMode: 'Incremental', itemsScanned: 4, itemsChanged: 1, budgetLimitReached: true, itemsRemaining: 2 } }
-        ]);
-        await page.respond('MetaTagger/Runs/generation', { runId: 'generation', detailsAvailable: true, detailsTruncated: true,
-            items: [{ itemId: 'kept', name: 'Outdated only', itemType: 'Movie', previewRemovedTags: ['meta:year:2023'] }] });
+        await page.respond('MetaTagger/Runs', [runView(libraryApply, { RunId: 'apply', Summary: { WritesApplied: 1 } }), runView(generation)]);
+        await page.respond('MetaTagger/Runs/generation', runView({ ...generation, DetailsTruncated: true,
+            Items: [runItem({ ItemId: 'kept', Name: 'Outdated only', AddedTags: [], PreviewRemovedTags: ['meta:year:2023'] })] }));
         if (!previewFirst) await respondPreview();
         assert.match(page.element('OverviewOutcome').textContent, /Apply tag changes/);
         assert.match(page.element('PreviewContext').textContent, /tag preview.*Sep.*13/i);
@@ -1209,12 +1250,16 @@ test('Review falls back to one identified generation preview after a later Apply
 test('saving a new revision cannot revive cached direct preview differences', async () => {
     const page = dashboard();
     await page.open();
-    await page.respond('MetaTagger/Preview', { ...preview, summary: { runId: 'direct', configurationRevision: 'revision', previewOnly: true, runMode: 'Incremental' } });
+    await page.respond('MetaTagger/Preview', reviewView({ ...preview, Run: { RunId: 'direct' } }));
     await page.edit('GeneratedTagPrefix', 'fresh');
     await page.event('MetaTaggerConfigForm', 'submit');
     await page.respond('load-settings', {});
     await page.respond('save-settings', {});
     await page.respond('MetaTagger/ConfigurationRevision', 'fresh-revision');
+    assert.equal(page.element('PreviewChanges').children.length, 0);
+    // The save asks the server again; it now judges the direct preview against the new revision.
+    assert.equal(page.sent('MetaTagger/Preview').length, 2);
+    await page.respond('MetaTagger/Preview', reviewView({ Status: 'Stale', Changes: [], Run: { RunId: 'direct' } }));
     assert.equal(page.element('PreviewChanges').children.length, 0);
     assert.match(page.element('PreviewFeedback').textContent, /Settings changed after this preview/);
 });
@@ -1222,10 +1267,10 @@ test('saving a new revision cannot revive cached direct preview differences', as
 test('an interrupted preview keeps its incomplete, protection, and failure context beside empty differences', async () => {
     const page = dashboard();
     await page.open();
-    await page.respond('MetaTagger/Preview', { status: 'NoChanges', changes: [], summary: {
-        runId: 'cancelled', previewOnly: true, runMode: 'Incremental', configurationRevision: 'revision', outcome: 'Cancelled',
-        itemsScanned: 2, itemsSkippedLocked: 1, failures: 1, lastRunUtc: '2026-09-13T12:00:00Z'
-    } });
+    const summary = { RunId: 'cancelled', Outcome: 'Cancelled', OutcomeLabel: 'Stopped', Tone: 'error', ItemsScanned: 2, ItemsSkippedLocked: 1, Failures: 1 };
+    await page.respond('MetaTagger/Preview', reviewView({ Status: 'NoChanges', Tone: 'error', Changes: [], Summary: summary, Run: {
+        RunId: 'cancelled', Outcome: 'Cancelled', OutcomeLabel: 'Stopped', OutcomeTone: 'warning', Tone: 'error', Incomplete: 'Stopped', Summary: summary
+    } }));
     assert.match(page.element('PreviewContext').textContent, /Stopped.*incomplete/);
     assert.match(page.element('PreviewContext').textContent, /Items skipped for protection: 1.*Failures: 1/);
     assert.equal(page.element('PreviewChanges').children.length, 0);
@@ -1235,11 +1280,12 @@ test('a newer direct generation preview survives late older history without merg
     const page = dashboard();
     await page.open();
     await page.go('Settings');
-    await page.respond('MetaTagger/Preview', { status: 'Ready', summary: {
-        runId: 'newer', previewOnly: true, runMode: 'Incremental', configurationRevision: 'revision', lastRunUtc: '2026-09-14T12:00:00Z'
-    }, changes: [{ itemId: 'newer-item', itemName: 'New generation', addedTags: ['meta:year:2026'] }] });
-    await page.respond('MetaTagger/Runs', [{ runId: 'older', operation: 'Preview', scope: 'Configured item types across all libraries', configurationRevision: 'revision', startedUtc: '2026-09-13T12:00:00Z' }]);
-    await page.respond('MetaTagger/Runs/older', { detailsAvailable: true, items: [{ itemId: 'old-item', name: 'Old generation', removedTags: ['meta:year:2025'] }] });
+    const summary = { RunId: 'newer', LastRunUtc: '2026-09-14T12:00:00Z' };
+    await page.respond('MetaTagger/Preview', reviewView({ Summary: summary, Run: { RunId: 'newer', StartedUtc: '2026-09-14T12:00:00Z', Summary: summary },
+        Changes: [previewChange({ ItemId: 'newer-item', ItemName: 'New generation', AddedTags: ['meta:year:2026'] })] }));
+    await page.respond('MetaTagger/Runs', [runView({ RunId: 'older' })]);
+    await page.respond('MetaTagger/Runs/older', runView({ RunId: 'older',
+        Items: [runItem({ ItemId: 'old-item', Name: 'Old generation', AddedTags: [], RemovedTags: ['meta:year:2025'] })] }));
     assert.match(page.element('PreviewRunId').textContent, /Run newer/);
     assert.match(page.element('PreviewChanges').textContent, /New generation/);
     assert.doesNotMatch(page.element('PreviewChanges').textContent, /Old generation/);
@@ -1250,12 +1296,11 @@ test('a newer direct generation preview survives late older history without merg
 test('cleanup previews and unavailable retained details never masquerade as an empty generation preview', async () => {
     const page = dashboard();
     await page.open();
-    await page.respond('MetaTagger/Preview', { status: 'NoChanges', summary: { runId: 'cleanup', previewOnly: true, runMode: 'ClearGeneratedTags' } });
-    await page.respond('MetaTagger/Runs', [
-        { runId: 'cleanup', operation: 'Cleanup preview', scope: 'Entire library' },
-        { runId: 'generation', operation: 'Preview', scope: 'Configured item types across all libraries', configurationRevision: 'revision', summary: { itemsChanged: 8 } }
-    ]);
-    await page.respond('MetaTagger/Runs/generation', { detailsAvailable: false, items: [] });
+    await page.respond('MetaTagger/Preview', reviewView({ Status: 'DetailsUnavailable', Source: 'Recorded', Changes: [],
+        Summary: { RunId: 'cleanup', RunMode: 'ClearGeneratedTags' }, Run: { RunId: 'generation', DetailsAvailable: false, Summary: { ItemsChanged: 8 } } }));
+    const cleanup = { RunId: 'cleanup', Operation: 'Cleanup preview', OperationLabel: 'Preview tag removal', ScopeLabel: 'All libraries', LibraryPreview: false };
+    await page.respond('MetaTagger/Runs', [runView(cleanup), runView({ RunId: 'generation', Summary: { ItemsChanged: 8 } })]);
+    await page.respond('MetaTagger/Runs/generation', runView({ RunId: 'generation', DetailsAvailable: false, Summary: { ItemsChanged: 8 } }));
     assert.match(page.element('PreviewRunId').textContent, /Run generation/);
     assert.match(page.element('PreviewFeedback').textContent, /details are unavailable/);
     assert.doesNotMatch(page.element('PreviewFeedback').textContent, /No tag differences/);
@@ -1297,7 +1342,7 @@ test('correcting an invalid conditional value keeps its editor reachable through
 
 test('expanding run cards keeps each response with its own card', async () => {
     const page = await readyDashboard();
-    await page.respond('MetaTagger/Runs', [{ runId: 'a', operation: 'Apply' }, { runId: 'b', operation: 'Apply' }]);
+    await page.respond('MetaTagger/Runs', [runView(libraryApply, { RunId: 'a' }), runView(libraryApply, { RunId: 'b' })]);
     await page.activate(feedToggle(page, 'a'));
     const first = page.request('MetaTagger/Runs/a');
     assert.equal(feedToggle(page, 'a').getAttribute('aria-expanded'), 'true');
@@ -1306,8 +1351,8 @@ test('expanding run cards keeps each response with its own card', async () => {
     await page.activate(feedToggle(page, 'b'));
     assert.equal(feedToggle(page, 'a').getAttribute('aria-expanded'), 'true');
     assert.equal(feedToggle(page, 'b').getAttribute('aria-expanded'), 'true');
-    await page.respond('MetaTagger/Runs/b', { detailsAvailable: true, items: [{ name: 'Second result' }] });
-    first.resolve({ detailsAvailable: true, items: [{ name: 'First result' }] });
+    await page.respond('MetaTagger/Runs/b', runView(libraryApply, { RunId: 'b', Items: [runItem({ Name: 'Second result' })] }));
+    first.resolve(runView(libraryApply, { RunId: 'a', Items: [runItem({ Name: 'First result' })] }));
     await page.event('RunFeed', 'blur');
     assert.match(feedItems(page, 'b').textContent, /Second result/);
     assert.doesNotMatch(feedItems(page, 'b').textContent, /First result/);
@@ -1467,9 +1512,9 @@ test('Inspect groups missing recorded additions inline and refresh removes the e
     assert.match(details.textContent, /Other tags to keep.*edited-drama/);
     assert.equal(page.sent('MetaTagger/RunHandles/Items/movie/Apply').length, 0);
     await page.click('ApplyItemButton');
-    await page.respond('MetaTagger/RunHandles/Items/movie/Apply', { runId: 'item-run', itemId: 'movie', state: 'Queued' });
+    await page.respond('MetaTagger/RunHandles/Items/movie/Apply', runningStatus({ RunId: 'item-run', ItemId: 'movie', State: 'Queued' }));
     await page.tick();
-    await page.respond('MetaTagger/RunHandles/item-run', { runId: 'item-run', itemId: 'movie', state: 'Completed', summary: { outcome: 'Completed', writesApplied: 1 } });
+    await page.respond('MetaTagger/RunHandles/item-run', runStatus({ RunId: 'item-run', ItemId: 'movie', ScopeLabel: 'One item', Summary: { RunId: 'item-run', WritesApplied: 1 } }));
     await page.click('PreviewItemButton');
     await page.respond('MetaTagger/Items/movie/Preview', { ownedTags: ['meta:genre:drama', 'meta:year:2024'] });
     assert.doesNotMatch(details.textContent, /missing|add them again/);
@@ -1494,9 +1539,9 @@ test('selected-item removal explains already absent tags without enabling an emp
     await page.click('PreviewItemButton');
     await page.respond('MetaTagger/Items/movie/Preview', { missingRecordedTags: ['meta:genre:drama'] });
     await page.click('ClearItemButton');
-    await page.respond('MetaTagger/Cleanup/Preview', {
-        itemId: 'movie', summary: { itemsChanged: 0 }, changes: [], missingRecordedTags: ['meta:genre:drama', 'meta:year:2024']
-    });
+    await page.respond('MetaTagger/Cleanup/Preview', cleanupView({
+        ItemId: 'movie', Token: null, Summary: { ItemsChanged: 0 }, Changes: [], MissingRecordedTags: ['meta:genre:drama', 'meta:year:2024']
+    }));
     assert.match(page.element('CleanupChanges').textContent, /meta:genre:drama.*meta:year:2024.*already absent.*need no removal/);
     assert.equal(page.element('ConfirmCleanup').disabled, true);
     assert.equal(page.element('ApplyCleanupButton').disabled, true);
@@ -1548,7 +1593,8 @@ test('partial removal reports updated items without claiming all removals succee
     await page.respond('MetaTagger/Cleanup/Preview', cleanupPreview);
     await confirmCleanup(page);
     await page.click('ApplyCleanupButton');
-    await page.respond('MetaTagger/Cleanup/Apply', { writesApplied: 1, failures: 1, outcome: 'Partial failure' });
+    await page.respond('MetaTagger/Cleanup/Apply', summaryView({ PreviewOnly: false, WritesApplied: 1, Failures: 1,
+        Outcome: 'Partial failure', OutcomeLabel: 'Some items failed', Tone: 'error' }));
     assert.match(page.element('CleanupFeedback').textContent, /Items updated: 1.*unfinished removals.*1 failure/);
     assert.doesNotMatch(page.element('CleanupFeedback').textContent, /Removed the previewed plugin tags/);
     assert.equal(page.element('CleanupFeedback').getAttribute('role'), 'alert');
@@ -1558,10 +1604,11 @@ test('partial removal reports updated items without claiming all removals succee
 test('incomplete preview uses a warning and limits its empty-result claim to checked items', async () => {
     const page = dashboard();
     await page.open();
-    await page.respond('MetaTagger/Preview', { status: 'NoChanges', changes: [], summary: {
-        runId: 'limited', previewOnly: true, runMode: 'Incremental', configurationRevision: 'revision',
-        outcome: 'Budget limited', budgetLimitReached: true, itemsScanned: 2
-    } });
+    const summary = { RunId: 'limited', Outcome: 'Budget limited', OutcomeLabel: 'Run limit reached', Tone: 'warning', BudgetLimitReached: true, ItemsScanned: 2 };
+    await page.respond('MetaTagger/Preview', reviewView({ Status: 'NoChanges', Tone: 'warning', Changes: [], Summary: summary, Run: {
+        RunId: 'limited', Outcome: 'Budget limited', OutcomeLabel: 'Run limit reached', OutcomeTone: 'warning', Tone: 'warning',
+        Guidance: ['RunLimitContinue'], Summary: summary
+    } }));
     assert.equal(page.element('PreviewContext').getAttribute('data-feedback-tone'), 'warning');
     assert.match(page.element('PreviewContext').textContent, /same settings to continue/);
     assert.match(page.element('PreviewFeedback').textContent, /in the items checked/);
@@ -1582,7 +1629,7 @@ test('item feedback distinguishes blocked settings from protection and clears an
     const page = await readyDashboard();
     await page.activate(page.element('PreviewChanges').children[0].children.at(-1));
     await page.click('PreviewItemButton');
-    await page.respond('MetaTagger/Items/movie/Preview', { status: 'InvalidSettings', reason: 'The generated and manual prefixes must be different.' });
+    await page.respond('MetaTagger/Items/movie/Preview', { status: 'InvalidSettings', canApply: false, tone: 'error', reason: 'The generated and manual prefixes must be different.' });
     assert.equal(page.element('InspectorFeedback').getAttribute('role'), 'alert');
     assert.equal(page.element('InspectorFeedback').getAttribute('data-feedback-tone'), 'error');
     assert.equal(page.element('ApplyItemButton').disabled, true);
@@ -1591,11 +1638,11 @@ test('item feedback distinguishes blocked settings from protection and clears an
     assert.equal(page.element('InspectorFeedback').getAttribute('role'), 'status');
     assert.equal(page.element('InspectorFeedback').getAttribute('data-feedback-tone'), 'neutral');
     assert.match(page.element('InspectorFeedback').textContent, /Checking/);
-    await page.respond('MetaTagger/Items/movie/Preview', { status: 'Protected', reason: 'Jellyfin metadata lock protects this item.' });
+    await page.respond('MetaTagger/Items/movie/Preview', { status: 'Protected', canApply: false, tone: 'neutral', reason: 'Jellyfin metadata lock protects this item.' });
     assert.equal(page.element('InspectorFeedback').getAttribute('data-feedback-tone'), 'neutral');
     assert.equal(page.element('ApplyItemButton').disabled, true);
     await page.click('PreviewItemButton');
-    await page.respond('MetaTagger/Items/movie/Preview', { status: 'Changes', token: 'fresh', addedTags: ['meta:year:2026'] });
+    await page.respond('MetaTagger/Items/movie/Preview', { status: 'Changes', canApply: true, tone: 'neutral', token: 'fresh', addedTags: ['meta:year:2026'] });
     assert.equal(page.element('ItemApplyHelp').hidden, false);
     assert.equal(page.element('ApplyItemButton').disabled, false);
     await page.edit('EnableGenres', true);
@@ -1605,7 +1652,7 @@ test('item feedback distinguishes blocked settings from protection and clears an
 
 test('run card failures clear on retry and incomplete retained results receive a warning', async () => {
     const page = await readyDashboard();
-    await page.respond('MetaTagger/Runs', [{ runId: 'history', operation: 'Apply', outcome: 'Completed' }]);
+    await page.respond('MetaTagger/Runs', [runView(libraryApply, { RunId: 'history' })]);
     await page.activate(feedToggle(page, 'history'));
     await page.fail('MetaTagger/Runs/history');
     assert.equal(feedStatus(page, 'history').getAttribute('role'), 'alert');
@@ -1613,23 +1660,25 @@ test('run card failures clear on retry and incomplete retained results receive a
     await page.activate(feedRetry(page, 'history'));
     assert.equal(feedStatus(page, 'history').getAttribute('role'), 'status');
     assert.equal(feedStatus(page, 'history').getAttribute('data-feedback-tone'), 'neutral');
-    await page.respond('MetaTagger/Runs/history', { outcome: 'Completed', detailsAvailable: true, detailsTruncated: true, items: [] });
+    await page.respond('MetaTagger/Runs/history', runView(libraryApply, { RunId: 'history', DetailsTruncated: true }));
     assert.equal(feedStatus(page, 'history').getAttribute('data-feedback-tone'), 'warning');
     assert.match(feedStatus(page, 'history').textContent, /Some item details were not retained/);
     await page.click('RefreshRunsButton');
-    await page.respond('MetaTagger/Runs', [{ runId: 'history', operation: 'Apply', outcome: 'Completed' }, { runId: 'complete', operation: 'Apply', outcome: 'Completed' }]);
+    await page.respond('MetaTagger/Runs', [runView(libraryApply, { RunId: 'history' }), runView(libraryApply, { RunId: 'complete' })]);
     await page.activate(feedToggle(page, 'complete'));
-    await page.respond('MetaTagger/Runs/complete', { outcome: 'Completed', detailVersion: 1, recordedRules: {}, detailsAvailable: true, items: [] });
+    await page.respond('MetaTagger/Runs/complete', runView(libraryApply, { RunId: 'complete' }));
     assert.equal(feedStatus(page, 'complete').getAttribute('data-feedback-tone'), 'neutral');
 });
 test('history continuation guidance requires a new approval for cleanup and single-item runs', async () => {
-    for (const [operation, scope, expected] of [
-        ['Cleanup apply', 'Entire library', /Preview tag removal again, then confirm/],
-        ['Apply', 'movie', /Refresh the item preview/],
-        ['Preview', 'Configured item types across all libraries', /same action with the same settings/]
+    for (const [operation, label, scope, code, expected] of [
+        ['Cleanup apply', 'Remove plugin tags', 'All libraries', 'RunLimitCleanup', /Preview tag removal again, then confirm/],
+        ['Apply', 'Apply tag changes', 'One item', 'RunLimitItem', /Refresh the item preview/],
+        ['Preview', 'Preview tag changes', 'Selected item types across all libraries', 'RunLimitContinue', /same action with the same settings/]
     ]) {
         const page = await readyDashboard();
-        await page.respond('MetaTagger/Runs', [{ runId: 'limited', operation, scope, outcome: 'Budget limited', summary: { budgetLimitReached: true } }]);
+        await page.respond('MetaTagger/Runs', [runView({ RunId: 'limited', Operation: operation, OperationLabel: label, ScopeLabel: scope, LibraryPreview: false,
+            Outcome: 'Budget limited', OutcomeLabel: 'Run limit reached', OutcomeTone: 'warning', Tone: 'warning', Guidance: [code],
+            Summary: { BudgetLimitReached: true } })]);
         assert.match(page.element('OverviewCounts').textContent, expected);
     }
 });
@@ -1637,20 +1686,21 @@ test('history continuation guidance requires a new approval for cleanup and sing
 test('outdated tags kept by policy stay neutral in Proposed changes, Items, and Earlier activity', async () => {
     const page = dashboard();
     await page.open();
-    const item = { itemId: 'movie', itemName: 'Movie', previewRemovedTags: ['meta:year:2025'] };
-    await page.respond('MetaTagger/Preview', { status: 'Ready', summary: {}, changes: [item] });
+    const outdated = ['meta:year:2025'];
+    await page.respond('MetaTagger/Preview', reviewView({ Changes: [previewChange({ PreviewRemovedTags: outdated })] }));
     const review = page.element('PreviewChanges').children[0];
     assert.equal(review.children[1].children.find(child => child.textContent.includes('outdated kept')).getAttribute('data-feedback-tone'), undefined);
     await page.activate(review.children.at(-1));
     await page.click('PreviewItemButton');
-    await page.respond('MetaTagger/Items/movie/Preview', { status: 'Changes', previewRemovedTags: item.previewRemovedTags });
+    await page.respond('MetaTagger/Items/movie/Preview', { status: 'Changes', canApply: true, tone: 'neutral', previewRemovedTags: outdated });
     const inspector = page.element('InspectorDetails').children[0];
     assert.equal(inspector.getAttribute('data-feedback-tone'), undefined);
     assert.equal(page.element('ApplyItemButton').disabled, false);
-    await page.respond('MetaTagger/Runs', [{ runId: 'kept', operation: 'Apply' }]);
+    await page.respond('MetaTagger/Runs', [runView(libraryApply, { RunId: 'kept' })]);
     await page.go('Activity');
     await page.activate(feedToggle(page, 'kept'));
-    await page.respond('MetaTagger/Runs/kept', { detailsAvailable: true, items: [item] });
+    await page.respond('MetaTagger/Runs/kept', runView(libraryApply, { RunId: 'kept',
+        Items: [runItem({ ItemId: 'movie', Name: 'Movie', AddedTags: [], KeptTags: [], PreviewRemovedTags: outdated })] }));
     const history = feedItems(page, 'kept').children[0].children.find(child => child.textContent.includes('Outdated tags to keep'));
     assert.equal(history.getAttribute('data-feedback-tone'), undefined);
 });
@@ -1694,12 +1744,12 @@ test('cleanup search errors appear beside search and clear when searching again'
 test('settings example uses error treatment for invalid settings and clears it for recalculation', async () => {
     const page = await readyDashboard();
     await chooseExample(page, { itemId: 'a', name: 'Example', itemType: 'Movie' });
-    await page.respond('MetaTagger/Example', { status: 'InvalidSettings', reason: 'The generated and manual prefixes must be different.' });
+    await page.respond('MetaTagger/Example', { status: 'InvalidSettings', canApply: false, tone: 'error', reason: 'The generated and manual prefixes must be different.' });
     assert.equal(page.element('ExampleFeedback').getAttribute('role'), 'alert');
     await page.edit('EnableGenres', true);
     assert.equal(page.element('ExampleFeedback').getAttribute('data-feedback-tone'), 'neutral');
     await page.tick();
-    await page.respond('MetaTagger/Example', { status: 'Changes', generatedTags: ['meta:genre:drama'] });
+    await page.respond('MetaTagger/Example', { status: 'Changes', canApply: true, tone: 'neutral', generatedTags: ['meta:genre:drama'] });
     assert.equal(page.element('ExampleFeedback').getAttribute('role'), 'status');
     assert.match(page.element('ExampleFeedback').textContent, /including unsaved changes.*Nothing was saved/);
 });
@@ -1728,7 +1778,7 @@ test('artwork loads without a stored image flag and falls back from episode to s
 test('preview-result inspection requests artwork immediately and adds parent fallback from inspection', async () => {
     const page = dashboard();
     await page.open();
-    await page.respond('MetaTagger/Preview', { status: 'Ready', changes: [{ itemId: 'episode', itemName: 'Pilot', itemType: 'Episode', addedTags: ['meta:genre:drama'] }], summary: {} });
+    await page.respond('MetaTagger/Preview', reviewView({ Changes: [previewChange({ ItemId: 'episode', ItemName: 'Pilot', ItemType: 'Episode', AddedTags: ['meta:genre:drama'] })] }));
     await page.go('Activity');
     const article = page.element('PreviewChanges').children[0];
     await page.activate(article.children.find(child => child.textContent === 'Preview this item'));
@@ -1823,13 +1873,11 @@ test('live item filters search without a button and retry preserves the failed p
 test('proposed tag counts expose feedback tones while the overview heading stays unstyled', async () => {
     const page = dashboard();
     await page.open();
-    await page.respond('MetaTagger/Preview', { status: 'Ready', summary: {}, changes: [
-        { itemId: 'movie', itemName: 'Movie', addedTags: ['meta:year:2026'], removedTags: ['meta:year:2025'] }
-    ] });
+    await page.respond('MetaTagger/Preview', reviewView({ Changes: [previewChange({ AddedTags: ['meta:year:2026'], RemovedTags: ['meta:year:2025'] })] }));
     const deltas = page.element('PreviewChanges').children[0].children[1].children;
     assert.equal(deltas.find(child => child.textContent === '+1').getAttribute('data-feedback-tone'), 'positive');
     assert.equal(deltas.find(child => child.textContent === '\u22121').getAttribute('data-feedback-tone'), 'negative');
-    await page.respond('MetaTagger/Runs', [{ runId: 'finished', operation: 'Preview', outcome: 'Completed', summary: {} }]);
+    await page.respond('MetaTagger/Runs', [runView({ RunId: 'finished' })]);
     assert.equal(page.element('OverviewOutcome').getAttribute('data-feedback-tone'), undefined);
     assert.doesNotMatch(markup, /data-tone/);
 });
@@ -1852,11 +1900,11 @@ test('proposed and earlier-activity thumbnails share lazy loading and missing-ar
     assert.match(reviewArtwork.children[1].src, /Items\/movie\/Images\/Primary/);
     assert.equal(reviewArtwork.children[1].loading, 'lazy');
     assert.equal(reviewArtwork.children[1].alt, '');
-    await page.respond('MetaTagger/Runs', [{ runId: 'recorded', operation: 'Apply', outcome: 'Completed' }]);
+    await page.respond('MetaTagger/Runs', [runView(libraryApply, { RunId: 'recorded' })]);
     await page.activate(feedToggle(page, 'recorded'));
-    await page.respond('MetaTagger/Runs/recorded', { detailsAvailable: true, scope: 'One item', outcome: 'Completed',
-        summary: { itemsScanned: 1, itemsChanged: 1, writesApplied: 0, itemsSkippedLocked: 2, itemsSkippedManual: 1, failures: 0, itemsRemaining: 4 },
-        items: [{ itemId: 'movie', name: 'Movie', itemType: 'Movie' }] });
+    await page.respond('MetaTagger/Runs/recorded', runView(libraryApply, { RunId: 'recorded', ScopeLabel: 'One item',
+        Summary: { ItemsScanned: 1, ItemsChanged: 1, WritesApplied: 0, ItemsSkippedLocked: 2, ItemsSkippedManual: 1, Failures: 0, ItemsRemaining: 4 },
+        Items: [runItem({ ItemId: 'movie', Name: 'Movie', ItemType: 'Movie' })] }));
     const artwork = feedItems(page, 'recorded').children[0].children[0].children[0];
     assert.match(artwork.children[1].src, /Items\/movie\/Images\/Primary/);
     artwork.children[1].dispatch('error');
@@ -1885,7 +1933,7 @@ test('Inspect displays missing source reasons and lookup failures', async () => 
     await page.activate(page.element('PreviewChanges').children[0].children.at(-1));
     await page.click('PreviewItemButton');
     await page.respond('MetaTagger/Items/movie/Preview', {
-        status: 'Failed', reason: 'Jellyfin could not read this item\'s tracks. No tags changed.',
+        status: 'Failed', canApply: true, tone: 'error', reason: 'Jellyfin could not read this item\'s tracks. No tags changed.',
         sourceExplanations: [
             { source: 'audio-language', status: 'LookupFailed', reason: 'Track lookup failed. Check the server log.' },
             { source: 'subtitle-language', status: 'Disabled', reason: 'This source is off in these settings.' },
@@ -1917,13 +1965,13 @@ test('Settings example shows recorded mappings and reasons for sources without t
 
 test('Earlier activity displays source explanations from the recorded run', async () => {
     const page = await readyDashboard();
-    await page.respond('MetaTagger/Runs', [{ runId: 'sources', operation: 'Preview', outcome: 'Completed', summary: {} }]);
+    await page.respond('MetaTagger/Runs', [runView({ RunId: 'sources', LibraryPreview: false })]);
     await page.activate(feedToggle(page, 'sources'));
-    await page.respond('MetaTagger/Runs/sources', { detailsAvailable: true, items: [
-        { name: 'Series', outcome: 'Up to date', sourceExplanations: [
-            { source: 'audio-language', status: 'NoItemTracks', reason: 'This series has no tracks of its own. Episode languages are not combined onto the series.' }
-        ] }
-    ] });
+    await page.respond('MetaTagger/Runs/sources', runView({ RunId: 'sources', LibraryPreview: false, Items: [
+        runItem({ Name: 'Series', ItemType: 'Series', Outcome: 'Up to date', OutcomeLabel: 'No tag differences', OutcomeTone: 'positive', AddedTags: [],
+            SourceExplanations: [{ Source: 'audio-language', Status: 'NoItemTracks',
+                Reason: 'This series has no tracks of its own. Episode languages are not combined onto the series.' }] })
+    ] }));
     assert.match(feedItems(page, 'sources').textContent, /Audio languages.*series has no tracks.*Episode languages are not combined/);
     assert.equal(page.sent('MetaTagger/RunHandles/Items/movie/Apply').length, 0);
 });
@@ -2002,12 +2050,13 @@ test('direct item Apply needs no check and can cancel its queued run', async () 
     await page.click('ApplyItemButton');
     await page.click('ApplyItemButton');
     assert.equal(page.sent('MetaTagger/RunHandles/Items/movie/Apply').length, 1);
-    await page.respond('MetaTagger/RunHandles/Items/movie/Apply', { runId: 'queued', itemId: 'movie', state: 'Queued' });
+    await page.respond('MetaTagger/RunHandles/Items/movie/Apply', runningStatus({ RunId: 'queued', ItemId: 'movie', State: 'Queued' }));
     assert.match(page.element('ItemRunFeedback').textContent, /Waiting for another run/);
     await page.click('StopItemButton');
     await page.respond('MetaTagger/RunHandles/queued', undefined);
     await page.tick();
-    await page.respond('MetaTagger/RunHandles/queued', { runId: 'queued', itemId: 'movie', state: 'Cancelled', summary: { outcome: 'Cancelled', writesApplied: 0 } });
+    await page.respond('MetaTagger/RunHandles/queued', runStatus({ RunId: 'queued', ItemId: 'movie', State: 'Cancelled', ScopeLabel: 'One item', WritesApplied: 0,
+        Summary: { RunId: 'queued', Outcome: 'Cancelled', OutcomeLabel: 'Stopped', Tone: 'warning', WritesApplied: 0 } }));
     assert.match(page.element('ItemRunFeedback').textContent, /Stopped.*Items updated: 0/);
     assert.equal(page.element('StopItemButton').disabled, true);
     assert.equal(page.element('ApplyItemButton').disabled, false);
@@ -2020,11 +2069,11 @@ test('Apply ignores an obsolete check and keeps its lifecycle through draft edit
     const oldCheck = page.request('MetaTagger/Items/movie/Preview');
     await page.click('ApplyItemButton');
     await page.edit('GeneratedTagPrefix', 'draft');
-    await page.respond('MetaTagger/RunHandles/Items/movie/Apply', { runId: 'current', itemId: 'movie', state: 'Running' });
+    await page.respond('MetaTagger/RunHandles/Items/movie/Apply', runningStatus({ RunId: 'current', ItemId: 'movie' }));
     oldCheck.resolve({ status: 'Changes', addedTags: ['obsolete'] });
     await page.tick();
     assert.doesNotMatch(page.element('InspectorDetails').textContent, /obsolete/);
-    await page.respond('MetaTagger/RunHandles/current', { runId: 'current', itemId: 'movie', state: 'Completed', summary: { outcome: 'Completed', writesApplied: 1 } });
+    await page.respond('MetaTagger/RunHandles/current', runStatus({ RunId: 'current', ItemId: 'movie', ScopeLabel: 'One item', Summary: { RunId: 'current', WritesApplied: 1 } }));
     assert.match(page.element('ItemRunFeedback').textContent, /Items updated: 1/);
     assert.equal(page.element('GeneratedTagPrefix').value, 'draft');
     assert.equal(page.element('ApplyItemButton').disabled, true);
@@ -2038,9 +2087,9 @@ test('reopening recovers a queued item run and obsolete start responses cannot r
     const obsoleteStart = page.request('MetaTagger/RunHandles/Items/movie/Apply');
     await page.event('MetaTaggerConfigPage', 'pagehide');
     await page.event('MetaTaggerConfigPage', 'pageshow');
-    await page.respond('MetaTagger/RunHandles/Current', { runId: 'recovered', itemId: 'movie', state: 'Queued' });
+    await page.respond('MetaTagger/RunHandles/Current', runningStatus({ RunId: 'recovered', ItemId: 'movie', State: 'Queued' }));
     await page.respond('load-settings', { IsEnabled: true, GeneratedTagPrefix: 'meta', ManualTagPrefix: 'manual', TagSeparator: ':' });
-    obsoleteStart.resolve({ runId: 'obsolete', itemId: 'movie', state: 'Running' });
+    obsoleteStart.resolve(runningStatus({ RunId: 'obsolete', ItemId: 'movie' }));
     await page.tick();
     assert.equal(page.sent('MetaTagger/RunHandles/recovered').length, 1);
     assert.equal(page.sent('MetaTagger/RunHandles/obsolete').length, 0);
@@ -2075,7 +2124,8 @@ test('library Apply renders uncertain writes from the handle after checkpoint fa
     await page.click('RunApplyButton');
     await page.respond('MetaTagger/RunHandles/Apply', applying);
     await page.tick();
-    await page.respond('MetaTagger/RunHandles/saved', { runId: 'saved', state: 'Uncertain', summary: { outcome: 'Uncertain', writesApplied: 1 } });
+    await page.respond('MetaTagger/RunHandles/saved', runStatus({ RunId: 'saved', State: 'Uncertain', Guidance: ['Uncertain'],
+        Summary: { RunId: 'saved', Outcome: 'Uncertain', OutcomeLabel: 'Update not confirmed', Tone: 'error', WritesApplied: 1 } }));
     assert.match(page.element('TaskFeedback').textContent, /Items updated: 1/);
     assert.match(page.element('TaskFeedback').textContent, /could not be confirmed/);
     assert.equal(page.element('TaskFeedback').getAttribute('data-feedback-tone'), 'error');
@@ -2097,11 +2147,11 @@ test('a late Stop failure cannot overwrite confirmed item writes', async () => {
     const page = await readyDashboard();
     await page.activate(page.element('PreviewChanges').children[0].children.at(-1));
     await page.click('ApplyItemButton');
-    await page.respond('MetaTagger/RunHandles/Items/movie/Apply', { runId: 'run', itemId: 'movie', state: 'Running' });
+    await page.respond('MetaTagger/RunHandles/Items/movie/Apply', runningStatus({ RunId: 'run', ItemId: 'movie' }));
     await page.click('StopItemButton');
     const stop = page.request('MetaTagger/RunHandles/run');
     await page.tick();
-    await page.respond('MetaTagger/RunHandles/run', { runId: 'run', itemId: 'movie', state: 'Completed', summary: { outcome: 'Completed', writesApplied: 1 } });
+    await page.respond('MetaTagger/RunHandles/run', runStatus({ RunId: 'run', ItemId: 'movie', ScopeLabel: 'One item', Summary: { RunId: 'run', WritesApplied: 1 } }));
     stop.reject(new Error('delayed stop failure'));
     await page.event('StopItemButton', 'blur');
     assert.match(page.element('ItemRunFeedback').textContent, /Items updated: 1/);
@@ -2117,7 +2167,7 @@ test('a late library Stop failure cannot overwrite confirmed Apply writes', asyn
     const stop = page.request('MetaTagger/RunHandles/saved');
     await page.tick();
     await page.respond('MetaTagger/RunHandles/saved', applied);
-    await page.respond('MetaTagger/Runs', [{ invocation: 'MetaTaggerApplyTags', configurationRevision: 'revision', startedUtc: '2026-10-03T12:00:01Z', outcome: 'Completed', summary: { outcome: 'Completed', writesApplied: 1 } }]);
+    await page.respond('MetaTagger/Runs', [savedRun]);
     stop.reject(new Error('delayed stop failure'));
     await page.event('StopPreviewButton', 'blur');
     assert.match(page.element('TaskFeedback').textContent, /Items updated: 1/);
@@ -2141,14 +2191,15 @@ test('an obsolete library result failure cannot mark a newer run as failed', asy
 
 test('cooldown skips show no generation and explain eligibility in the latest run and Earlier activity', async () => {
     const page = await readyDashboard();
-    const skip = { runId: 'cooldown', operation: 'Automatic run', outcome: 'Skipped: cooldown', invocation: 'PostScan',
-        scope: 'Configured item types across all libraries', summary: { itemsScanned: 0, writesApplied: 0 } };
+    const skip = runView({ RunId: 'cooldown', Operation: 'Automatic run', OperationLabel: 'Automatic run', Outcome: 'Skipped: cooldown',
+        OutcomeLabel: 'Skipped: cooldown', OutcomeTone: 'neutral', Tone: 'neutral', Invocation: 'PostScan', LibraryPreview: false,
+        Guidance: ['CooldownSkipped'], Summary: { ItemsScanned: 0, WritesApplied: 0 } });
     await page.respond('MetaTagger/Runs', [skip]);
     assert.match(page.element('OverviewOutcome').textContent, /Automatic run.*Skipped: cooldown/);
     assert.match(page.element('OverviewCounts').textContent, /No items checked or tags changed/);
     assert.match(page.element('OverviewCounts').textContent, /next library scan/);
     await page.activate(feedToggle(page, 'cooldown'));
-    await page.respond('MetaTagger/Runs/cooldown', { ...skip, detailsAvailable: true, items: [] });
+    await page.respond('MetaTagger/Runs/cooldown', skip);
     assert.match(feedStatus(page, 'cooldown').textContent, /No items checked or tags changed/);
 });
 test('lost library Apply response recovers the current run without allowing duplicate starts', async () => {
@@ -2159,12 +2210,12 @@ test('lost library Apply response recovers the current run without allowing dupl
     assert.equal(page.element('RunApplyButton').disabled, true);
     await page.click('RunApplyButton');
     assert.equal(page.sent('MetaTagger/RunHandles/Apply').length, 1);
-    await page.respond('MetaTagger/RunHandles/Current', { ...applying, itemsScanned: 25 });
+    await page.respond('MetaTagger/RunHandles/Current', { ...applying, ItemsScanned: 25 });
     assert.match(page.element('TaskFeedback').textContent, /Applying tags.*25/);
     assert.equal(page.element('StopPreviewButton').disabled, false);
     await page.tick();
     await page.respond('MetaTagger/RunHandles/saved', applied);
-    await page.respond('MetaTagger/Runs', [{ invocation: 'MetaTaggerApplyTags', configurationRevision: 'revision', startedUtc: '2026-10-03T12:00:01Z', outcome: 'Completed', summary: { outcome: 'Completed', writesApplied: 1 } }]);
+    await page.respond('MetaTagger/Runs', [savedRun]);
     assert.match(page.element('TaskFeedback').textContent, /Items updated: 1/);
 });
 
@@ -2192,8 +2243,8 @@ for (const staleResult of ['success', 'failure']) {
         const currentFeedback = page.element('TaskFeedback').textContent;
         assert.match(currentFeedback, /Applying tags/);
         if (staleResult === 'success') {
-            oldCheck.resolve({ status: 'Ready', summary: { runId: 'check', invocation: 'Dashboard', previewOnly: true,
-                configurationRevision: 'revision', lastRunUtc: '2026-10-03T12:00:01Z', writesApplied: 0 }, changes: [] });
+            const summary = { RunId: 'check', LastRunUtc: '2026-10-03T12:00:01Z' };
+            oldCheck.resolve(reviewView({ Status: 'NoChanges', Changes: [], Summary: summary, Run: { RunId: 'check', Summary: summary } }));
         } else {
             oldCheck.reject(new Error('Delayed Check failure'));
         }
@@ -2204,29 +2255,30 @@ for (const staleResult of ['success', 'failure']) {
         assert.equal(page.element('RunApplyButton').disabled, true);
         assert.equal(page.element('StopPreviewButton').disabled, false);
         await page.tick();
-        await page.respond('MetaTagger/RunHandles/saved', { ...applying, itemsScanned: 25 });
+        await page.respond('MetaTagger/RunHandles/saved', { ...applying, ItemsScanned: 25 });
         assert.match(page.element('TaskFeedback').textContent, /Applying tags.*25/);
     });
 }
 
 test('Earlier activity shows recorded rules and coverage and separates confirmed writes from proposals and unconfirmed attempts', async () => {
     const page = await readyDashboard();
-    await page.respond('MetaTagger/Runs', [{ runId: 'immutable', operation: 'Apply', outcome: 'Cancelled' }]);
+    const stopped = { RunId: 'immutable', Outcome: 'Cancelled', OutcomeLabel: 'Stopped', OutcomeTone: 'warning', Tone: 'error',
+        Incomplete: 'Stopped', Summary: { Failures: 1 } };
+    await page.respond('MetaTagger/Runs', [runView(libraryApply, stopped)]);
     await page.activate(feedToggle(page, 'immutable'));
-    await page.respond('MetaTagger/Runs/immutable', {
-        runId: 'immutable', detailVersion: 1, detailsAvailable: true, operation: 'Apply', outcome: 'Cancelled',
-        scope: 'Configured item types across all libraries', invocation: 'ApplyTask', itemTypes: ['Movie'],
-        startedUtc: '2026-10-04T01:00:00Z', endedUtc: '2026-10-04T01:01:00Z', configurationRevision: 'recorded-revision',
-        recordedRules: { 'Generated tag prefix': 'recorded', 'Genres': 'On', 'Item limit': '2' },
-        summary: { previewOnly: false, backfillAuthorization: 'SelectedTypes', authorizedItemTypes: ['Movie'],
-            itemsScanned: 2, itemsProcessed: 2, itemsRemaining: 8, writesApplied: 1, failures: 1 },
-        items: [
-            { name: 'Confirmed', outcome: 'Applied', writeOutcome: 'Confirmed', ownershipOutcome: 'Confirmed',
-                addedTags: ['recorded:genre:drama'], removedTags: ['recorded:year:2023'], keptTags: ['Favorites'] },
-            { name: 'Failed attempt', outcome: 'Failed', writeOutcome: 'Unconfirmed', ownershipOutcome: 'NotApplicable',
-                addedTags: ['recorded:genre:comedy'], keptTags: ['manual:keep'] }
-        ]
-    });
+    await page.respond('MetaTagger/Runs/immutable', runView(libraryApply, stopped, { Invocation: 'ApplyTask', ItemTypes: ['Movie'],
+        StartedUtc: '2026-10-04T01:00:00Z', EndedUtc: '2026-10-04T01:01:00Z', ConfigurationRevision: 'recorded-revision',
+        RecordedRules: { 'Generated tag prefix': 'recorded', 'Genres': 'On', 'Item limit': '2' },
+        Summary: { PreviewOnly: false, BackfillAuthorization: 'SelectedTypes', AuthorizedItemTypes: ['Movie'],
+            ItemsScanned: 2, ItemsProcessed: 2, ItemsRemaining: 8, WritesApplied: 1, Failures: 1 },
+        Items: [
+            runItem({ Name: 'Confirmed', Outcome: 'Applied', OutcomeLabel: 'Updated', OutcomeTone: 'positive',
+                WriteLabel: 'Tag update confirmed. Plugin tag records confirmed.', TagChanges: 'Saved',
+                AddedTags: ['recorded:genre:drama'], RemovedTags: ['recorded:year:2023'], KeptTags: ['Favorites'], SourceExplanations: [] }),
+            runItem({ Name: 'Failed attempt', Outcome: 'Failed', OutcomeLabel: 'Failed', OutcomeTone: 'negative',
+                WriteLabel: 'Tag update attempted; completion unconfirmed. Inspect the item before retrying.', TagChanges: 'Attempted',
+                AddedTags: ['recorded:genre:comedy'], KeptTags: ['manual:keep'], SourceExplanations: [] })
+        ] }));
     const [metadata, rules] = feedRunDetails(page, 'immutable');
     assert.match(metadata.textContent, /ApplyTask.*Movie.*recorded-revision/);
     assert.match(metadata.textContent, /SelectedTypes.*Movie.*permission.*completed processing/);
@@ -2241,21 +2293,24 @@ test('Earlier activity shows recorded rules and coverage and separates confirmed
 });
 test('Earlier activity details remain independent of edits while loading and disclose older and failed publication details', async () => {
     const page = await readyDashboard();
-    await page.respond('MetaTagger/Runs', [{ runId: 'old', operation: 'Preview' }]);
+    const older = { RunId: 'old', LibraryPreview: false };
+    await page.respond('MetaTagger/Runs', [runView(older)]);
     await page.activate(feedToggle(page, 'old'));
     await page.go('Settings');
     await page.edit('EnableGenres', false);
     await page.go('Activity');
     page.request('MetaTagger/Runs/old'); // The read started before leaving Activity was abandoned.
-    await page.respond('MetaTagger/Runs/old', { runId: 'old', detailsAvailable: true, items: [{ name: 'Older proposal', outcome: 'Changes' }] });
+    await page.respond('MetaTagger/Runs/old', runView({ ...older, DetailVersion: 0, RecordedRules: undefined,
+        Items: [runItem({ Name: 'Older proposal', WriteLabel: 'Write confirmation detail is unavailable for this older item result.' })] }));
     assert.match(feedStatus(page, 'old').textContent, /older run lacks recorded rules/);
     assert.match(feedRunDetails(page, 'old')[1].textContent, /Current settings cannot explain historical results/);
     assert.match(feedItems(page, 'old').textContent, /Older proposal.*confirmation detail is unavailable/);
     await page.click('RefreshRunsButton');
-    await page.respond('MetaTagger/Runs', [{ runId: 'old', operation: 'Preview' }, { runId: 'failed-publish', operation: 'Preview' }]);
+    await page.respond('MetaTagger/Runs', [runView(older), runView({ RunId: 'failed-publish', LibraryPreview: false })]);
     await page.activate(feedToggle(page, 'failed-publish'));
     assert.equal(feedRunDetails(page, 'failed-publish'), undefined);
-    await page.respond('MetaTagger/Runs/failed-publish', { runId: 'failed-publish', detailsAvailable: false, detailsUnavailableReason: 'Item details could not be published.', items: [{ name: 'Stale success' }] });
+    await page.respond('MetaTagger/Runs/failed-publish', runView({ RunId: 'failed-publish', LibraryPreview: false, DetailsAvailable: false,
+        DetailsUnavailableReason: 'Item details could not be published.', Items: [runItem({ Name: 'Stale success' })] }));
     assert.match(feedStatus(page, 'failed-publish').textContent, /unavailable.*could not be published/);
     assert.equal(feedItems(page, 'failed-publish').textContent, '');
     assert.equal(page.sent('MetaTagger/RunHandles/Items/old/Apply').length, 0);
@@ -2267,25 +2322,26 @@ test('a finished Apply opens its retained saved outcomes and artwork in Earlier 
     await page.respond('MetaTagger/RunHandles/Apply', applying);
     await page.tick();
     await page.respond('MetaTagger/RunHandles/saved', applied);
-    const run = { runId: 'saved', invocation: 'MetaTaggerApplyTags', configurationRevision: 'revision', startedUtc: '2026-10-03T12:00:01Z', outcome: 'Partial failure', summary: { writesApplied: 1, failures: 1 } };
+    const run = runView(savedRun, { Outcome: 'Partial failure', OutcomeLabel: 'Some items failed', OutcomeTone: 'negative', Tone: 'error',
+        Incomplete: 'Incomplete', Guidance: ['PartialFailure'], Summary: { Failures: 1 } });
     await page.respond('MetaTagger/Runs', [run]);
     assert.equal(feedToggle(page, 'saved').getAttribute('aria-expanded'), 'true');
     await page.fail('MetaTagger/Runs/saved');
     assert.match(feedStatus(page, 'saved').textContent, /unavailable/);
     await page.activate(feedRetry(page, 'saved'));
-    await page.respond('MetaTagger/Runs/saved', { ...run, detailsAvailable: true, detailsTruncated: true, items: [
-        { itemId: 'episode', name: 'Saved episode', itemType: 'Episode', artworkItemIds: ['episode', 'season', 'series'], outcome: 'Applied', writeOutcome: 'Confirmed', addedTags: ['meta:genre:drama'] },
-        { itemId: 'failed', name: 'Failed movie', outcome: 'Failed', writeOutcome: 'Unconfirmed', addedTags: ['meta:genre:comedy'] }
-    ] });
+    await page.respond('MetaTagger/Runs/saved', runView({ ...run, DetailsTruncated: true, Items: [
+        runItem({ ItemId: 'episode', Name: 'Saved episode', ItemType: 'Episode', Outcome: 'Applied', OutcomeLabel: 'Updated', OutcomeTone: 'positive',
+            WriteLabel: 'Tag update confirmed.', TagChanges: 'Saved', AddedTags: ['meta:genre:drama'] }),
+        runItem({ ItemId: 'failed', Name: 'Failed movie', Outcome: 'Failed', OutcomeLabel: 'Failed', OutcomeTone: 'negative',
+            WriteLabel: 'Tag update attempted; completion unconfirmed. Inspect the item before retrying.', TagChanges: 'Attempted', AddedTags: ['meta:genre:comedy'] })
+    ] }));
     assert.equal(page.element('PanelActivity').hidden, false);
     assert.match(feedCard(page, 'saved').textContent, /Some items failed.*Items updated: 1.*Some item details were not retained/);
     assert.match(feedItems(page, 'saved').textContent, /Saved episode.*Tag update confirmed.*Tags added.*Failed movie.*completion unconfirmed.*Attempted tags to add/);
+    // Run item views carry no parent artwork, so a missing episode image falls back to the type label.
     const image = feedItems(page, 'saved').children[0].children[0].children[0].children[1];
     assert.equal(image.loading, 'lazy');
-    image.dispatch('error');
-    assert.match(image.src, /season/);
-    image.dispatch('error');
-    assert.match(image.src, /series/);
+    assert.match(image.src, /Items\/episode\/Images\/Primary/);
     image.dispatch('error');
     assert.equal(image.hidden, true);
     assert.match(feedItems(page, 'saved').textContent, /Saved episode/);
@@ -2313,19 +2369,20 @@ for (const obsoleteOutcome of ['success', 'failure']) {
             await page.respond('MetaTagger/RunHandles/Apply', applying);
             await page.tick();
             await page.respond('MetaTagger/RunHandles/saved', applied);
-            const run = { runId: 'saved', invocation: 'MetaTaggerApplyTags', configurationRevision: 'revision', startedUtc: '2026-10-03T12:00:01Z', outcome: 'Completed', summary: { writesApplied: 1 } };
+            const run = savedRun;
             await page.respond('MetaTagger/Runs', [run]);
             const old = page.request('MetaTagger/Runs/saved');
             const reopen = async () => {
                 await page.open();
-                await page.respond('MetaTagger/Preview', { status: 'NoRuns' });
+                await page.respond('MetaTagger/Preview', noReview);
                 await page.respond('MetaTagger/Runs', [run]);
             };
             await page.event('MetaTaggerConfigPage', 'pagehide');
             if (obsoleteArrival !== 'closed') await reopen();
-            const current = { ...run, detailsAvailable: true, items: [{ name: 'Saved result', writeOutcome: 'Confirmed' }] };
+            const confirmed = { WriteLabel: 'Tag update confirmed.', TagChanges: 'Saved' };
+            const current = runView({ ...run, Items: [runItem({ ...confirmed, Name: 'Saved result' })] });
             if (obsoleteArrival === 'results') await page.respond('MetaTagger/Runs/saved', current);
-            if (obsoleteOutcome === 'success') old.resolve({ ...run, detailsAvailable: true, items: [{ name: 'Obsolete response', writeOutcome: 'Confirmed' }] });
+            if (obsoleteOutcome === 'success') old.resolve(runView({ ...run, Items: [runItem({ ...confirmed, Name: 'Obsolete response' })] }));
             else old.reject(new Error('Obsolete detail failure'));
             await page.event('RunFeed', 'blur');
             if (obsoleteArrival === 'closed') await reopen();
@@ -2345,11 +2402,13 @@ for (const obsoleteOutcome of ['success', 'failure']) {
 
 test('an Earlier activity card opens its retained snapshot with lazy artwork and never starts removal', async () => {
     const page = await readyDashboard();
-    await page.respond('MetaTagger/Runs', [{ runId: 'past-failure', operation: 'Apply', outcome: 'Failed' }]);
+    const failure = { ...libraryApply, RunId: 'past-failure', Outcome: 'Failed', OutcomeLabel: 'Failed', OutcomeTone: 'negative', Tone: 'error',
+        Incomplete: 'Incomplete', Guidance: ['Failed'] };
+    await page.respond('MetaTagger/Runs', [runView(failure)]);
     await page.activate(feedToggle(page, 'past-failure'));
     assert.equal(page.focused(), feedToggle(page, 'past-failure'));
-    await page.respond('MetaTagger/Runs/past-failure', { runId: 'past-failure', detailsAvailable: true,
-        detailVersion: 1, recordedRules: {}, items: [{ itemId: 'movie', name: 'Past failure', outcome: 'Failed', reason: 'Metadata unavailable', artworkItemIds: ['movie'] }] });
+    await page.respond('MetaTagger/Runs/past-failure', runView({ ...failure, Items: [runItem({ ItemId: 'movie', Name: 'Past failure',
+        Outcome: 'Failed', OutcomeLabel: 'Failed', OutcomeTone: 'negative', Reason: 'Metadata unavailable', AddedTags: [] })] }));
     assert.match(feedItems(page, 'past-failure').textContent, /Past failure.*Metadata unavailable/);
     assert.equal(feedItems(page, 'past-failure').children[0].children[0].children[0].children[1].loading, 'lazy');
     assert.equal(page.focused(), feedToggle(page, 'past-failure'));
@@ -2366,8 +2425,8 @@ const readLifecycleViews = {
             async reopen() { await page.open(); history = page.request('MetaTagger/Runs'); },
             retry: () => page.click('RefreshPreviewButton'),
             flush: () => page.event('PreviewFeedback', 'blur'),
-            obsoleteResponse: { ...preview, changes: [{ ...preview.changes[0], itemName: 'Obsolete result', addedTags: ['old'] }] },
-            currentResponse: { status: 'NoChanges', summary: {}, changes: [] },
+            obsoleteResponse: { ...preview, Changes: [{ ...preview.Changes[0], ItemName: 'Obsolete result', AddedTags: ['old'] }] },
+            currentResponse: reviewView({ Status: 'NoChanges', Changes: [] }),
             assertClosed() {
                 assert.equal(page.element('RefreshPreviewButton').disabled, true);
                 assert.equal(page.element('PreviewChanges').children.length, 0);
@@ -2438,8 +2497,8 @@ const readLifecycleViews = {
             async reopen() { await page.go('Maintenance'); await page.click('PreviewCleanupButton'); },
             retry: () => page.click('PreviewCleanupButton'),
             flush: () => page.event('CleanupFeedback', 'blur'),
-            obsoleteResponse: { ...cleanupPreview, changes: [{ ...cleanupPreview.changes[0], itemName: 'Obsolete result', removedTags: ['old'] }] },
-            currentResponse: { ...cleanupPreview, token: 'current-token', changes: [{ ...cleanupPreview.changes[0], itemName: 'Current result', removedTags: ['current'] }] },
+            obsoleteResponse: { ...cleanupPreview, Changes: [{ ...cleanupPreview.Changes[0], ItemName: 'Obsolete result', RemovedTags: ['old'] }] },
+            currentResponse: { ...cleanupPreview, Token: 'current-token', Changes: [{ ...cleanupPreview.Changes[0], ItemName: 'Current result', RemovedTags: ['current'] }] },
             assertClosed() {
                 assert.equal(page.element('PanelMaintenance').hidden, true);
                 assert.equal(page.element('CleanupChanges').children.length, 0);
@@ -2519,7 +2578,9 @@ const readLifecycleViews = {
     },
     async feed() {
         const page = await readyDashboard();
-        await page.respond('MetaTagger/Runs', [{ runId: 'past', operation: 'Apply' }]);
+        const past = { ...libraryApply, RunId: 'past' };
+        const confirmed = { WriteLabel: 'Tag update confirmed.', TagChanges: 'Saved' };
+        await page.respond('MetaTagger/Runs', [runView(past)]);
         await page.activate(feedToggle(page, 'past'));
         return {
             request: () => page.request('MetaTagger/Runs/past'),
@@ -2527,8 +2588,8 @@ const readLifecycleViews = {
             reopen: () => page.go('Activity'),
             retry: () => page.activate(feedRetry(page, 'past')),
             flush: () => page.event('RunFeed', 'blur'),
-            obsoleteResponse: { detailsAvailable: true, items: [{ name: 'Obsolete result', writeOutcome: 'Confirmed' }] },
-            currentResponse: { detailsAvailable: true, detailVersion: 1, recordedRules: {}, items: [{ name: 'Current result', writeOutcome: 'Confirmed' }] },
+            obsoleteResponse: runView({ ...past, Items: [runItem({ ...confirmed, Name: 'Obsolete result' })] }),
+            currentResponse: runView({ ...past, Items: [runItem({ ...confirmed, Name: 'Current result' })] }),
             assertClosed() {
                 assert.equal(page.element('PanelActivity').hidden, true);
                 assert.doesNotMatch(feedBody(page, 'past').textContent, /Obsolete/);
@@ -2569,24 +2630,25 @@ for (const [name, open] of Object.entries(readLifecycleViews)) {
 
 test('a left Activity tab ignores obsolete run detail success and failure and retries the open card', async () => {
     const page = await readyDashboard();
-    await page.respond('MetaTagger/Runs', [{ runId: 'past', operation: 'Apply' }]);
+    const past = { ...libraryApply, RunId: 'past' };
+    await page.respond('MetaTagger/Runs', [runView(past)]);
     await page.activate(feedToggle(page, 'past'));
     const first = page.request('MetaTagger/Runs/past');
     await page.go('Items');
     await page.go('Activity');
     const retry = page.request('MetaTagger/Runs/past');
-    first.resolve({ detailsAvailable: true, items: [{ name: 'Obsolete detail' }] });
+    first.resolve(runView({ ...past, Items: [runItem({ Name: 'Obsolete detail' })] }));
     retry.reject(new Error('Unavailable'));
     await page.event('RunFeed', 'blur');
     assert.doesNotMatch(feedBody(page, 'past').textContent, /Obsolete/);
     assert.match(feedStatus(page, 'past').textContent, /unavailable/);
     await page.click('RefreshRunsButton');
-    await page.respond('MetaTagger/Runs', [{ runId: 'past', operation: 'Apply' }]);
+    await page.respond('MetaTagger/Runs', [runView(past)]);
     const refresh = page.request('MetaTagger/Runs/past');
     await page.go('Items');
     refresh.reject(new Error('Late failure'));
     await page.go('Activity');
-    await page.respond('MetaTagger/Runs/past', { detailsAvailable: true, items: [{ name: 'Retained detail' }] });
+    await page.respond('MetaTagger/Runs/past', runView({ ...past, Items: [runItem({ Name: 'Retained detail' })] }));
     assert.match(feedItems(page, 'past').textContent, /Retained detail/);
     assert.doesNotMatch(feedBody(page, 'past').textContent, /Late failure/);
 });
@@ -2655,9 +2717,8 @@ test('a completed background check keeps the current tab and focus', async () =>
     await page.tick();
     await page.go('Maintenance');
     await page.respond('MetaTagger/RunHandles/check', checked);
-    await page.respond('MetaTagger/Preview', { status: 'Ready', changes: [], summary: {
-        runId: 'check', invocation: 'Dashboard', configurationRevision: 'revision', previewOnly: true, lastRunUtc: '2026-09-13T12:00:01Z'
-    } });
+    const summary = { RunId: 'check', LastRunUtc: '2026-09-13T12:00:01Z' };
+    await page.respond('MetaTagger/Preview', reviewView({ Status: 'NoChanges', Changes: [], Summary: summary, Run: { RunId: 'check', Summary: summary } }));
     assert.equal(page.element('PanelMaintenance').hidden, false);
     assert.equal(page.focused(), page.element('TabMaintenance'));
 });
@@ -2783,16 +2844,16 @@ test('run controls sit in Activity while every settings input stays inside the o
     assert.doesNotMatch(markup.slice(markup.indexOf('id="CleanupControls"'), markup.indexOf('<script')), /<section|<h2/);
 });
 
-const apply = { runId: 'apply', operation: 'Apply', outcome: 'Completed', scope: 'Configured item types across all libraries',
-    startedUtc: '2026-09-14T12:00:00Z', configurationRevision: 'revision', summary: { itemsScanned: 9, itemsChanged: 3, writesApplied: 3 } };
-const failed = { runId: 'failed', operation: 'Apply', outcome: 'Failed', scope: 'Configured item types across all libraries',
-    startedUtc: '2026-09-13T12:00:00Z', summary: { itemsScanned: 1, failures: 1 } };
-const stopped = { runId: 'stopped', operation: 'Preview', outcome: 'Cancelled', scope: 'Entire library',
-    startedUtc: '2026-09-12T12:00:00Z', summary: { itemsScanned: 2 } };
-const cooldown = { runId: 'cooldown', operation: 'Automatic run', outcome: 'Skipped: cooldown', invocation: 'PostScan',
-    scope: 'Configured item types across all libraries', startedUtc: '2026-09-11T12:00:00Z', summary: { itemsScanned: 0 } };
-const running = { runId: 'running', operation: 'Apply', outcome: 'Running', scope: 'Configured item types across all libraries',
-    startedUtc: '2026-09-15T12:00:00Z', summary: {} };
+const apply = runView(libraryApply, { RunId: 'apply', StartedUtc: '2026-09-14T12:00:00Z', Summary: { ItemsScanned: 9, ItemsChanged: 3, WritesApplied: 3 } });
+const failed = runView(libraryApply, { RunId: 'failed', Outcome: 'Failed', OutcomeLabel: 'Failed', OutcomeTone: 'negative', Tone: 'error',
+    Incomplete: 'Incomplete', Guidance: ['Failed'], StartedUtc: '2026-09-13T12:00:00Z', Summary: { ItemsScanned: 1, Failures: 1 } });
+const stopped = runView({ RunId: 'stopped', Outcome: 'Cancelled', OutcomeLabel: 'Stopped', OutcomeTone: 'warning', Tone: 'warning',
+    Incomplete: 'Stopped', ScopeLabel: 'All libraries', LibraryPreview: false, StartedUtc: '2026-09-12T12:00:00Z', Summary: { ItemsScanned: 2 } });
+const cooldown = runView({ RunId: 'cooldown', Operation: 'Automatic run', OperationLabel: 'Automatic run', Outcome: 'Skipped: cooldown',
+    OutcomeLabel: 'Skipped: cooldown', OutcomeTone: 'neutral', Tone: 'neutral', Invocation: 'PostScan', LibraryPreview: false,
+    Guidance: ['CooldownSkipped'], StartedUtc: '2026-09-11T12:00:00Z', Summary: { ItemsScanned: 0 } });
+const running = runView(libraryApply, { RunId: 'running', Outcome: 'Running', OutcomeLabel: 'Running', OutcomeTone: 'neutral', Tone: 'neutral',
+    Incomplete: 'Running', StartedUtc: '2026-09-15T12:00:00Z', EndedUtc: undefined });
 
 function feedCard(page, id) {
     return page.element('RunFeed').children.find(card => card.getAttribute('data-run-id') === id);
@@ -2814,11 +2875,11 @@ function feedChecked(page, id) {
 
 test('refreshing a Running publication updates the expanded Activity card from 1 to 40 checked', async () => {
     const page = await readyDashboard();
-    const first = { ...running, publicationRevision: 1, summary: { itemsScanned: 1 } };
-    const latest = { ...running, publicationRevision: 2, summary: { itemsScanned: 40 } };
+    const first = runView(running, { PublicationRevision: 1, Summary: { ItemsScanned: 1 } });
+    const latest = runView(running, { PublicationRevision: 2, Summary: { ItemsScanned: 40 } });
     await page.respond('MetaTagger/Runs', [first]);
     await page.activate(feedToggle(page, 'running'));
-    await page.respond('MetaTagger/Runs/running', { ...first, detailsAvailable: true, items: [{ name: 'First item' }] });
+    await page.respond('MetaTagger/Runs/running', runView(first, { Items: [runItem({ Name: 'First item' })] }));
     assert.match(page.element('OverviewCounts').textContent, /Items checked: 1 ·/);
     assert.equal(feedChecked(page, 'running'), '1');
     assert.match(feedItems(page, 'running').textContent, /First item/);
@@ -2837,32 +2898,39 @@ test('refreshing a Running publication updates the expanded Activity card from 1
     assert.equal(page.focused(), feedToggle(page, 'running'));
     assert.equal(page.sent('MetaTagger/Runs/running').length, 2);
 
-    await page.respond('MetaTagger/Runs/running', { ...latest, detailsAvailable: true, items: [{ name: 'Fortieth item' }] });
+    await page.respond('MetaTagger/Runs/running', runView(latest, { Items: [runItem({ Name: 'Fortieth item' })] }));
     assert.equal(feedChecked(page, 'running'), '40');
     assert.match(feedItems(page, 'running').textContent, /Fortieth item/);
     assert.equal(page.focused(), feedToggle(page, 'running'));
     assert.equal(page.sent('MetaTagger/Runs/running').length, 2);
 });
 
-const completedPreview = { ...apply, runId: 'recorded', operation: 'Preview', publicationRevision: 3,
-    endedUtc: '2026-09-14T12:01:00Z', summary: { itemsScanned: 9, itemsChanged: 1 } };
-const retainedPreviewItem = { itemId: 'movie', name: 'Recorded movie', itemType: 'Movie', addedTags: ['meta:genre:drama'] };
+const completedPreview = runView({ RunId: 'recorded', PublicationRevision: 3, StartedUtc: '2026-09-14T12:00:00Z',
+    EndedUtc: '2026-09-14T12:01:00Z', Summary: { ItemsScanned: 9, ItemsChanged: 1 } });
+const retainedPreviewItem = runItem({ ItemId: 'movie', Name: 'Recorded movie', ItemType: 'Movie', AddedTags: ['meta:genre:drama'] });
+function recordedDetail(run, items = [retainedPreviewItem]) { return runView(run, { Items: items }); }
 
+// The Review is the server's. The recorded preview's details still give Items its statuses,
+// so these tests list one item there and read its status.
 async function openRecordedPreview(run) {
     const page = dashboard();
     await page.open();
-    await page.respond('MetaTagger/Preview', { status: 'NoRuns' });
+    await page.respond('MetaTagger/Preview', noReview);
     await page.respond('MetaTagger/Runs', [run]);
+    await page.go('Items');
+    await page.respond('MetaTagger/Items', { totalCount: 1, items: [{ itemId: 'movie', name: 'Listed movie', itemType: 'Movie' }] });
+    await page.go('Activity');
     return page;
 }
+function recordedStatus(page) { return page.element('ItemList').textContent; }
 
 test('Activity and recorded Preview share and reuse one detail read for a completed publication', async () => {
     const page = await openRecordedPreview(completedPreview);
     await page.activate(feedToggle(page, 'recorded'));
     assert.equal(page.sent('MetaTagger/Runs/recorded').length, 1);
-    await page.respond('MetaTagger/Runs/recorded', { ...completedPreview, detailsAvailable: true, items: [retainedPreviewItem] });
+    await page.respond('MetaTagger/Runs/recorded', recordedDetail(completedPreview));
     assert.match(feedItems(page, 'recorded').textContent, /Recorded movie/);
-    assert.match(page.element('PreviewChanges').textContent, /Recorded movie/);
+    assert.match(recordedStatus(page), /Tag differences/);
 
     await page.activate(feedToggle(page, 'recorded'));
     await page.click('RefreshRunsButton');
@@ -2874,19 +2942,18 @@ test('Activity and recorded Preview share and reuse one detail read for a comple
     await page.click('RefreshRunsButton');
     await page.respond('MetaTagger/Runs', [completedPreview]);
     assert.equal(page.sent('MetaTagger/Runs/recorded').length, 1);
-    assert.match(page.element('PreviewChanges').textContent, /Recorded movie/);
+    assert.match(recordedStatus(page), /Tag differences/);
 });
 
 test('a newer detail publication advances the overview, Activity and recorded Preview together', async () => {
-    const listed = { ...completedPreview, publicationRevision: 1, outcome: 'Running', endedUtc: null, summary: { itemsScanned: 1 } };
-    const detail = { ...completedPreview, detailsAvailable: true, items: [retainedPreviewItem] };
+    const listed = runView(completedPreview, { PublicationRevision: 1, Outcome: 'Running', OutcomeLabel: 'Running', OutcomeTone: 'neutral',
+        Incomplete: 'Running', EndedUtc: null, Summary: { ItemsScanned: 1 } });
     const page = await openRecordedPreview(listed);
     assert.match(page.element('OverviewCounts').textContent, /Items checked: 1 ·/);
-    await page.respond('MetaTagger/Runs/recorded', detail);
+    await page.respond('MetaTagger/Runs/recorded', recordedDetail(completedPreview));
     assert.match(page.element('OverviewCounts').textContent, /Items checked: 9 ·/);
     assert.match(page.element('OverviewOutcome').textContent, /Completed/);
-    assert.match(page.element('PreviewContext').textContent, /Items checked: 9 ·/);
-    assert.match(page.element('PreviewChanges').textContent, /Recorded movie/);
+    assert.match(recordedStatus(page), /Tag differences/);
 
     await page.activate(feedToggle(page, 'recorded'));
     assert.equal(feedChecked(page, 'recorded'), '9');
@@ -2897,32 +2964,33 @@ test('a newer detail publication advances the overview, Activity and recorded Pr
     assert.equal(feedChecked(page, 'recorded'), '9');
     await page.click('RefreshRunsButton');
     await page.respond('MetaTagger/Runs', [completedPreview]);
-    assert.match(page.element('PreviewContext').textContent, /Items checked: 9 ·/);
+    assert.match(recordedStatus(page), /Tag differences/);
     assert.equal(feedChecked(page, 'recorded'), '9');
     assert.equal(page.sent('MetaTagger/Runs/recorded').length, 1);
 });
 
 test('legacy Running entries reread details and reuse the completed result without a revision', async () => {
     const page = await readyDashboard();
-    const first = { ...running, summary: { itemsScanned: 1 } };
-    const progress = { ...running, PublicationRevision: 0, summary: { itemsScanned: 40 } };
-    const completed = { ...progress, outcome: 'Completed', endedUtc: '2026-09-15T12:01:00Z' };
+    const first = runView(running, { PublicationRevision: 0, Summary: { ItemsScanned: 1 } });
+    const progress = runView(running, { PublicationRevision: 0, Summary: { ItemsScanned: 40 } });
+    const completed = runView(progress, { Outcome: 'Completed', OutcomeLabel: 'Completed', OutcomeTone: 'positive', Incomplete: undefined,
+        EndedUtc: '2026-09-15T12:01:00Z' });
     await page.respond('MetaTagger/Runs', [first]);
     await page.activate(feedToggle(page, 'running'));
-    await page.respond('MetaTagger/Runs/running', { ...first, detailsAvailable: true, items: [{ name: 'First item' }] });
+    await page.respond('MetaTagger/Runs/running', runView(first, { Items: [runItem({ Name: 'First item' })] }));
     assert.equal(feedChecked(page, 'running'), '1');
 
     await page.click('RefreshRunsButton');
     await page.respond('MetaTagger/Runs', [progress]);
     assert.equal(feedChecked(page, 'running'), undefined);
     assert.equal(feedStatus(page, 'running').textContent, 'Updating details…');
-    await page.respond('MetaTagger/Runs/running', { ...progress, detailsAvailable: true, items: [{ name: 'Later item' }] });
+    await page.respond('MetaTagger/Runs/running', runView(progress, { Items: [runItem({ Name: 'Later item' })] }));
     assert.equal(feedChecked(page, 'running'), '40');
     assert.match(feedItems(page, 'running').textContent, /Later item/);
 
     await page.click('RefreshRunsButton');
     await page.respond('MetaTagger/Runs', [completed]);
-    await page.respond('MetaTagger/Runs/running', { ...completed, detailsAvailable: true, items: [{ name: 'Completed item' }] });
+    await page.respond('MetaTagger/Runs/running', runView(completed, { Items: [runItem({ Name: 'Completed item' })] }));
     await page.click('RefreshRunsButton');
     await page.respond('MetaTagger/Runs', [completed]);
     assert.equal(page.sent('MetaTagger/Runs/running').length, 3);
@@ -2935,8 +3003,8 @@ for (const [outcome, settle] of [
 ]) {
     test('a superseded publication detail ' + outcome + ' leaves the current card intact', async () => {
         const page = await readyDashboard();
-        const first = { ...running, publicationRevision: 1, summary: { itemsScanned: 1 } };
-        const latest = { ...running, publicationRevision: 2, summary: { itemsScanned: 40 } };
+        const first = runView(running, { PublicationRevision: 1, Summary: { ItemsScanned: 1 } });
+        const latest = runView(running, { PublicationRevision: 2, Summary: { ItemsScanned: 40 } });
         await page.respond('MetaTagger/Runs', [first]);
         await page.activate(feedToggle(page, 'running'));
         const obsolete = page.request('MetaTagger/Runs/running');
@@ -2947,9 +3015,8 @@ for (const [outcome, settle] of [
         await page.click('RefreshRunsButton');
         await page.respond('MetaTagger/Runs', [latest]);
         assert.equal(page.sent('MetaTagger/Runs/running').length, 2);
-        await page.respond('MetaTagger/Runs/running', { ...latest, detailsAvailable: true, items: [{ name: 'Current item' }] });
-        settle(obsolete, { ...latest, publicationRevision: 3, summary: { itemsScanned: 41 },
-            detailsAvailable: true, items: [{ name: 'Obsolete item' }] });
+        await page.respond('MetaTagger/Runs/running', runView(latest, { Items: [runItem({ Name: 'Current item' })] }));
+        settle(obsolete, runView(latest, { PublicationRevision: 3, Summary: { ItemsScanned: 41 }, Items: [runItem({ Name: 'Obsolete item' })] }));
         await page.event('RunFeed', 'blur');
         assert.equal(feedChecked(page, 'running'), '40');
         assert.match(feedItems(page, 'running').textContent, /Current item/);
@@ -2967,32 +3034,62 @@ test('recorded Preview keeps the shared read across tabs and a current failure c
     await page.go('Activity');
     assert.equal(feedToggle(page, 'recorded').getAttribute('aria-expanded'), 'true');
     assert.equal(feedStatus(page, 'recorded').getAttribute('role'), 'alert');
-    assert.equal(page.element('PreviewFeedback').getAttribute('role'), 'alert');
+    assert.match(recordedStatus(page), /Not checked/);
     assert.equal(page.sent('MetaTagger/Runs/recorded').length, 1);
 
     await page.activate(feedRetry(page, 'recorded'));
     assert.equal(feedStatus(page, 'recorded').getAttribute('role'), 'status');
-    await page.respond('MetaTagger/Runs/recorded', { ...completedPreview, detailsAvailable: true, items: [retainedPreviewItem] });
+    await page.respond('MetaTagger/Runs/recorded', recordedDetail(completedPreview));
     assert.match(feedItems(page, 'recorded').textContent, /Recorded movie/);
-    assert.match(page.element('PreviewChanges').textContent, /Recorded movie/);
+    assert.match(recordedStatus(page), /Tag differences/);
     assert.equal(page.sent('MetaTagger/Runs/recorded').length, 2);
 });
 
 test('a detail older than the listed revision stays unavailable until retry succeeds', async () => {
     const page = await openRecordedPreview(completedPreview);
     await page.activate(feedToggle(page, 'recorded'));
-    await page.respond('MetaTagger/Runs/recorded', { ...completedPreview, publicationRevision: 2,
-        summary: { itemsScanned: 1 }, detailsAvailable: true, items: [{ ...retainedPreviewItem, name: 'Older item' }] });
+    await page.respond('MetaTagger/Runs/recorded', recordedDetail(runView(completedPreview, { PublicationRevision: 2, Summary: { ItemsScanned: 1 } }),
+        [{ ...retainedPreviewItem, Name: 'Older item' }]));
     assert.equal(feedStatus(page, 'recorded').getAttribute('role'), 'alert');
     assert.equal(feedChecked(page, 'recorded'), undefined);
-    assert.equal(page.element('PreviewChanges').textContent, '');
+    assert.match(recordedStatus(page), /Not checked/);
     assert.match(page.element('OverviewCounts').textContent, /Items checked: 9 ·/);
 
     await page.activate(feedRetry(page, 'recorded'));
-    await page.respond('MetaTagger/Runs/recorded', { ...completedPreview, detailsAvailable: true, items: [retainedPreviewItem] });
+    await page.respond('MetaTagger/Runs/recorded', recordedDetail(completedPreview));
     assert.equal(feedChecked(page, 'recorded'), '9');
-    assert.match(page.element('PreviewChanges').textContent, /Recorded movie/);
+    assert.match(recordedStatus(page), /Tag differences/);
     assert.equal(page.sent('MetaTagger/Runs/recorded').length, 2);
+});
+
+test('a reopened page reads held run details by revision and reuses them when the server answers Unchanged', async () => {
+    const page = await openRecordedPreview(completedPreview);
+    await page.respond('MetaTagger/Runs/recorded', recordedDetail(completedPreview));
+    assert.deepEqual(page.sent('MetaTagger/Runs/recorded').map(request => request.kind), ['MetaTagger/Runs/recorded']);
+    assert.match(recordedStatus(page), /Tag differences/);
+
+    await page.event('MetaTaggerConfigPage', 'pagehide');
+    await page.open();
+    await page.respond('MetaTagger/Preview', noReview);
+    await page.respond('MetaTagger/Runs', [completedPreview]);
+    const reread = page.request('MetaTagger/Runs/recorded');
+    assert.equal(reread.kind, 'MetaTagger/Runs/recorded?publicationRevision=3');
+    // The server's index still holds publication 3, so it answers without item details.
+    reread.resolve(runView(completedPreview, { Unchanged: true, Items: [] }));
+    await page.event('RunFeed', 'blur');
+    await page.go('Items');
+    for (const pending of page.sent('MetaTagger/Items').filter(request => !request.done)) {
+        pending.done = true;
+        pending.resolve({ totalCount: 1, items: [{ itemId: 'movie', name: 'Listed movie', itemType: 'Movie' }] });
+    }
+    await page.event('ItemList', 'blur');
+    assert.match(recordedStatus(page), /Tag differences/);
+    await page.go('Activity');
+    await page.activate(feedToggle(page, 'recorded'));
+    assert.match(feedItems(page, 'recorded').textContent, /Recorded movie/);
+    assert.match(feedStatus(page, 'recorded').textContent, /Recorded results/);
+    assert.deepEqual(page.sent('MetaTagger/Runs/recorded').map(request => request.kind),
+        ['MetaTagger/Runs/recorded', 'MetaTagger/Runs/recorded?publicationRevision=3']);
 });
 
 test('Earlier activity lists runs with outcome wording, next steps and a Running chip', async () => {
@@ -3026,8 +3123,8 @@ test('feed filters narrow runs to changed tags or problems', async () => {
 
 test('Baseline unavailable runs show under the Problems filter', async () => {
     const page = await readyDashboard();
-    await page.respond('MetaTagger/Runs', [{ runId: 'blocked-apply', operation: 'Apply', outcome: 'Baseline unavailable',
-        invocation: 'Dashboard', summary: { baselineStatus: 'Unavailable', backfillAuthorization: 'None', writesApplied: 0 } }, apply]);
+    await page.respond('MetaTagger/Runs', [runView(libraryApply, { RunId: 'blocked-apply', Outcome: 'Baseline unavailable', OutcomeLabel: 'Baseline unavailable',
+        OutcomeTone: 'warning', Tone: 'warning', Guidance: ['BaselineUnavailable'], Summary: { BaselineStatus: 'Unavailable', WritesApplied: 0 } }), apply]);
     await page.click('FeedFilterProblems');
     assert.deepEqual(page.element('RunFeed').children.map(card => card.getAttribute('data-run-id')), ['blocked-apply']);
 });
@@ -3042,8 +3139,8 @@ test('run cards load details lazily, once, and retry a failed read', async () =>
     assert.equal(feedToggle(page, 'apply').getAttribute('aria-expanded'), 'true');
     assert.equal(feedBody(page, 'apply').hidden, false);
     assert.match(feedBody(page, 'apply').textContent, /Loading/);
-    await page.respond('MetaTagger/Runs/apply', { ...apply, detailsAvailable: true, detailVersion: 1,
-        items: [{ name: 'Updated movie', outcome: 'Applied', writeOutcome: 'Confirmed', addedTags: ['meta:genre:drama'] }] });
+    await page.respond('MetaTagger/Runs/apply', runView(apply, { Items: [runItem({ Name: 'Updated movie', Outcome: 'Applied', OutcomeLabel: 'Updated',
+        OutcomeTone: 'positive', WriteLabel: 'Tag update confirmed.', TagChanges: 'Saved' })] }));
     assert.match(feedBody(page, 'apply').textContent, /Updated movie.*Tag update confirmed/);
     await page.activate(feedToggle(page, 'apply'));
     assert.equal(feedBody(page, 'apply').hidden, true);
@@ -3057,7 +3154,7 @@ test('run cards load details lazily, once, and retry a failed read', async () =>
         || (function find(node) { return node.children.map(find).find(Boolean) || (node.getAttribute('data-retry') ? node : null); })(feedBody(page, 'failed'));
     assert.ok(retry, 'a failed detail read offers a retry');
     await page.activate(retry);
-    await page.respond('MetaTagger/Runs/failed', { ...failed, detailsAvailable: true, items: [{ name: 'Broken movie', outcome: 'Failed' }] });
+    await page.respond('MetaTagger/Runs/failed', runView(failed, { Items: [runItem({ Name: 'Broken movie', Outcome: 'Failed', OutcomeLabel: 'Failed', OutcomeTone: 'negative' })] }));
     assert.match(feedBody(page, 'failed').textContent, /Broken movie/);
 });
 
@@ -3067,10 +3164,10 @@ test('leaving Activity cancels an in-flight run detail read and reloads it on re
     await page.activate(feedToggle(page, 'apply'));
     const obsolete = page.request('MetaTagger/Runs/apply');
     await page.click('TabItems');
-    obsolete.resolve({ ...apply, detailsAvailable: true, items: [{ name: 'Obsolete result' }] });
+    obsolete.resolve(runView(apply, { Items: [runItem({ Name: 'Obsolete result' })] }));
     await page.event('RunFeed', 'blur');
     await page.click('TabActivity');
-    await page.respond('MetaTagger/Runs/apply', { ...apply, detailsAvailable: true, items: [{ name: 'Current result' }] });
+    await page.respond('MetaTagger/Runs/apply', runView(apply, { Items: [runItem({ Name: 'Current result' })] }));
     assert.match(feedBody(page, 'apply').textContent, /Current result/);
     assert.doesNotMatch(feedBody(page, 'apply').textContent, /Obsolete/);
 });
@@ -3081,7 +3178,7 @@ test('View run details opens the latest run in the feed', async () => {
     assert.equal(page.element('LatestRunDetailsButton').hidden, false);
     await page.click('LatestRunDetailsButton');
     assert.equal(feedToggle(page, 'apply').getAttribute('aria-expanded'), 'true');
-    await page.respond('MetaTagger/Runs/apply', { ...apply, detailsAvailable: true, items: [{ name: 'Latest result' }] });
+    await page.respond('MetaTagger/Runs/apply', runView(apply, { Items: [runItem({ Name: 'Latest result' })] }));
     assert.match(feedBody(page, 'apply').textContent, /Latest result/);
     assert.equal(page.focused(), feedToggle(page, 'apply'));
 });
@@ -3097,11 +3194,14 @@ test('Activity shows the scope, saved rules and the Scheduled Tasks link in the 
     assert.equal(page.focused(), page.element('PluginStatusHeading'));
 });
 
+// The server judged this direct preview against settings saved after it.
+const outdatedReview = reviewView({ Status: 'Stale', Changes: [], Summary: { RunId: 'old', ConfigurationRevision: 'older' },
+    Run: { RunId: 'old', ConfigurationRevision: 'older', Summary: { RunId: 'old', ConfigurationRevision: 'older', LastRunUtc: '2026-09-14T12:00:00Z' } } });
+
 test('unsaved edits and outdated checks explain themselves in Activity and keep runs on saved settings', async () => {
     const page = dashboard();
     await page.open();
-    await page.respond('MetaTagger/Preview', { status: 'Ready', summary: { runId: 'old', previewOnly: true, configurationRevision: 'older',
-        lastRunUtc: '2026-09-14T12:00:00Z' }, changes: [{ itemId: 'movie', itemName: 'Movie', itemType: 'Movie', addedTags: ['meta:genre:drama'] }] });
+    await page.respond('MetaTagger/Preview', outdatedReview);
     await page.respond('MetaTagger/Runs', []);
     assert.equal(page.element('OutdatedCheckNotice').hidden, false);
     assert.equal(page.element('ReviewOutdatedChip').hidden, false);
@@ -3118,8 +3218,7 @@ test('unsaved edits and outdated checks explain themselves in Activity and keep 
 test('Check again starts a saved-settings check from the outdated notice', async () => {
     const page = dashboard();
     await page.open();
-    await page.respond('MetaTagger/Preview', { status: 'Ready', summary: { runId: 'old', previewOnly: true, configurationRevision: 'older',
-        lastRunUtc: '2026-09-14T12:00:00Z' }, changes: [] });
+    await page.respond('MetaTagger/Preview', outdatedReview);
     await page.respond('MetaTagger/Runs', []);
     await page.click('CheckAgainButton');
     assert.equal(page.sent('MetaTagger/RunHandles/Preview').length, 1);
@@ -3130,9 +3229,9 @@ test('Check again starts a saved-settings check from the outdated notice', async
 test('Proposed tag changes show the top rows with counts and open the rest in Items', async () => {
     const page = dashboard();
     await page.open();
-    const changes = ['a', 'b', 'c', 'd'].map(id => ({ itemId: id, itemName: 'Item ' + id, itemType: 'Movie',
-        addedTags: ['meta:genre:' + id, 'meta:year:2020'], removedTags: id === 'a' ? ['meta:genre:old'] : [] }));
-    await page.respond('MetaTagger/Preview', { status: 'Ready', summary: {}, changes });
+    const changes = ['a', 'b', 'c', 'd'].map(id => previewChange({ ItemId: id, ItemName: 'Item ' + id,
+        AddedTags: ['meta:genre:' + id, 'meta:year:2020'], RemovedTags: id === 'a' ? ['meta:genre:old'] : [] }));
+    await page.respond('MetaTagger/Preview', reviewView({ Changes: changes }));
     assert.equal(page.element('PreviewChanges').children.length, 3);
     assert.match(page.element('PreviewChanges').children[0].textContent, /Item a.*\+2.*−1/);
     assert.equal(page.element('ReviewOutdatedChip').hidden, true);
@@ -3331,8 +3430,8 @@ test('an invalid number found by Save from another tab reveals its card and focu
 test('the save bar appears on every tab only while edits are unsaved', async () => {
     const page = dashboard();
     await page.open();
-    await page.respond('MetaTagger/Preview', { status: 'Ready', summary: { runId: 'recorded', previewOnly: true, configurationRevision: 'revision',
-        lastRunUtc: '2026-09-14T12:00:00Z' }, changes: [{ itemId: 'movie', itemName: 'Movie', itemType: 'Movie', addedTags: ['meta:genre:drama'] }] });
+    const direct = { RunId: 'recorded', Summary: { RunId: 'recorded', LastRunUtc: '2026-09-14T12:00:00Z' } };
+    await page.respond('MetaTagger/Preview', reviewView({ Run: direct, Changes: [previewChange({ AddedTags: ['meta:genre:drama'] })] }));
     await page.respond('MetaTagger/Runs', []);
     assert.equal(page.element('OutdatedCheckNotice').hidden, true);
     assert.equal(page.element('SaveBar').hidden, true);
@@ -3350,6 +3449,7 @@ test('the save bar appears on every tab only while edits are unsaved', async () 
     await page.respond('save-settings', {});
     await page.respond('MetaTagger/ConfigurationRevision', 'revision-2');
     assert.equal(page.element('SaveBar').hidden, true);
+    await page.respond('MetaTagger/Preview', reviewView({ Status: 'Stale', Run: direct, Changes: [] }));
     assert.equal(page.element('OutdatedCheckNotice').hidden, false, 'saving marks the earlier check outdated');
 });
 
@@ -3635,14 +3735,14 @@ test('library Apply follows the returned run handle and reads history only after
     const page = await readyDashboard();
     await page.respond('MetaTagger/Runs', []);
     await page.click('RunApplyButton');
-    await page.respond('MetaTagger/RunHandles/Apply', { RunId: 'library', State: 'Queued' });
+    await page.respond('MetaTagger/RunHandles/Apply', runningStatus({ RunId: 'library', State: 'Queued' }));
     await page.tick();
-    await page.respond('MetaTagger/RunHandles/library', { RunId: 'library', State: 'Running', ItemsScanned: 7, WritesApplied: 2 });
+    await page.respond('MetaTagger/RunHandles/library', runningStatus({ RunId: 'library', ItemsScanned: 7, WritesApplied: 2 }));
     assert.match(page.element('TaskFeedback').textContent, /Items checked: 7.*Items updated: 2/);
     await page.click('RefreshRunsButton');
     assert.equal(page.sent('MetaTagger/Runs').length, 1);
     await page.tick();
-    await page.respond('MetaTagger/RunHandles/library', { RunId: 'library', State: 'Completed', Summary: { Outcome: 'Completed', WritesApplied: 3 } });
+    await page.respond('MetaTagger/RunHandles/library', runStatus({ RunId: 'library', WritesApplied: 3, Summary: { RunId: 'library', WritesApplied: 3 } }));
     assert.match(page.element('TaskFeedback').textContent, /Completed.*Items updated: 3/);
     assert.equal(page.sent('MetaTagger/Runs').length, 2);
 });
@@ -3650,7 +3750,7 @@ test('library Apply follows the returned run handle and reads history only after
 test('reload recovers a library run handle before settings arrive without loading history', async () => {
     const page = dashboard();
     await page.event('MetaTaggerConfigPage', 'pageshow');
-    await page.respond('MetaTagger/RunHandles/Current', { ...applying, itemsScanned: 6 });
+    await page.respond('MetaTagger/RunHandles/Current', { ...applying, ItemsScanned: 6 });
     await page.respond('load-settings', { IsEnabled: true });
     assert.match(page.element('TaskFeedback').textContent, /Items checked: 6/);
     assert.equal(page.sent('MetaTagger/Runs').length, 0);
@@ -3663,18 +3763,19 @@ test('stop targets the scheduled run handle returned by Current', async () => {
     await page.event('MetaTaggerConfigPage', 'pageshow');
     await page.respond('load-settings', { IsEnabled: true });
     assert.equal(page.sent('MetaTagger/Runs').length, 0);
-    await page.respond('MetaTagger/RunHandles/Current', { runId: 'scheduled', invocation: 'DefaultScheduled', state: 'Running' });
+    await page.respond('MetaTagger/RunHandles/Current', runningStatus({ RunId: 'scheduled', Invocation: 'DefaultScheduled' }));
     await page.click('StopPreviewButton');
     assert.equal(page.request('MetaTagger/RunHandles/scheduled').method, 'DELETE');
     await page.tick();
-    await page.respond('MetaTagger/RunHandles/scheduled', { runId: 'scheduled', summary: { outcome: 'Cancelled', writesApplied: 2 } });
+    await page.respond('MetaTagger/RunHandles/scheduled', runStatus({ RunId: 'scheduled', Invocation: 'DefaultScheduled', State: 'Cancelled', WritesApplied: 2,
+        Summary: { RunId: 'scheduled', Invocation: 'DefaultScheduled', Outcome: 'Cancelled', OutcomeLabel: 'Stopped', Tone: 'warning', WritesApplied: 2 } }));
     assert.match(page.element('TaskFeedback').textContent, /Stopped.*Items updated: 2/);
 });
 
 test('a 409 follows the busy run handle without issuing another Apply', async () => {
     const page = await readyDashboard();
     await page.click('RunApplyButton');
-    page.request('MetaTagger/RunHandles/Apply').reject({ status: 409, json: async () => ({ RunId: 'busy', State: 'Running', ItemsScanned: 11 }) });
+    page.request('MetaTagger/RunHandles/Apply').reject({ status: 409, json: async () => runningStatus({ RunId: 'busy', ItemsScanned: 11 }) });
     await page.tick();
     assert.match(page.element('TaskFeedback').textContent, /Items checked: 11/);
     await page.click('RunApplyButton');
@@ -3687,10 +3788,10 @@ test('reopening after item Apply finishes replaces the old running message with 
     const page = await readyDashboard();
     await page.activate(page.element('PreviewChanges').children[0].children.at(-1));
     await page.click('ApplyItemButton');
-    await page.respond('MetaTagger/RunHandles/Items/movie/Apply', { runId: 'single', itemId: 'movie', state: 'Running' });
+    await page.respond('MetaTagger/RunHandles/Items/movie/Apply', runningStatus({ RunId: 'single', ItemId: 'movie' }));
     await page.event('MetaTaggerConfigPage', 'pagehide');
     await page.event('MetaTaggerConfigPage', 'pageshow');
-    await page.respond('MetaTagger/RunHandles/Current', { runId: 'single', itemId: 'movie', summary: { outcome: 'Completed', writesApplied: 1 } });
+    await page.respond('MetaTagger/RunHandles/Current', runStatus({ RunId: 'single', ItemId: 'movie', ScopeLabel: 'One item', Summary: { RunId: 'single', WritesApplied: 1 } }));
     assert.match(page.element('ItemRunFeedback').textContent, /Completed.*Items updated: 1/);
     assert.equal(page.element('StopItemButton').disabled, true);
 });
@@ -3698,11 +3799,11 @@ test('reopening after item Apply finishes replaces the old running message with 
 test('Activity shows saved settings after a recovered item Apply finishes', async () => {
     const page = dashboard();
     await page.event('MetaTaggerConfigPage', 'pageshow');
-    await page.respond('MetaTagger/RunHandles/Current', { RunId: 'single', ItemId: 'movie', State: 'Running' });
+    await page.respond('MetaTagger/RunHandles/Current', runningStatus({ RunId: 'single', ItemId: 'movie' }));
     await page.respond('load-settings', { IsEnabled: true });
     assert.equal(page.element('SettingsFeedback').textContent, 'Settings loaded.');
     await page.tick();
-    await page.respond('MetaTagger/RunHandles/single', { RunId: 'single', ItemId: 'movie', Summary: { Outcome: 'Completed', WritesApplied: 1 } });
+    await page.respond('MetaTagger/RunHandles/single', runStatus({ RunId: 'single', ItemId: 'movie', ScopeLabel: 'One item', Summary: { RunId: 'single', WritesApplied: 1 } }));
     assert.match(page.element('ItemRunFeedback').textContent, /Completed.*Items updated: 1/);
     assert.equal(page.element('TaskFeedback').textContent, 'Ready to preview with saved settings.');
 });
@@ -3710,7 +3811,7 @@ test('Activity shows saved settings after a recovered item Apply finishes', asyn
 test('Activity shows tagging off while a recovered item Apply is queued', async () => {
     const page = dashboard();
     await page.event('MetaTaggerConfigPage', 'pageshow');
-    await page.respond('MetaTagger/RunHandles/Current', { runId: 'single', itemId: 'movie', state: 'Queued' });
+    await page.respond('MetaTagger/RunHandles/Current', runningStatus({ RunId: 'single', ItemId: 'movie', State: 'Queued' }));
     await page.respond('load-settings', { IsEnabled: false });
     assert.equal(page.element('TaskFeedback').textContent, 'Tagging is off. Turn it on in Settings and save to run a preview.');
     assert.equal(page.element('StopItemButton').disabled, false);
@@ -3720,7 +3821,7 @@ test('Activity follows edits, discard and save when item recovery arrives after 
     const page = dashboard();
     await page.event('MetaTaggerConfigPage', 'pageshow');
     await page.respond('load-settings', { IsEnabled: true, GeneratedTagPrefix: 'meta', ManualTagPrefix: 'manual', TagSeparator: ':' });
-    await page.respond('MetaTagger/RunHandles/Current', { runId: 'single', itemId: 'movie', state: 'Running' });
+    await page.respond('MetaTagger/RunHandles/Current', runningStatus({ RunId: 'single', ItemId: 'movie' }));
     assert.equal(page.element('TaskFeedback').textContent, 'Ready to preview with saved settings.');
     await page.edit('IsEnabled', false);
     assert.equal(page.element('TaskFeedback').textContent, 'Save settings before running a preview.');

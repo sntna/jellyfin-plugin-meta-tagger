@@ -1,0 +1,112 @@
+{
+  "RunId": "8f2c9d4e1a3b4c5d9e6f7a8b9c0d1e2f",
+  "PublicationRevision": 3,
+  "Operation": "Preview",
+  "OperationLabel": "Preview tag changes",
+  "Invocation": "Dashboard",
+  "ScopeLabel": "Selected item types across all libraries",
+  "ItemTypes": [
+    "Movie"
+  ],
+  "LibraryPreview": true,
+  "ConfigurationRevision": "revision",
+  "StartedUtc": "2026-09-13T12:00:00+00:00",
+  "EndedUtc": "2026-09-13T12:01:00+00:00",
+  "Outcome": "Completed",
+  "OutcomeLabel": "Completed",
+  "OutcomeTone": "positive",
+  "Tone": "neutral",
+  "Guidance": [],
+  "DetailVersion": 1,
+  "RecordedRules": {
+    "Metadata sources": "Genres"
+  },
+  "DetailsAvailable": true,
+  "DetailsTruncated": false,
+  "Summary": {
+    "RunId": "8f2c9d4e1a3b4c5d9e6f7a8b9c0d1e2f",
+    "Invocation": "Dashboard",
+    "Outcome": "Completed",
+    "OutcomeLabel": "Completed",
+    "Tone": "neutral",
+    "ConfigurationRevision": "revision",
+    "LastRunUtc": "2026-09-13T12:00:00+00:00",
+    "RunMode": "Incremental",
+    "ItemsScanned": 2,
+    "ItemsProcessed": 2,
+    "ItemsSkippedBaseline": 0,
+    "ItemsPreviewedBaseline": 0,
+    "ItemsSkippedEligibilityUnavailable": 0,
+    "BackfillAuthorization": "None",
+    "AuthorizedItemTypes": [],
+    "BaselineStatus": "Complete",
+    "BaselineItemCount": 2,
+    "EligibilityRevision": 1,
+    "ItemsSkippedUnchanged": 0,
+    "ItemsSkippedManual": 0,
+    "ItemsSkippedLocked": 0,
+    "ItemsChanged": 1,
+    "TagsAdded": 1,
+    "TagsRemoved": 0,
+    "WritesApplied": 0,
+    "EstimatedWrites": 1,
+    "StaleTagsPreviewed": 0,
+    "LegacyTagsKept": 0,
+    "LegacyTagsClaimed": 0,
+    "Failures": 0,
+    "PreviewOnly": true,
+    "BudgetLimitReached": false,
+    "ItemsRemaining": 0,
+    "LedgerEntriesPruned": 0,
+    "PreviewChangesExported": 0,
+    "TagsAddedBySource": {},
+    "ElapsedMilliseconds": 1250
+  },
+  "Items": [
+    {
+      "ItemId": "0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+      "Name": "Example movie",
+      "ItemType": "Movie",
+      "Outcome": "Changes",
+      "OutcomeLabel": "Tag differences",
+      "OutcomeTone": "neutral",
+      "WriteLabel": "Preview proposal. No tags changed.",
+      "TagChanges": "Planned",
+      "KeptTags": [
+        "Favorites"
+      ],
+      "AddedTags": [
+        "meta:genre:drama"
+      ],
+      "RemovedTags": [],
+      "PreviewRemovedTags": [],
+      "SourceExplanations": [
+        {
+          "Source": "genre",
+          "Status": "Generated",
+          "Reason": "Generated from recorded genres.",
+          "Tags": [
+            "meta:genre:drama"
+          ]
+        }
+      ]
+    },
+    {
+      "ItemId": "1b2c3d4e5f60718293a4b5c6d7e8f90a",
+      "Name": "Unchanged movie",
+      "ItemType": "Movie",
+      "Outcome": "Up to date",
+      "OutcomeLabel": "No tag differences",
+      "OutcomeTone": "positive",
+      "WriteLabel": "Preview proposal. No tags changed.",
+      "TagChanges": "Planned",
+      "KeptTags": [
+        "meta:genre:comedy"
+      ],
+      "AddedTags": [],
+      "RemovedTags": [],
+      "PreviewRemovedTags": [],
+      "SourceExplanations": []
+    }
+  ]
+}

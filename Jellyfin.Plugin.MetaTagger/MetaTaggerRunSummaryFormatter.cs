@@ -1,9 +1,13 @@
 using System.Globalization;
+using System.Text.RegularExpressions;
 
 namespace Jellyfin.Plugin.MetaTagger;
 
-public static class MetaTaggerRunSummaryFormatter
+// The one place that turns stored run values into the words the log and the dashboard show.
+public static partial class MetaTaggerRunSummaryFormatter
 {
+    internal const string LibraryScope = "Configured item types across all libraries";
+
     public static string Format(MetaTaggerRunSummary summary)
     {
         ArgumentNullException.ThrowIfNull(summary);
@@ -20,14 +24,7 @@ public static class MetaTaggerRunSummaryFormatter
             "ItemGeneration" => "One item",
             _ => summary.RunMode
         };
-        var limit = summary.BudgetLimitReason switch
-        {
-            "max-items" => "maximum items checked",
-            "max-writes" => "maximum items updated",
-            "max-run-minutes" => "maximum run time",
-            _ => summary.BudgetLimitReason
-        };
-        var budget = summary.BudgetLimitReached ? $", run limit reached: {limit}" : string.Empty;
+        var budget = summary.BudgetLimitReached ? $", run limit reached: {RunLimitLabel(summary.BudgetLimitReason)}" : string.Empty;
         var export = string.IsNullOrWhiteSpace(summary.PreviewChangesExportPath)
             ? string.Empty
             : $", export {Path.GetFileName(summary.PreviewChangesExportPath)}";
@@ -61,4 +58,71 @@ public static class MetaTaggerRunSummaryFormatter
             export,
             generation);
     }
+
+    // Stored outcomes stay compatible; these are the glossary words for them.
+    internal static string OutcomeLabel(string? outcome) => outcome switch
+    {
+        null or "" => "Outcome unavailable",
+        "Cancelled" => "Stopped",
+        "Changes" => "Tag differences",
+        "Applied" => "Updated",
+        "Up to date" => "No tag differences",
+        "Protected" => "Skipped: protected",
+        "Disabled" => "Tagging is off",
+        "Uncertain" => "Update not confirmed",
+        "Budget limited" => "Run limit reached",
+        "InvalidSettings" => "Invalid settings",
+        "OutOfScope" => "Item type not selected",
+        "Partial failure" => "Some items failed",
+        "Legacy summary" => "Imported run summary",
+        "Preview fallback" => "No tags changed; plugin tag records unavailable",
+        _ => outcome
+    };
+
+    internal static string? OperationLabel(string? operation) => operation switch
+    {
+        "Cleanup apply" => "Remove plugin tags",
+        "Cleanup preview" => "Preview tag removal",
+        "Preview" => "Preview tag changes",
+        "Apply" => "Apply tag changes",
+        _ => operation
+    };
+
+    internal static string ScopeLabel(string? scope) => scope switch
+    {
+        null or "" => "Item selection unavailable",
+        "Entire library" => "All libraries",
+        LibraryScope => "Selected item types across all libraries",
+        _ when ItemScope().IsMatch(scope) => "One item",
+        _ => scope
+    };
+
+    internal static string? RunLimitLabel(string? reason) => reason switch
+    {
+        "max-items" => "maximum items checked",
+        "max-writes" => "maximum items updated",
+        "max-run-minutes" => "maximum run time",
+        _ => reason
+    };
+
+    internal static string WriteLabel(string? writeOutcome, string? ownershipOutcome)
+    {
+        var write = writeOutcome switch
+        {
+            "Proposal" => "Preview proposal. No tags changed.",
+            "NotAttempted" => "No tag update attempted.",
+            "Confirmed" => "Tag update confirmed.",
+            "Unconfirmed" => "Tag update attempted; completion unconfirmed. Inspect the item before retrying.",
+            _ => "Write confirmation detail is unavailable for this older item result."
+        };
+        return write + ownershipOutcome switch
+        {
+            "Confirmed" => " Plugin tag records confirmed.",
+            "Unconfirmed" => " Plugin tag records could not be confirmed.",
+            _ => string.Empty
+        };
+    }
+
+    [GeneratedRegex("^[a-f0-9-]{32,36}$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ItemScope();
 }

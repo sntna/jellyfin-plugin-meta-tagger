@@ -9,6 +9,8 @@ public sealed class MetaTaggerItemInspection
     public string ItemType { get; init; } = string.Empty;
     public IReadOnlyList<Guid> ArtworkItemIds { get; init; } = [];
     public string Status { get; set; } = "Ready";
+    public bool CanApply => MetaTaggerRunRules.CanApply(Status);
+    public string Tone => MetaTaggerRunRules.Tone(new MetaTaggerRunSummary(), Status);
     public string? Reason { get; set; }
     public string? ConfigurationRevision { get; set; }
     public string GenerationEligibility { get; set; } = "InstallationUnavailable";

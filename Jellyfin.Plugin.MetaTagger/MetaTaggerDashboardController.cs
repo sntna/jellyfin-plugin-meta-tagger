@@ -57,14 +57,21 @@ public sealed class MetaTaggerDashboardController : ControllerBase
     }
 
     [HttpGet("Runs")]
-    public Task<IReadOnlyList<MetaTaggerRunRecord>> GetRunsAsync(CancellationToken cancellationToken)
-        => _stateStore.LoadRunsAsync(cancellationToken);
+    public async Task<IReadOnlyList<MetaTaggerRunView>> GetRunsAsync(CancellationToken cancellationToken)
+        => (await _stateStore.LoadRunsAsync(cancellationToken).ConfigureAwait(false))
+            .Select(run => MetaTaggerRunRules.View(run, includeItems: false)).ToArray();
 
     [HttpGet("Runs/{runId:guid}")]
-    public async Task<ActionResult<MetaTaggerRunRecord>> GetRunAsync(Guid runId, CancellationToken cancellationToken)
+    public async Task<ActionResult<MetaTaggerRunView>> GetRunAsync(Guid runId, [FromQuery] long? publicationRevision,
+        CancellationToken cancellationToken)
     {
+        if (publicationRevision is { } seen
+            && await _stateStore.LoadUnchangedRunAsync(runId, seen, cancellationToken).ConfigureAwait(false) is { } unchanged)
+        {
+            return MetaTaggerRunRules.View(unchanged, includeItems: false, unchanged: true);
+        }
         var record = await _stateStore.LoadRunAsync(runId, cancellationToken).ConfigureAwait(false);
-        return record is null ? NotFound() : record;
+        return record is null ? NotFound() : MetaTaggerRunRules.View(record);
     }
 
     [HttpGet("Libraries")]
@@ -137,25 +144,30 @@ public sealed class MetaTaggerDashboardController : ControllerBase
     }
 
     [HttpPost("Cleanup/Preview")]
-    [ProducesResponseType<MetaTaggerCleanupPreview>(StatusCodes.Status200OK)]
-    public Task<MetaTaggerCleanupPreview> PreviewCleanupAsync(
+    [ProducesResponseType<MetaTaggerCleanupPreviewView>(StatusCodes.Status200OK)]
+    public async Task<MetaTaggerCleanupPreviewView> PreviewCleanupAsync(
         [FromBody] MetaTaggerCleanupRequest request,
         CancellationToken cancellationToken)
     {
-        return Runner.PreviewCleanupAsync(request.ItemId, new Progress<double>(), cancellationToken);
+        var preview = await Runner.PreviewCleanupAsync(request.ItemId, new Progress<double>(), cancellationToken).ConfigureAwait(false);
+        return new MetaTaggerCleanupPreviewView
+        {
+            Token = preview.Token, MissingRecordedTags = preview.MissingRecordedTags, ItemId = preview.ItemId,
+            Summary = new MetaTaggerRunSummaryView(preview.Summary), Changes = preview.Changes
+        };
     }
 
     [HttpPost("Cleanup/Apply")]
-    [ProducesResponseType<MetaTaggerRunSummary>(StatusCodes.Status200OK)]
+    [ProducesResponseType<MetaTaggerRunSummaryView>(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status409Conflict)]
-    public async Task<ActionResult<MetaTaggerRunSummary>> ApplyCleanupAsync(
+    public async Task<ActionResult<MetaTaggerRunSummaryView>> ApplyCleanupAsync(
         [FromBody] MetaTaggerCleanupApplyRequest request,
         CancellationToken cancellationToken)
     {
         try
         {
-            return await Runner.ApplyCleanupAsync(request.Token, new Progress<double>(), cancellationToken)
-                .ConfigureAwait(false);
+            return new MetaTaggerRunSummaryView(await Runner.ApplyCleanupAsync(request.Token, new Progress<double>(), cancellationToken)
+                .ConfigureAwait(false));
         }
         catch (InvalidOperationException exception)
         {
@@ -167,53 +179,7 @@ public sealed class MetaTaggerDashboardController : ControllerBase
         ?? throw new InvalidOperationException("Meta Tagger runner is unavailable.");
 
     [HttpGet("Preview")]
-    [ProducesResponseType<MetaTaggerDashboardPreview>(StatusCodes.Status200OK)]
-    public async Task<MetaTaggerDashboardPreview> GetLatestPreviewAsync(CancellationToken cancellationToken)
-    {
-        var summary = await _stateStore.LoadSummaryAsync(cancellationToken).ConfigureAwait(false);
-        IReadOnlyCollection<MetaTaggerPreviewChange> changes = [];
-        var status = "NoRuns";
-        if (summary is not null)
-        {
-            if (!summary.PreviewOnly)
-            {
-                status = "LatestRunApplied";
-            }
-            else if (string.IsNullOrWhiteSpace(summary.ConfigurationRevision)
-                || !string.Equals(
-                    summary.ConfigurationRevision,
-                    _getConfiguration()?.ConfigurationRevision,
-                    StringComparison.Ordinal))
-            {
-                status = "Unavailable";
-            }
-            else if (summary.PreviewChangesExported <= 0
-                || string.IsNullOrWhiteSpace(summary.PreviewChangesExportPath))
-            {
-                status = "NoChanges";
-            }
-            else
-            {
-                changes = await _stateStore.LoadPreviewChangesAsync(cancellationToken).ConfigureAwait(false);
-                status = changes.Count == summary.PreviewChangesExported
-                    && string.Equals(
-                        summary.PreviewChangesChecksum,
-                        MetaTaggerPreviewChangeChecksum.Compute(changes),
-                        StringComparison.Ordinal)
-                    ? "Ready"
-                    : "Unavailable";
-                if (status == "Unavailable")
-                {
-                    changes = [];
-                }
-            }
-        }
-
-        return new MetaTaggerDashboardPreview
-        {
-            Status = status,
-            Summary = summary,
-            Changes = changes
-        };
-    }
+    [ProducesResponseType<MetaTaggerReviewView>(StatusCodes.Status200OK)]
+    public Task<MetaTaggerReviewView> GetLatestPreviewAsync(CancellationToken cancellationToken)
+        => MetaTaggerRunRules.ReviewAsync(_stateStore, _getConfiguration()?.ConfigurationRevision, cancellationToken);
 }
