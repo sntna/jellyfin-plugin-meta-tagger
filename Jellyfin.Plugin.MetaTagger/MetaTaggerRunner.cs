@@ -237,7 +237,9 @@ public sealed partial class MetaTaggerRunner
         var selectedActions = invocation is RunInvocation.DefaultScheduled
             ? configuredActions.Selected
             : MetaTaggerOneTimeAction.None;
-        var options = requestedOptions ?? ResolveOptions(sourceConfiguration, configuredActions);
+        var options = requestedOptions ?? ResolveOptions(
+            sourceConfiguration,
+            invocation == RunInvocation.PostScan ? default : configuredActions);
         var configuration = CloneConfiguration(sourceConfiguration);
         var uncertainInstallation = configuration.Installation?.Origin == InstallationOrigin.Uncertain;
         if (uncertainInstallation && !options.ClearGeneratedTags)
@@ -487,7 +489,7 @@ public sealed partial class MetaTaggerRunner
             await _stateStore.SaveSummaryAsync(summary, cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             capturedChanges?.AddRange(previewChanges);
-            var acknowledgedActions = IsCompletedCleanCycle(summary, cycleDegraded)
+            var acknowledgedActions = IsCompletedCycle(summary, cycleDegraded)
                 ? selectedActions
                 : MetaTaggerOneTimeAction.None;
             _host.PublishRunConfiguration(new MetaTaggerRunConfigurationPublication(
@@ -735,13 +737,12 @@ public sealed partial class MetaTaggerRunner
         };
     }
 
-    private static bool IsCompletedCleanCycle(
+    private static bool IsCompletedCycle(
         MetaTaggerRunSummary summary,
         bool cycleDegraded)
     {
         return summary.ItemsRemaining == 0
             && !summary.BudgetLimitReached
-            && summary.Failures == 0
             && !cycleDegraded;
     }
 

@@ -1281,23 +1281,64 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         Assert.True(configuration.ClaimExistingGeneratedTagsOnNextRun);
     }
 
-    [Fact]
-    public async Task LibraryPostScanTask_ConfiguredDefault_DoesNotConsumeScheduledActions()
+    [Theory]
+    [InlineData(MetadataTagRunMode.Incremental, false, false, "meta:genre:drama")]
+    [InlineData(MetadataTagRunMode.Incremental, true, true)]
+    [InlineData(MetadataTagRunMode.FullScan, false, true, "meta:genre:drama")]
+    [InlineData(MetadataTagRunMode.FullScan, true, false)]
+    public async Task LibraryPostScanTask_PendingRebuild_UsesSavedModeAndClaimsLegacyTags(
+        MetadataTagRunMode mode, bool preview, bool force, params string[] expectedTags)
     {
-        var configuration = ConfigurationWithNoItemTypes();
-        configuration.IncludeMovies = true;
-        configuration.RunAfterLibraryScan = true;
-        configuration.MinimumMinutesBetweenAutoRuns = 0;
-        configuration.ForceFullScanOnNextRun = true;
-        var host = new InMemoryMetaTaggerHost(configuration);
-        var stateStore = new MetaTaggerStateStore(_directory);
-        var runner = CreateRunner(host, stateStore);
-        var task = new LibraryPostScanTask(runner, stateStore, new MetaTaggerClock());
+        var configuration = new PluginConfiguration
+        {
+            RunAfterLibraryScan = true,
+            DefaultRunMode = mode,
+            PreviewOnly = preview,
+            ForceFullScanOnNextRun = force,
+            RebuildTrackingLedgerOnNextRun = true,
+            ClaimExistingGeneratedTagsOnNextRun = true,
+            EnableExistingTagsAsKeywords = false
+        };
+        var added = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] };
+        var legacy = new Movie { Id = Guid.NewGuid(), Tags = ["meta:genre:legacy"] };
+        var host = new InMemoryMetaTaggerHost(configuration, [added, legacy]);
+        var store = new MetaTaggerStateStore(_directory);
+        var task = new LibraryPostScanTask(CreateRunner(host, store), store, new MetaTaggerClock());
 
         await task.Run(new NoOpProgress(), CancellationToken.None);
 
+        Assert.Equal(expectedTags, added.Tags);
+        var summary = (await store.LoadSummaryAsync(CancellationToken.None))!;
+        Assert.Equal(mode.ToString(), summary.RunMode);
+        Assert.Equal(preview, summary.PreviewOnly);
+        Assert.Equal(1, summary.LegacyTagsClaimed);
+        Assert.Equal(force, configuration.ForceFullScanOnNextRun);
+        Assert.True(configuration.RebuildTrackingLedgerOnNextRun);
+        Assert.True(configuration.ClaimExistingGeneratedTagsOnNextRun);
+    }
+
+    [Fact]
+    public async Task LibraryPostScanTask_PendingForce_SkipsUnchangedItemsAndKeepsForce()
+    {
+        var configuration = ConfigurationWithNoItemTypes();
+        configuration.IncludeMovies = true;
+        configuration.PreviewOnly = false;
+        configuration.DefaultRunMode = MetadataTagRunMode.Incremental;
+        configuration.RunAfterLibraryScan = true;
+        configuration.MinimumMinutesBetweenAutoRuns = 0;
+        var movie = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] };
+        var host = new InMemoryMetaTaggerHost(configuration, [movie]);
+        var stateStore = new MetaTaggerStateStore(_directory);
+        var runner = CreateRunner(host, stateStore);
+        var task = new LibraryPostScanTask(runner, stateStore, new MetaTaggerClock());
+        await task.Run(new NoOpProgress(), CancellationToken.None);
+        configuration.ForceFullScanOnNextRun = true;
+
+        await task.Run(new NoOpProgress(), CancellationToken.None);
+
+        var summary = (await stateStore.LoadSummaryAsync(CancellationToken.None))!;
+        Assert.Equal(1, summary.ItemsSkippedUnchanged);
         Assert.True(configuration.ForceFullScanOnNextRun);
-        Assert.Equal(1, host.ConfigurationSaveCount);
     }
 
     [Fact]
@@ -1418,7 +1459,37 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
     }
 
     [Fact]
-    public async Task RunDefaultScheduledAsync_IsolatedItemFailure_RetainsSelectedActions()
+    public async Task RunDefaultScheduledAsync_PartialFailure_ClearsRebuildAndResumesTagging()
+    {
+        var configuration = new PluginConfiguration
+        {
+            PreviewOnly = false,
+            EnableAudioLanguages = true,
+            RebuildTrackingLedgerOnNextRun = true
+        };
+        var failed = new Movie { Id = Guid.NewGuid() };
+        var healthy = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] };
+        var host = new InMemoryMetaTaggerHost(configuration, [failed, healthy]);
+        host.StreamLookup = id => id == failed.Id ? throw new IOException("Injected stream failure") : [];
+        var runner = CreateRunner(host);
+
+        var rebuild = await runner.RunDefaultScheduledAsync(new NoOpProgress(), CancellationToken.None);
+
+        Assert.Equal("Partial failure", rebuild.Outcome);
+        Assert.Equal(1, rebuild.Failures);
+        Assert.Equal(0, rebuild.ItemsRemaining);
+        Assert.Empty(healthy.Tags);
+        Assert.False(configuration.RebuildTrackingLedgerOnNextRun);
+
+        var next = await runner.RunDefaultScheduledAsync(new NoOpProgress(), CancellationToken.None);
+
+        Assert.Equal(1, next.Failures);
+        Assert.Equal(1, next.WritesApplied);
+        Assert.Contains("meta:genre:drama", healthy.Tags);
+    }
+
+    [Fact]
+    public async Task RunDefaultScheduledAsync_IsolatedItemFailure_ClearsForce()
     {
         const string itemId = "40404040404040404040404040404040";
         var configuration = ConfigurationWithNoItemTypes();
@@ -1434,7 +1505,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         var summary = await runner.RunDefaultScheduledAsync(new NoOpProgress(), CancellationToken.None);
 
         Assert.Equal(1, summary.Failures);
-        Assert.True(configuration.ForceFullScanOnNextRun);
+        Assert.False(configuration.ForceFullScanOnNextRun);
     }
 
     [Fact]

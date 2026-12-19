@@ -1927,7 +1927,9 @@
                 <section id="NextRunActions" class="metadataTaggerCard" aria-labelledby="NextRunActionsHeading">
                     <h3 id="NextRunActionsHeading">Next-run actions</h3>
                     <p class="metadataTaggerSectionDescription">
-                        Applies to the daily Generate metadata tags task and post-scan runs, not Apply tags now or Check changes first. Each choice clears after a clean daily run, one that finishes without errors or hitting a run limit.
+                        These actions apply only to the daily Generate metadata tags task. Post-scan runs use the saved default settings.
+                        Each action the task uses clears when the cycle finishes, even if some items fail.
+                        It stays on if the task hits a run limit or falls back to preview.
                     </p>
 
                     <div class="checkboxContainer checkboxContainer-withDescription">
@@ -2326,7 +2328,7 @@
 
             var earlierInstallationHelp = {
                 Off: 'Only tags the plugin has recorded, or that match current generated output, are managed.',
-                Next: 'Records unrecorded tags with the current prefix on the next scheduled run. Applies to the daily Generate metadata tags task and post-scan runs, not Apply tags now or Check changes first. It clears after a clean daily run.',
+                Next: 'Applies to the daily Generate metadata tags task and post-scan runs, not Apply tags now or Check changes first. It clears when the daily task completes its cycle, even if some items fail.',
                 Every: 'Records unrecorded tags on every library run. Hand-entered matching tags can be recorded and removed too when outdated tags are set to be removed.'
             };
 
