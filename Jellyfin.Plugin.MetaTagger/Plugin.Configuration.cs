@@ -28,6 +28,62 @@ public sealed partial class Plugin
         }
     }
 
+    // Applies a dashboard draft onto the current settings. Invalid input writes nothing. The installation
+    // record, run summary and unrequested next-run actions stay as the server holds them.
+    internal MetaTaggerSettingsSaveResult SaveSettings(PluginConfiguration draft, MetaTaggerNextRunActionRequests nextRunActions)
+    {
+        ArgumentNullException.ThrowIfNull(draft);
+        ArgumentNullException.ThrowIfNull(nextRunActions);
+        var validation = PluginConfigurationValidator.Validate(draft);
+        if (!validation.IsValid)
+        {
+            return new MetaTaggerSettingsSaveResult { Errors = validation.FieldErrors };
+        }
+
+        lock (_configurationGate)
+        {
+            var current = Configuration;
+            var saved = PluginConfigurationValidator.Sanitize(draft, validation);
+            saved.Installation = _installation.Copy();
+            saved.ConfigurationRevision = Guid.NewGuid().ToString("N");
+            saved.LastRunSummaryText = current.LastRunSummaryText;
+            saved.ForceFullScanOnNextRun = nextRunActions.ForceFullScanOnNextRun ?? current.ForceFullScanOnNextRun;
+            saved.RebuildTrackingLedgerOnNextRun = nextRunActions.RebuildTrackingLedgerOnNextRun ?? current.RebuildTrackingLedgerOnNextRun;
+            saved.ClaimExistingGeneratedTagsOnNextRun = nextRunActions.ClaimExistingGeneratedTagsOnNextRun
+                ?? current.ClaimExistingGeneratedTagsOnNextRun;
+            // An action this save leaves alone keeps its marker, so a run that used it can still clear it.
+            if (nextRunActions.ForceFullScanOnNextRun is null) { saved.ForceFullScanRequest = current.ForceFullScanRequest; }
+            if (nextRunActions.RebuildTrackingLedgerOnNextRun is null) { saved.RebuildTrackingLedgerRequest = current.RebuildTrackingLedgerRequest; }
+            if (nextRunActions.ClaimExistingGeneratedTagsOnNextRun is null) { saved.ClaimExistingGeneratedTagsRequest = current.ClaimExistingGeneratedTagsRequest; }
+            SaveConfigurationAtomically(saved);
+            Configuration = saved;
+            ConfigurationChanged?.Invoke(this, saved);
+            return new MetaTaggerSettingsSaveResult
+            {
+                ConfigurationRevision = saved.ConfigurationRevision,
+                Settings = PluginConfigurationValidator.Sanitize(saved)
+            };
+        }
+    }
+
+    // Runs mark next-run actions used under the same lock as saves, so neither overwrites the other.
+    internal void PublishRunConfiguration(MetaTaggerRunConfigurationPublication publication)
+    {
+        lock (_configurationGate)
+        {
+            var mutation = publication.ApplyTo(Configuration);
+            try
+            {
+                SaveConfigurationAtomically(PrepareConfiguration(Configuration));
+            }
+            catch
+            {
+                mutation.RestoreAcknowledgedActions();
+                throw;
+            }
+        }
+    }
+
     internal InstallationState ResolveUncertainInstallation()
     {
         lock (_configurationGate)

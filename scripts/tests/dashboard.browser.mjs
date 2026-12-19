@@ -173,7 +173,6 @@ export async function developmentContract(browser, diagnostics, onPage = () => {
             getUrl(path, params) { return '/' + path + (params ? '?' + new URLSearchParams(params) : ''); },
             getJSON(url) { return fetch(url).then(r => r.json()); },
             getPluginConfiguration() { return fetch('/configuration').then(r => r.json()); },
-            updatePluginConfiguration() { return Promise.resolve({}); },
             ajax(options) { return fetch(options.url, {method: options.type, body: options.data}).then(r => {
                 if (!r.ok) throw r;
                 return r.json();

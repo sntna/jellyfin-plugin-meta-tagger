@@ -650,11 +650,7 @@ public sealed partial class MetaTaggerRunnerTests
         }
 
         public void PublishRunConfiguration(MetaTaggerRunConfigurationPublication publication)
-        {
-            var mutation = publication.ApplyTo(plugin.Configuration);
-            try { plugin.SaveConfiguration(); }
-            catch { mutation.RestoreAcknowledgedActions(); throw; }
-        }
+            => plugin.PublishRunConfiguration(publication);
     }
 
     public class MigrationLibraryManager : DispatchProxy

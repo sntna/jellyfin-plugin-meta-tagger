@@ -79,4 +79,13 @@ public sealed class PluginConfiguration : BasePluginConfiguration
     public bool ClaimExistingGeneratedTagsOnNextRun { get; set; }
 
     public StaleTagMode StaleTagMode { get; set; } = StaleTagMode.Keep;
+
+    // In memory only. Each request for a next-run action gets a new marker. A run clears an action only
+    // while its marker is the one the run started with, so a settings save that leaves the action alone
+    // keeps the run's change, and a newer request stays on.
+    internal object ForceFullScanRequest { get; set; } = new();
+
+    internal object RebuildTrackingLedgerRequest { get; set; } = new();
+
+    internal object ClaimExistingGeneratedTagsRequest { get; set; } = new();
 }
