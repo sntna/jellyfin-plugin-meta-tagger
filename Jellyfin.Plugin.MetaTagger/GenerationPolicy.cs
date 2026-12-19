@@ -240,10 +240,10 @@ internal sealed class GenerationPolicy(
         internal string AuthorizedTypes { get; } = string.Join(',', types.Order(StringComparer.Ordinal));
         internal string Mode { get; } = mode;
 
-        internal async Task<Snapshot?> StartAsync(bool cursorChanged, Func<Task> saveCursor, CancellationToken cancellationToken)
+        internal async Task<Snapshot?> StartAsync(Func<Task> startCycle, CancellationToken cancellationToken)
         {
             // A new grant always needs a durable queue, even on retry after a failed configuration save.
-            if (RestartCycle || cursorChanged) { await saveCursor().ConfigureAwait(false); }
+            await startCycle().ConfigureAwait(false);
             grant?.Invoke(cancellationToken);
             return snapshot;
         }

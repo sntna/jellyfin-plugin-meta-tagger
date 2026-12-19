@@ -5,12 +5,12 @@ namespace Jellyfin.Plugin.MetaTagger;
 public sealed class LibraryPostScanTask : ILibraryPostScanTask
 {
     private readonly MetaTaggerRunner _runner;
-    private readonly MetaTaggerStateStore _stateStore;
+    private readonly IMetaTaggerStateStore _stateStore;
     private readonly IMetaTaggerClock _clock;
 
     public LibraryPostScanTask(
         MetaTaggerRunner runner,
-        MetaTaggerStateStore stateStore,
+        IMetaTaggerStateStore stateStore,
         IMetaTaggerClock clock)
     {
         _runner = runner;

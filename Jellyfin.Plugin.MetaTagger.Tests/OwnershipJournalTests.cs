@@ -11,6 +11,31 @@ public sealed class OwnershipJournalTests : IDisposable
     private string Ledger => Path.Combine(_directory, "meta-tagger-state.json");
     private static CancellationToken Token => CancellationToken.None;
 
+    [Fact]
+    public async Task Cycle_DoesNotReplaceALedgerCreatedAfterItStarted()
+    {
+        using var store = new MetaTaggerStateStore(_directory);
+        var cycle = await store.BeginCycleAsync(false, Token);
+        await SaveFirstAsync(new MetaTaggerStateStore(_directory));
+
+        await Assert.ThrowsAsync<IOException>(() => cycle.StartItemAsync("other", Token));
+
+        Assert.Equal("second", Next(await store.LoadAsync(Token), "apply"));
+    }
+
+    [Fact]
+    public async Task Commit_RejectsOutOfOrderItemBeforeWriting()
+    {
+        using var store = new MetaTaggerStateStore(_directory);
+        var state = await SaveFirstAsync(store);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => AdvanceAsync(store, state, "third"));
+
+        var recovered = await new MetaTaggerStateStore(_directory).LoadAsync(Token);
+        Assert.Equal("second", Next(recovered, "apply"));
+        Assert.False(recovered.Items.ContainsKey("third"));
+    }
+
     [Theory]
     [InlineData("\u001e42")]
     [InlineData("\0\0")]
@@ -40,7 +65,7 @@ public sealed class OwnershipJournalTests : IDisposable
         var store = new MetaTaggerStateStore(_directory);
         var state = await SaveFirstAsync(store);
         var committedLength = (await File.ReadAllBytesAsync(Ledger)).Length;
-        await AdvanceAsync(store, state, "second", 2, new string('x', 500));
+        await AdvanceAsync(store, state, "second", new string('x', 500));
         using (var stream = File.OpenWrite(Ledger))
         {
             stream.SetLength(cut < 0 ? stream.Length + cut : committedLength + cut);
@@ -50,7 +75,7 @@ public sealed class OwnershipJournalTests : IDisposable
         var recovered = await reopened.LoadAsync(Token);
         Assert.Equal("second", Next(recovered, "apply"));
         Assert.False(recovered.Items.ContainsKey("second"));
-        await AdvanceAsync(reopened, recovered, "second", 2);
+        await AdvanceAsync(reopened, recovered, "second");
 
         var repaired = await new MetaTaggerStateStore(_directory).LoadAsync(Token);
         Assert.Equal("third", Next(repaired, "apply"));
@@ -66,8 +91,8 @@ public sealed class OwnershipJournalTests : IDisposable
         var store = new MetaTaggerStateStore(_directory);
         var state = await SaveFirstAsync(store);
         if (hasBackup) { await store.SaveAsync(state, Token); }
-        await AdvanceAsync(store, state, "second", 2);
-        await AdvanceAsync(store, state, "third", 3);
+        await AdvanceAsync(store, state, "second");
+        await AdvanceAsync(store, state, "third");
         AddZeroFilledTail();
 
         var reopened = new MetaTaggerStateStore(_directory);
@@ -77,7 +102,7 @@ public sealed class OwnershipJournalTests : IDisposable
         Assert.Equal("fourth", Next(recovered, "apply"));
         Assert.Equal("other", Next(recovered, "preview"));
 
-        await AdvanceAsync(reopened, recovered, "fourth", 4);
+        await AdvanceAsync(reopened, recovered, "fourth");
         Assert.Equal((byte)'\n', (await File.ReadAllBytesAsync(Ledger))[^1]);
         var repaired = await new MetaTaggerStateStore(_directory).LoadAsync(Token);
         Assert.Equal(4, repaired.RunCursors["apply"].NextIndex);
@@ -93,9 +118,11 @@ public sealed class OwnershipJournalTests : IDisposable
         state.Items["other"] = Record("other");
         await store.SaveAsync(state, Token);
 
-        await AdvanceAsync(store, state, "second", 2);
+        await AdvanceAsync(store, state, "second");
         state.Items["first"].LastAppliedTags = ["meta:genre:animation"];
-        await store.SaveCheckpointAsync(state, [state.Items["first"]], null, Token);
+        var cycle = await store.BeginCycleAsync(false, Token);
+        await cycle.StartItemAsync("first", Token);
+        await cycle.CommitAsync(state.Items["first"], true, Token);
         AddZeroFilledTail();
 
         // Export replaces the journal with JSON, so let the smoke reader replay it first.
@@ -146,7 +173,7 @@ public sealed class OwnershipJournalTests : IDisposable
         var store = new MetaTaggerStateStore(_directory);
         var state = await SaveFirstAsync(store);
         await store.SaveAsync(state, Token);
-        await AdvanceAsync(store, state, "second", 2);
+        await AdvanceAsync(store, state, "second");
         AddZeroFilledTail();
 
         var export = new MetaTaggerStateStore(_directory);
@@ -167,7 +194,7 @@ public sealed class OwnershipJournalTests : IDisposable
     {
         var store = new MetaTaggerStateStore(_directory);
         var state = await SaveFirstAsync(store);
-        await AdvanceAsync(store, state, "second", 2);
+        await AdvanceAsync(store, state, "second");
         using (var tail = new FileStream(Ledger, FileMode.Append))
         {
             tail.Write([0, (byte)'x', 0]);
@@ -188,7 +215,7 @@ public sealed class OwnershipJournalTests : IDisposable
         var store = new MetaTaggerStateStore(_directory);
         var state = await SaveFirstAsync(store);
         await store.SaveAsync(state, Token);
-        await AdvanceAsync(store, state, "second", 2);
+        await AdvanceAsync(store, state, "second");
         var content = await File.ReadAllBytesAsync(Ledger);
         var tagOffset = content.AsSpan().LastIndexOf("meta:genre:drama"u8);
         content[tagOffset] = (byte)'x';
@@ -199,7 +226,7 @@ public sealed class OwnershipJournalTests : IDisposable
         Assert.Equal("second", Next(recovered, "apply"));
         Assert.Equal(["meta:genre:drama"], recovered.Items["first"].LastAppliedTags);
         Assert.False(recovered.Items.ContainsKey("second"));
-        await AdvanceAsync(reopened, recovered, "second", 2);
+        await AdvanceAsync(reopened, recovered, "second");
         Assert.Equal("third", Next(await new MetaTaggerStateStore(_directory).LoadAsync(Token), "apply"));
     }
 
@@ -208,7 +235,7 @@ public sealed class OwnershipJournalTests : IDisposable
     {
         var store = new MetaTaggerStateStore(_directory);
         var state = await SaveFirstAsync(store);
-        await AdvanceAsync(store, state, "second", 2);
+        await AdvanceAsync(store, state, "second");
         var content = await File.ReadAllBytesAsync(Ledger);
         content[^2] = (byte)'?';
         await File.WriteAllBytesAsync(Ledger, content);
@@ -228,11 +255,12 @@ public sealed class OwnershipJournalTests : IDisposable
         var store = new MetaTaggerStateStore(_directory, boundary);
         var state = await SaveFirstAsync(store);
         await store.SaveAsync(state, Token);
-        await AdvanceAsync(store, state, "second", 2);
+        await AdvanceAsync(store, state, "second");
         boundary.Destination = interruptBackup ? Ledger + ".bak" : Ledger;
         boundary.AfterPromotion = afterPromotion;
 
-        await Assert.ThrowsAsync<IOException>(() => store.SaveAsync(state, Token));
+        var committed = await store.LoadAsync(Token);
+        await Assert.ThrowsAsync<IOException>(() => store.SaveAsync(committed, Token));
 
         var reopened = new MetaTaggerStateStore(_directory);
         var primary = await reopened.LoadAsync(Token);
@@ -254,7 +282,7 @@ public sealed class OwnershipJournalTests : IDisposable
         var boundary = new InterruptedPromotion();
         var store = new MetaTaggerStateStore(_directory, boundary);
         var state = await SaveFirstAsync(store);
-        await AdvanceAsync(store, state, "second", 2);
+        await AdvanceAsync(store, state, "second");
         boundary.Destination = interruptBackup ? Ledger + ".bak" : Ledger;
         boundary.AfterPromotion = afterPromotion;
 
@@ -277,7 +305,7 @@ public sealed class OwnershipJournalTests : IDisposable
     {
         using var server = MetaTaggerStateStore.OpenServerStore(_directory);
         var state = await SaveFirstAsync(server);
-        await AdvanceAsync(server, state, "second", 2);
+        await AdvanceAsync(server, state, "second");
         var export = new MetaTaggerStateStore(_directory);
         var before = await File.ReadAllBytesAsync(Ledger);
 
@@ -305,14 +333,14 @@ public sealed class OwnershipJournalTests : IDisposable
         return state;
     }
 
-    private static Task AdvanceAsync(
-        MetaTaggerStateStore store, MetaTaggerState state, string itemId, int index, string? itemPath = null)
+    private static async Task AdvanceAsync(
+        MetaTaggerStateStore store, MetaTaggerState state, string itemId, string? itemPath = null)
     {
+        var cycle = await store.BeginCycleAsync(false, Token);
+        await cycle.StartLibraryAsync("apply", state.RunCursors["apply"].PendingItemIds.ToHashSet(), false, Token);
         var record = Record(itemId);
         record.ItemPath = itemPath;
-        state.Items[itemId] = record;
-        state.RunCursors["apply"].NextIndex = index;
-        return store.SaveCheckpointAsync(state, [record], "apply", Token);
+        await cycle.CommitAsync(record, true, Token);
     }
 
     private static MetaTaggerStateItem Record(string id) => new() { ItemId = id, LastAppliedTags = ["meta:genre:drama"] };

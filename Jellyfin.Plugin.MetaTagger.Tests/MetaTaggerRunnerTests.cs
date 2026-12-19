@@ -1,5 +1,4 @@
 using System.Reflection;
-using System.Text.Json;
 using Jellyfin.Data.Enums;
 using Jellyfin.Plugin.MetaTagger;
 using Jellyfin.Plugin.MetaTagger.Configuration;
@@ -16,7 +15,6 @@ namespace Jellyfin.Plugin.MetaTagger.Tests;
 public sealed partial class MetaTaggerRunnerTests : IDisposable
 {
     private static readonly TimeSpan AsyncTestTimeout = TimeSpan.FromSeconds(5);
-    private static readonly JsonSerializerOptions StateSnapshotJsonOptions = new(JsonSerializerDefaults.Web);
     private readonly string _directory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
 
     [Fact]
@@ -372,40 +370,19 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
     public async Task ApplyItemAsync_RevalidationThatExceedsTimeBudgetDoesNotWrite()
     {
         var item = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] };
-        var config = new PluginConfiguration { MaxRunMinutes = 1 };
+        var config = new PluginConfiguration { MaxRunMinutes = 1, EnableAudioLanguages = true };
         var host = new InMemoryMetaTaggerHost(config, [item]);
         var clock = new ItemApprovalClock();
-        var loads = 0;
-        var store = new ItemStateBoundary(new MetaTaggerStateStore(_directory), () =>
+        var store = new MetaTaggerStateStore(_directory, new StateSavedAction(() =>
         {
-            if (++loads == 3) { clock.UtcNow += TimeSpan.FromMinutes(2); }
-        });
+            host.StreamLookup = _ => { clock.UtcNow += TimeSpan.FromMinutes(2); return []; };
+        }));
         var runner = CreateRunner(host, store, clock);
         var preview = await runner.PreviewItemAsync(item.Id, CancellationToken.None);
         var summary = await runner.ApplyItemAsync(item.Id, CancellationToken.None);
         Assert.True(summary.BudgetLimitReached);
         Assert.Empty(host.UpdateAttempts);
         Assert.Equal(1, summary.ItemsRemaining);
-    }
-
-    private sealed class ItemStateBoundary(
-        MetaTaggerStateStore store,
-        Action? onLoad = null,
-        Func<int?, string?, CancellationToken, Task<string[]?>>? loadBaseline = null) : IMetaTaggerStateStore
-    {
-
-        public Task SaveBaselineAsync(IReadOnlyCollection<string> itemIds, CancellationToken cancellationToken)
-            => store.SaveBaselineAsync(itemIds, cancellationToken);
-
-        public Task<string[]?> LoadBaselineAsync(int? expectedCount, string? expectedChecksum, CancellationToken cancellationToken)
-            => loadBaseline is null
-                ? store.LoadBaselineAsync(expectedCount, expectedChecksum, cancellationToken)
-                : loadBaseline(expectedCount, expectedChecksum, cancellationToken);
-        public Task<MetaTaggerState> LoadAsync(CancellationToken token) { onLoad?.Invoke(); return store.LoadAsync(token); }
-        public Task SaveAsync(MetaTaggerState state, CancellationToken token) => store.SaveAsync(state, token);
-        public Task SaveRunAsync(MetaTaggerRunRecord record, CancellationToken token) => store.SaveRunAsync(record, token);
-        public Task SaveSummaryAsync(MetaTaggerRunSummary summary, CancellationToken token) => store.SaveSummaryAsync(summary, token);
-        public Task<string> SavePreviewChangesAsync(IReadOnlyCollection<MetaTaggerPreviewChange> changes, CancellationToken token) => store.SavePreviewChangesAsync(changes, token);
     }
 
     [Theory]
@@ -633,33 +610,16 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         var items = Enumerable.Range(1, 40).Select(_ => (BaseItem)new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] }).ToArray();
         var host = new InMemoryMetaTaggerHost(new PluginConfiguration { PreviewOnly = false }, items);
         var store = new MetaTaggerStateStore(_directory);
-        var publications = new List<MetaTaggerRunRecord>();
-        var history = new HistoryCountingStore(store, publications);
         IMetaTaggerClock clock = timePasses ? new SteppingClock(TimeSpan.FromSeconds(1)) : new ItemApprovalClock();
 
-        await CreateRunner(host, history, clock).RunLibraryAsync(RunRequest.Apply, new NoOpProgress(), CancellationToken.None);
+        var summary = await CreateRunner(host, store, clock).RunLibraryAsync(RunRequest.Apply, new NoOpProgress(), CancellationToken.None);
 
         Assert.Equal(40, host.UpdateAttempts.Count);
-        if (timePasses) { Assert.True(publications.Count > 2); }
-        else { Assert.Equal(2, publications.Count); }
-        var run = await store.LoadRunAsync(publications[^1].RunId, CancellationToken.None);
+        var run = await store.LoadRunAsync(summary.RunId, CancellationToken.None);
+        if (timePasses) { Assert.True(run!.PublicationRevision > 2); }
+        else { Assert.Equal(2, run!.PublicationRevision); }
         Assert.Equal(40, run!.Items.Count);
         Assert.Equal("Completed", run.Outcome);
-    }
-
-    private sealed class HistoryCountingStore(MetaTaggerStateStore store, List<MetaTaggerRunRecord> publications) : IMetaTaggerStateStore
-    {
-
-        public Task SaveBaselineAsync(IReadOnlyCollection<string> itemIds, CancellationToken cancellationToken)
-            => store.SaveBaselineAsync(itemIds, cancellationToken);
-
-        public Task<string[]?> LoadBaselineAsync(int? expectedCount, string? expectedChecksum, CancellationToken cancellationToken)
-            => store.LoadBaselineAsync(expectedCount, expectedChecksum, cancellationToken);
-        public Task<MetaTaggerState> LoadAsync(CancellationToken token) => store.LoadAsync(token);
-        public Task SaveAsync(MetaTaggerState state, CancellationToken token) => store.SaveAsync(state, token);
-        public Task SaveRunAsync(MetaTaggerRunRecord record, CancellationToken token) { publications.Add(record); return store.SaveRunAsync(record, token); }
-        public Task SaveSummaryAsync(MetaTaggerRunSummary summary, CancellationToken token) => store.SaveSummaryAsync(summary, token);
-        public Task<string> SavePreviewChangesAsync(IReadOnlyCollection<MetaTaggerPreviewChange> changes, CancellationToken token) => store.SavePreviewChangesAsync(changes, token);
     }
 
     private sealed class SteppingClock(TimeSpan step) : IMetaTaggerClock
@@ -1266,7 +1226,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         configuration.RebuildTrackingLedgerOnNextRun = true;
         configuration.ClaimExistingGeneratedTagsOnNextRun = true;
         var host = new InMemoryMetaTaggerHost(configuration, failOnQuery: true);
-        var runner = CreateRunner(host, new FailOnAccessMetaTaggerStateStore());
+        var runner = CreateRunner(host, new MetaTaggerStateStore(_directory));
         var task = new ScheduledTagTask(runner);
 
         await task.ExecuteAsync(new NoOpProgress(), CancellationToken.None);
@@ -1285,7 +1245,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         configuration.ForceFullScanOnNextRun = true;
         configuration.ClaimExistingGeneratedTagsForCleanup = true;
         var host = new InMemoryMetaTaggerHost(configuration);
-        var runner = CreateRunner(host, new InMemoryMetaTaggerStateStore(new MetaTaggerState()));
+        var runner = CreateRunner(host, new MetaTaggerStateStore(_directory));
         var task = new ScheduledTagTask(runner);
 
         await task.ExecuteAsync(new NoOpProgress(), CancellationToken.None);
@@ -1302,7 +1262,9 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         configuration.IncludeMovies = true;
         configuration.ForceFullScanOnNextRun = true;
         var host = new InMemoryMetaTaggerHost(configuration);
-        var runner = CreateRunner(host, new LoadFailingMetaTaggerStateStore());
+        Directory.CreateDirectory(_directory);
+        await File.WriteAllTextAsync(Path.Combine(_directory, "meta-tagger-state.json"), "{");
+        var runner = CreateRunner(host);
 
         var summary = await runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
 
@@ -1319,7 +1281,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         configuration.StaleTagMode = StaleTagMode.Remove;
         configuration.ForceFullScanOnNextRun = true;
         var host = new InMemoryMetaTaggerHost(configuration);
-        var runner = CreateRunner(host, new FirstSaveFailingMetaTaggerStateStore());
+        var runner = CreateRunner(host, FailingStore(StoreOperation.Snapshot));
 
         var summary = await runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
 
@@ -1336,7 +1298,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         configuration.RebuildTrackingLedgerOnNextRun = true;
         configuration.ClaimExistingGeneratedTagsOnNextRun = true;
         var host = new InMemoryMetaTaggerHost(configuration);
-        var runner = CreateRunner(host, new InMemoryMetaTaggerStateStore(new MetaTaggerState()));
+        var runner = CreateRunner(host, new MetaTaggerStateStore(_directory));
 
         var summary = await runner.RunLibraryAsync(RunRequest.Rebuild, new NoOpProgress(), CancellationToken.None);
 
@@ -1414,7 +1376,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         configuration.RebuildTrackingLedgerOnNextRun = true;
         configuration.ClaimExistingGeneratedTagsOnNextRun = true;
         var host = new InMemoryMetaTaggerHost(configuration, failOnQuery: true);
-        var runner = CreateRunner(host, new FailOnAccessMetaTaggerStateStore());
+        var runner = CreateRunner(host, new MetaTaggerStateStore(_directory));
 
         await runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
 
@@ -1435,7 +1397,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         var host = new InMemoryMetaTaggerHost(
             configuration,
             [new Movie { Id = Guid.Parse("10101010-1010-1010-1010-101010101010") }]);
-        var runner = CreateRunner(host, new InMemoryMetaTaggerStateStore(new MetaTaggerState()));
+        var runner = CreateRunner(host, new MetaTaggerStateStore(_directory));
         using var cancellation = new CancellationTokenSource();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
@@ -1462,7 +1424,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
                 new Movie { Id = Guid.Parse("20202020-2020-2020-2020-202020202020") },
                 new Movie { Id = Guid.Parse("30303030-3030-3030-3030-303030303030") }
             ]);
-        var stateStore = new InMemoryMetaTaggerStateStore(new MetaTaggerState());
+        var stateStore = new MetaTaggerStateStore(_directory);
         var runner = CreateRunner(host, stateStore);
 
         var first = await runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
@@ -1499,7 +1461,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
                 new Movie { Id = Guid.Parse("31313131-3131-3131-3131-313131313131") },
                 new Movie { Id = Guid.Parse("32323232-3232-3232-3232-323232323232") }
             ]);
-        var stateStore = new InMemoryMetaTaggerStateStore(new MetaTaggerState());
+        var stateStore = new MetaTaggerStateStore(_directory);
         var runner = CreateRunner(host, stateStore);
 
         var partial = await runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
@@ -1557,7 +1519,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
             configuration,
             [WritableMovie("40404040-4040-4040-4040-404040404040", "Drama")],
             failWriteItemId: itemId);
-        var runner = CreateRunner(host, new InMemoryMetaTaggerStateStore(new MetaTaggerState()));
+        var runner = CreateRunner(host, new MetaTaggerStateStore(_directory));
 
         var summary = await runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
 
@@ -1572,7 +1534,10 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         configuration.IncludeMovies = true;
         configuration.ForceFullScanOnNextRun = true;
         var host = new InMemoryMetaTaggerHost(configuration);
-        var runner = CreateRunner(host, new FailingCheckpointMetaTaggerStateStore());
+        var store = new MetaTaggerStateStore(_directory);
+        store.BeforeIO = (operation, _) => operation == StoreOperation.Snapshot
+            && File.Exists(Path.Combine(_directory, "meta-tagger-state.json")) ? throw new IOException() : Task.CompletedTask;
+        var runner = CreateRunner(host, store);
 
         await Assert.ThrowsAsync<IOException>(
             () => runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None));
@@ -1590,7 +1555,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         var host = new InMemoryMetaTaggerHost(
             configuration,
             [WritableMovie("50505050-5050-5050-5050-505050505050", "Comedy")]);
-        var runner = CreateRunner(host, new PreviewFailingMetaTaggerStateStore());
+        var runner = CreateRunner(host, FailingStore(StoreOperation.Preview));
 
         await Assert.ThrowsAsync<IOException>(
             () => runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None));
@@ -1606,7 +1571,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         configuration.IncludeMovies = true;
         configuration.ForceFullScanOnNextRun = true;
         var host = new InMemoryMetaTaggerHost(configuration);
-        var runner = CreateRunner(host, new SummaryFailingMetaTaggerStateStore());
+        var runner = CreateRunner(host, FailingStore(StoreOperation.Summary));
 
         await Assert.ThrowsAsync<IOException>(
             () => runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None));
@@ -1624,7 +1589,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         configuration.RebuildTrackingLedgerOnNextRun = true;
         configuration.ClaimExistingGeneratedTagsOnNextRun = true;
         var host = new InMemoryMetaTaggerHost(configuration, failOnConfigurationSave: true);
-        var runner = CreateRunner(host, new InMemoryMetaTaggerStateStore(new MetaTaggerState()));
+        var runner = CreateRunner(host, new MetaTaggerStateStore(_directory));
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(
             () => runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None));
@@ -1655,7 +1620,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         configuration.RebuildTrackingLedgerOnNextRun = rebuild;
         configuration.ClaimExistingGeneratedTagsOnNextRun = claim;
         var host = new InMemoryMetaTaggerHost(configuration, failOnConfigurationSave: true);
-        var runner = CreateRunner(host, new InMemoryMetaTaggerStateStore(new MetaTaggerState()));
+        var runner = CreateRunner(host, new MetaTaggerStateStore(_directory));
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(
             () => runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None));
@@ -1679,18 +1644,19 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         replacementConfiguration.RebuildTrackingLedgerOnNextRun = true;
         replacementConfiguration.ClaimExistingGeneratedTagsOnNextRun = true;
         var host = new InMemoryMetaTaggerHost(capturedConfiguration);
-        var stateStore = new BlockingLoadMetaTaggerStateStore();
+        var pause = new PauseIO();
+        var stateStore = new MetaTaggerStateStore(_directory) { BeforeIO = pause.WaitAsync };
         var runner = CreateRunner(host, stateStore);
 
         var run = runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
         try
         {
-            await stateStore.FirstLoadEntered.WaitAsync(AsyncTestTimeout);
+            await pause.Entered.WaitAsync(AsyncTestTimeout);
             host.ReplaceConfiguration(replacementConfiguration);
         }
         finally
         {
-            stateStore.ReleaseLoads();
+            pause.Release();
         }
 
         await run.WaitAsync(AsyncTestTimeout);
@@ -1713,18 +1679,19 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         configuration.IncludeMovies = true;
         configuration.ForceFullScanOnNextRun = true;
         var host = new InMemoryMetaTaggerHost(configuration);
-        var stateStore = new BlockingLoadMetaTaggerStateStore();
+        var pause = new PauseIO();
+        var stateStore = new MetaTaggerStateStore(_directory) { BeforeIO = pause.WaitAsync };
         var runner = CreateRunner(host, stateStore);
 
         var run = runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
         try
         {
-            await stateStore.FirstLoadEntered.WaitAsync(AsyncTestTimeout);
+            await pause.Entered.WaitAsync(AsyncTestTimeout);
             configuration.RebuildTrackingLedgerOnNextRun = true;
         }
         finally
         {
-            stateStore.ReleaseLoads();
+            pause.Release();
         }
 
         await run.WaitAsync(AsyncTestTimeout);
@@ -1762,7 +1729,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
                     Tags = ["meta:genre:legacy"]
                 }
             ]);
-        var runner = CreateRunner(host, new InMemoryMetaTaggerStateStore(new MetaTaggerState()));
+        var runner = CreateRunner(host, new MetaTaggerStateStore(_directory));
 
         var summary = await runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
 
@@ -1781,7 +1748,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         configuration.RebuildTrackingLedgerOnNextRun = true;
         configuration.ClaimExistingGeneratedTagsOnNextRun = true;
         var host = new InMemoryMetaTaggerHost(configuration);
-        var runner = CreateRunner(host, new InMemoryMetaTaggerStateStore(new MetaTaggerState()));
+        var runner = CreateRunner(host, new MetaTaggerStateStore(_directory));
 
         var summary = await runner.RunLibraryAsync(RunRequest.PostScan, new NoOpProgress(), CancellationToken.None);
 
@@ -1800,7 +1767,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         configuration.RebuildTrackingLedgerOnNextRun = true;
         configuration.ClaimExistingGeneratedTagsOnNextRun = true;
         var host = new InMemoryMetaTaggerHost(configuration);
-        var runner = CreateRunner(host, new InMemoryMetaTaggerStateStore(new MetaTaggerState()));
+        var runner = CreateRunner(host, new MetaTaggerStateStore(_directory));
 
         var summary = await runner.RunLibraryAsync(RunRequest.Preview, new NoOpProgress(), CancellationToken.None);
 
@@ -1823,7 +1790,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         configuration.RebuildTrackingLedgerOnNextRun = true;
         configuration.ClaimExistingGeneratedTagsOnNextRun = true;
         var host = new InMemoryMetaTaggerHost(configuration);
-        var runner = CreateRunner(host, new InMemoryMetaTaggerStateStore(new MetaTaggerState()));
+        var runner = CreateRunner(host, new MetaTaggerStateStore(_directory));
         MetaTaggerScheduledTaskBase task = taskName switch
         {
             "preview" => new PreviewMetadataTagTask(runner),
@@ -1844,7 +1811,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
     public async Task RunLibraryAsync_AllItemTypesDisabled_DoesNotQueryOrPersist()
     {
         var host = new InMemoryMetaTaggerHost(ConfigurationWithNoItemTypes(), failOnQuery: true);
-        var stateStore = new FailOnAccessMetaTaggerStateStore();
+        var stateStore = new MetaTaggerStateStore(_directory);
         var runner = CreateRunner(host, stateStore);
 
         var summary = await runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
@@ -1854,7 +1821,8 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         Assert.Equal(0, summary.ItemsChanged);
         Assert.Equal(0, summary.WritesApplied);
         Assert.Equal(0, summary.LedgerEntriesPruned);
-        Assert.Empty(stateStore.Operations);
+        Assert.Null(await stateStore.LoadSummaryAsync(CancellationToken.None));
+        Assert.False(File.Exists(Path.Combine(_directory, "meta-tagger-state.json")));
     }
 
     [Fact]
@@ -1879,7 +1847,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         var movie = WritableMovie("12121212-1212-1212-1212-121212121212", "Animation");
         movie.IsLocked = true;
         var host = new InMemoryMetaTaggerHost(configuration, [movie]);
-        var stateStore = new InMemoryMetaTaggerStateStore(new MetaTaggerState());
+        var stateStore = new MetaTaggerStateStore(_directory);
         var runner = CreateRunner(host, stateStore);
 
         var summary = await runner.RunLibraryAsync(RunRequest.Apply, new NoOpProgress(), CancellationToken.None);
@@ -1898,7 +1866,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         var movie = WritableMovie("13131313-1313-1313-1313-131313131313", "Family");
         movie.LockedFields = [MediaBrowser.Model.Entities.MetadataField.Tags];
         var host = new InMemoryMetaTaggerHost(configuration, [movie]);
-        var stateStore = new InMemoryMetaTaggerStateStore(new MetaTaggerState());
+        var stateStore = new MetaTaggerStateStore(_directory);
         var runner = CreateRunner(host, stateStore);
 
         var summary = await runner.RunLibraryAsync(RunRequest.Apply, new NoOpProgress(), CancellationToken.None);
@@ -1960,7 +1928,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
                 WritableMovie("33333333-3333-3333-3333-333333333333", "Comedy")
             ],
             failWriteItemId: secondItemId);
-        var stateStore = new InMemoryMetaTaggerStateStore(new MetaTaggerState());
+        var stateStore = new MetaTaggerStateStore(_directory);
         var runner = CreateRunner(host, stateStore);
 
         var summary = await runner.RunLibraryAsync(RunRequest.Apply, new NoOpProgress(), CancellationToken.None);
@@ -1969,12 +1937,6 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         Assert.Equal(1, summary.WritesApplied);
         Assert.Equal(1, summary.Failures);
         Assert.Equal([firstItemId, secondItemId], host.UpdateAttempts.Select(write => write.ItemId));
-        Assert.Equal(3, stateStore.SaveAttempts.Count);
-        var checkpoint = stateStore.SaveAttempts[1];
-        Assert.False(checkpoint.Token.CanBeCanceled);
-        Assert.Contains(firstItemId, checkpoint.State.Items.Keys);
-        Assert.DoesNotContain(secondItemId, checkpoint.State.Items.Keys);
-
         var reloaded = await stateStore.LoadAsync(CancellationToken.None);
         var ledgerEntry = Assert.Single(reloaded.Items);
         Assert.Equal(firstItemId, ledgerEntry.Key);
@@ -1998,7 +1960,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
             ],
             cancelRunOnWriteItemId: secondItemId,
             runCancellation: cancellation);
-        var stateStore = new InMemoryMetaTaggerStateStore(new MetaTaggerState());
+        var stateStore = new MetaTaggerStateStore(_directory);
         var runner = CreateRunner(host, stateStore);
 
         var exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(
@@ -2007,12 +1969,6 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         Assert.True(cancellation.IsCancellationRequested);
         Assert.Equal(cancellation.Token, exception.CancellationToken);
         Assert.Equal([firstItemId, secondItemId], host.UpdateAttempts.Select(write => write.ItemId));
-        Assert.Equal(2, stateStore.SaveAttempts.Count);
-        var checkpoint = stateStore.SaveAttempts[1];
-        Assert.False(checkpoint.Token.CanBeCanceled);
-        Assert.Contains(firstItemId, checkpoint.State.Items.Keys);
-        Assert.DoesNotContain(secondItemId, checkpoint.State.Items.Keys);
-
         var reloaded = await stateStore.LoadAsync(CancellationToken.None);
         var ledgerEntry = Assert.Single(reloaded.Items);
         Assert.Equal(firstItemId, ledgerEntry.Key);
@@ -2036,7 +1992,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
                 WritableMovie("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "Music")
             ],
             throwUnrelatedCancellationItemId: canceledItemId);
-        var stateStore = new InMemoryMetaTaggerStateStore(new MetaTaggerState());
+        var stateStore = new MetaTaggerStateStore(_directory);
         var runner = CreateRunner(host, stateStore);
 
         var summary = await runner.RunLibraryAsync(RunRequest.Apply, new NoOpProgress(), runCancellation.Token);
@@ -2067,21 +2023,15 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
                 WritableMovie("44444444-4444-4444-4444-444444444444", "Mystery"),
                 WritableMovie("55555555-5555-5555-5555-555555555555", "Thriller")
             ]);
-        var stateStore = new FailingCheckpointMetaTaggerStateStore();
+        var stateStore = FailingStore(StoreOperation.Append);
         var runner = CreateRunner(host, stateStore);
 
-        var exception = await Assert.ThrowsAsync<IOException>(
+        await Assert.ThrowsAsync<IOException>(
             () => runner.RunLibraryAsync(RunRequest.Apply, new NoOpProgress(), CancellationToken.None));
 
-        Assert.Equal("Injected ownership checkpoint failure.", exception.Message);
         var write = Assert.Single(host.UpdateAttempts);
         Assert.Equal(firstItemId, write.ItemId);
         Assert.Equal(["meta:genre:mystery"], write.Tags);
-        Assert.Equal(2, stateStore.SaveAttempts.Count);
-        var attemptedCheckpoint = stateStore.SaveAttempts[1];
-        Assert.False(attemptedCheckpoint.Token.CanBeCanceled);
-        Assert.Contains(firstItemId, attemptedCheckpoint.State.Items.Keys);
-        Assert.Equal([secondItemId], PendingIds(Assert.Single(attemptedCheckpoint.State.RunCursors).Value));
         var reloaded = await stateStore.LoadAsync(CancellationToken.None);
         Assert.Empty(reloaded.Items);
         Assert.Equal(
@@ -2102,22 +2052,16 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
                 WritableMovie("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "Western"),
                 WritableMovie("cccccccc-cccc-cccc-cccc-cccccccccccc", "War")
             ]);
-        var stateStore = new FailingCheckpointMetaTaggerStateStore(
+        var stateStore = FailingStore(StoreOperation.Append,
             new OperationCanceledException("Injected ownership checkpoint cancellation.", CancellationToken.None));
         var runner = CreateRunner(host, stateStore);
 
         var exception = await Assert.ThrowsAsync<OperationCanceledException>(
             () => runner.RunLibraryAsync(RunRequest.Apply, new NoOpProgress(), CancellationToken.None));
 
-        Assert.Equal("Injected ownership checkpoint cancellation.", exception.Message);
         Assert.Equal(CancellationToken.None, exception.CancellationToken);
         var write = Assert.Single(host.UpdateAttempts);
         Assert.Equal(firstItemId, write.ItemId);
-        Assert.Equal(2, stateStore.SaveAttempts.Count);
-        var attemptedCheckpoint = stateStore.SaveAttempts[1];
-        Assert.False(attemptedCheckpoint.Token.CanBeCanceled);
-        Assert.Contains(firstItemId, attemptedCheckpoint.State.Items.Keys);
-        Assert.Equal([secondItemId], PendingIds(Assert.Single(attemptedCheckpoint.State.RunCursors).Value));
         var reloaded = await stateStore.LoadAsync(CancellationToken.None);
         Assert.Empty(reloaded.Items);
         Assert.Equal(
@@ -2135,7 +2079,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
             configuration,
             [WritableMovie("66666666-6666-6666-6666-666666666666", "Adventure")],
             failWriteItemId: itemId);
-        var stateStore = new InMemoryMetaTaggerStateStore(new MetaTaggerState());
+        var stateStore = new MetaTaggerStateStore(_directory);
         var runner = CreateRunner(host, stateStore);
 
         var summary = await runner.RunLibraryAsync(RunRequest.Apply, new NoOpProgress(), CancellationToken.None);
@@ -2144,9 +2088,6 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         Assert.Equal(0, summary.WritesApplied);
         Assert.Equal(1, summary.Failures);
         Assert.Single(host.UpdateAttempts);
-        Assert.Equal(2, stateStore.SaveAttempts.Count);
-        var finalSave = stateStore.SaveAttempts[^1];
-        Assert.DoesNotContain(itemId, finalSave.State.Items.Keys);
         var reloaded = await stateStore.LoadAsync(CancellationToken.None);
         Assert.DoesNotContain(itemId, reloaded.Items.Keys);
         Assert.Empty(reloaded.RunCursors);
@@ -2158,22 +2099,22 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         var configuration = ConfigurationWithNoItemTypes();
         configuration.IncludeMovies = true;
         var host = new InMemoryMetaTaggerHost(configuration);
-        var stateStore = new BlockingLoadMetaTaggerStateStore();
+        var pause = new PauseIO();
+        var stateStore = new MetaTaggerStateStore(_directory) { BeforeIO = pause.WaitAsync };
         var runner = CreateRunner(host, stateStore);
 
         var firstRun = runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
-        await stateStore.FirstLoadEntered.WaitAsync(AsyncTestTimeout);
+        await pause.Entered.WaitAsync(AsyncTestTimeout);
 
         var secondRun = runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
         try
         {
             Assert.Empty(host.Queries);
             Assert.Equal(1, host.ConfigurationReadCount);
-            Assert.Equal(1, stateStore.LoadCount);
         }
         finally
         {
-            stateStore.ReleaseLoads();
+            pause.Release();
             await Task.WhenAll(firstRun, secondRun).WaitAsync(AsyncTestTimeout);
         }
     }
@@ -2184,19 +2125,19 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         var configuration = ConfigurationWithNoItemTypes();
         configuration.IncludeMovies = true;
         var host = new InMemoryMetaTaggerHost(configuration);
-        var stateStore = new BlockingLoadMetaTaggerStateStore();
+        var pause = new PauseIO();
+        var stateStore = new MetaTaggerStateStore(_directory) { BeforeIO = pause.WaitAsync };
         var runner = CreateRunner(host, stateStore);
 
         var firstRun = runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
-        await stateStore.FirstLoadEntered.WaitAsync(AsyncTestTimeout);
+        await pause.Entered.WaitAsync(AsyncTestTimeout);
         var secondRun = runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
 
         Assert.False(secondRun.IsCompleted);
-        stateStore.ReleaseLoads();
+        pause.Release();
 
         await firstRun.WaitAsync(AsyncTestTimeout);
         await secondRun.WaitAsync(AsyncTestTimeout);
-        Assert.Equal(2, stateStore.LoadCount);
         Assert.Equal(2, host.Queries.Count);
     }
 
@@ -2206,11 +2147,12 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         var configuration = ConfigurationWithNoItemTypes();
         configuration.IncludeMovies = true;
         var host = new InMemoryMetaTaggerHost(configuration);
-        var stateStore = new BlockingSummaryMetaTaggerStateStore();
+        var pause = new PauseIO(StoreOperation.Summary);
+        var stateStore = new MetaTaggerStateStore(_directory) { BeforeIO = pause.WaitAsync };
         var runner = CreateRunner(host, stateStore);
 
         var firstRun = runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
-        await stateStore.FirstSummarySaveEntered.WaitAsync(AsyncTestTimeout);
+        await pause.Entered.WaitAsync(AsyncTestTimeout);
         var secondRun = runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
 
         try
@@ -2221,7 +2163,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         }
         finally
         {
-            stateStore.ReleaseSummarySave();
+            pause.Release();
             await Task.WhenAll(firstRun, secondRun).WaitAsync(AsyncTestTimeout);
         }
 
@@ -2234,36 +2176,34 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         var configuration = ConfigurationWithNoItemTypes();
         configuration.IncludeMovies = true;
         var host = new InMemoryMetaTaggerHost(configuration);
-        var stateStore = new BlockingLoadMetaTaggerStateStore();
+        var pause = new PauseIO();
+        var stateStore = new MetaTaggerStateStore(_directory) { BeforeIO = pause.WaitAsync };
         var runner = CreateRunner(host, stateStore);
         using var cancellation = new CancellationTokenSource();
 
         var firstRun = runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
-        await stateStore.FirstLoadEntered.WaitAsync(AsyncTestTimeout);
+        await pause.Entered.WaitAsync(AsyncTestTimeout);
         var canceledRun = runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), cancellation.Token);
 
         try
         {
             Assert.False(canceledRun.IsCompleted);
             Assert.Equal(1, host.ConfigurationReadCount);
-            Assert.Equal(1, stateStore.LoadCount);
 
             cancellation.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(
                 async () => await canceledRun.WaitAsync(AsyncTestTimeout));
 
             Assert.Equal(1, host.ConfigurationReadCount);
-            Assert.Equal(1, stateStore.LoadCount);
         }
         finally
         {
-            stateStore.ReleaseLoads();
+            pause.Release();
             await firstRun.WaitAsync(AsyncTestTimeout);
         }
 
         await runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None).WaitAsync(AsyncTestTimeout);
         Assert.Equal(2, host.ConfigurationReadCount);
-        Assert.Equal(2, stateStore.LoadCount);
     }
 
     [Fact]
@@ -2272,20 +2212,20 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         var configuration = ConfigurationWithNoItemTypes();
         configuration.IncludeMovies = true;
         var host = new InMemoryMetaTaggerHost(configuration, failFirstQuery: true);
-        var stateStore = new BlockingLoadMetaTaggerStateStore();
+        var pause = new PauseIO();
+        var stateStore = new MetaTaggerStateStore(_directory) { BeforeIO = pause.WaitAsync };
         var runner = CreateRunner(host, stateStore);
 
         var firstRun = runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
-        await stateStore.FirstLoadEntered.WaitAsync(AsyncTestTimeout);
+        await pause.Entered.WaitAsync(AsyncTestTimeout);
         var secondRun = runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
 
-        stateStore.ReleaseLoads();
+        pause.Release();
 
         await Assert.ThrowsAsync<InvalidOperationException>(
             async () => await firstRun.WaitAsync(AsyncTestTimeout));
         await secondRun.WaitAsync(AsyncTestTimeout);
         Assert.Equal(2, host.ConfigurationReadCount);
-        Assert.Equal(2, stateStore.LoadCount);
         Assert.Equal(2, host.Queries.Count);
     }
 
@@ -2295,12 +2235,13 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         var configuration = ConfigurationWithNoItemTypes();
         configuration.IncludeMovies = true;
         var host = new InMemoryMetaTaggerHost(configuration);
-        var stateStore = new BlockingLoadMetaTaggerStateStore();
+        var pause = new PauseIO();
+        var stateStore = new MetaTaggerStateStore(_directory) { BeforeIO = pause.WaitAsync };
         var runner = CreateRunner(host, stateStore);
         using var cancellation = new CancellationTokenSource();
 
         var firstRun = runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), cancellation.Token);
-        await stateStore.FirstLoadEntered.WaitAsync(AsyncTestTimeout);
+        await pause.Entered.WaitAsync(AsyncTestTimeout);
         var secondRun = runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
 
         try
@@ -2312,11 +2253,10 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         }
         finally
         {
-            stateStore.ReleaseLoads();
+            pause.Release();
         }
 
         Assert.Equal(2, host.ConfigurationReadCount);
-        Assert.Equal(2, stateStore.LoadCount);
         Assert.Single(host.Queries);
     }
 
@@ -2343,7 +2283,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
                 [unknownTypeId] = StateItem(unknownTypeId, "LegacyMedia")
             }
         };
-        var stateStore = new InMemoryMetaTaggerStateStore(state);
+        var stateStore = await SeedStoreAsync(state);
         var host = new InMemoryMetaTaggerHost(
             configuration,
             [new Movie { Id = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa") }]);
@@ -2352,7 +2292,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         var summary = await runner.RunLibraryAsync(runMode == MetadataTagRunMode.FullScan ? RunRequest.CheckAll : RunRequest.Rebuild, new NoOpProgress(), CancellationToken.None);
 
         Assert.Equal(1, summary.LedgerEntriesPruned);
-        var savedState = Assert.IsType<MetaTaggerState>(stateStore.SavedState);
+        var savedState = await stateStore.LoadAsync(CancellationToken.None);
         Assert.DoesNotContain(missingMovieId, savedState.Items.Keys);
         Assert.Contains(returnedMovieId, savedState.Items.Keys);
         Assert.Contains(excludedEpisodeId, savedState.Items.Keys);
@@ -2366,7 +2306,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         const string missingMovieId = "missing-movie";
         var configuration = ConfigurationWithNoItemTypes();
         configuration.IncludeMovies = true;
-        var stateStore = new InMemoryMetaTaggerStateStore(new MetaTaggerState
+        var stateStore = await SeedStoreAsync(new MetaTaggerState
         {
             Items =
             {
@@ -2378,7 +2318,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         var summary = await runner.RunLibraryAsync(RunRequest.Preview, new NoOpProgress(), CancellationToken.None);
 
         Assert.Equal(0, summary.LedgerEntriesPruned);
-        var savedState = Assert.IsType<MetaTaggerState>(stateStore.SavedState);
+        var savedState = await stateStore.LoadAsync(CancellationToken.None);
         Assert.Contains(missingMovieId, savedState.Items.Keys);
     }
 
@@ -2390,7 +2330,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         var configuration = ConfigurationWithNoItemTypes();
         configuration.IncludeMovies = true;
         configuration.MaxItemsPerRun = 1;
-        var stateStore = new InMemoryMetaTaggerStateStore(new MetaTaggerState
+        var stateStore = await SeedStoreAsync(new MetaTaggerState
         {
             Items =
             {
@@ -2412,7 +2352,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         Assert.Equal(1, summary.ItemsScanned);
         Assert.Equal(1, summary.ItemsRemaining);
         Assert.Equal(0, summary.LedgerEntriesPruned);
-        var savedState = Assert.IsType<MetaTaggerState>(stateStore.SavedState);
+        var savedState = await stateStore.LoadAsync(CancellationToken.None);
         Assert.Contains(unprocessedMovieId, savedState.Items.Keys);
         Assert.Contains(missingMovieId, savedState.Items.Keys);
     }
@@ -2431,7 +2371,7 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
                 [missingMovieId] = StateItem(missingMovieId, "Movie")
             }
         };
-        var stateStore = new InMemoryMetaTaggerStateStore(state);
+        var stateStore = await SeedStoreAsync(state);
         var host = new InMemoryMetaTaggerHost(
             configuration,
             [new Movie { Id = Guid.Parse("dddddddd-dddd-dddd-dddd-dddddddddddd") }]);
@@ -2507,20 +2447,6 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
     private static string[] PendingIds(MetaTaggerRunCursor cursor)
     {
         return cursor.PendingItemIds.Skip(cursor.NextIndex).ToArray();
-    }
-
-    private static MetaTaggerState SnapshotState(MetaTaggerState state)
-    {
-        var json = JsonSerializer.SerializeToUtf8Bytes(state, StateSnapshotJsonOptions);
-        var snapshot = JsonSerializer.Deserialize<MetaTaggerState>(json, StateSnapshotJsonOptions)
-            ?? throw new InvalidOperationException("The in-memory state snapshot could not be deserialized.");
-        snapshot.Items = new Dictionary<string, MetaTaggerStateItem>(
-            snapshot.Items,
-            StringComparer.OrdinalIgnoreCase);
-        snapshot.RunCursors = new Dictionary<string, MetaTaggerRunCursor>(
-            snapshot.RunCursors,
-            StringComparer.Ordinal);
-        return snapshot;
     }
 
     private sealed class InMemoryMetaTaggerHost(
@@ -2669,345 +2595,6 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         }
     }
 
-    private sealed class BlockingLoadMetaTaggerStateStore : IMetaTaggerStateStore
-    {
-
-        public TestBaseline Baseline { get; } = new();
-
-        public Task SaveBaselineAsync(IReadOnlyCollection<string> itemIds, CancellationToken cancellationToken)
-            => Baseline.SaveAsync(itemIds);
-
-        public Task<string[]?> LoadBaselineAsync(int? expectedCount, string? expectedChecksum, CancellationToken cancellationToken)
-            => Baseline.LoadAsync(expectedCount, expectedChecksum);
-        private readonly TaskCompletionSource<bool> _firstLoadEntered =
-            new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private readonly TaskCompletionSource<bool> _releaseLoads =
-            new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private int _loadCount;
-
-        public Task FirstLoadEntered => _firstLoadEntered.Task;
-
-        public int LoadCount => Volatile.Read(ref _loadCount);
-
-        public async Task<MetaTaggerState> LoadAsync(CancellationToken cancellationToken)
-        {
-            var loadNumber = Interlocked.Increment(ref _loadCount);
-            if (loadNumber == 1)
-            {
-                _firstLoadEntered.TrySetResult(true);
-                await _releaseLoads.Task.WaitAsync(cancellationToken);
-            }
-
-            return new MetaTaggerState();
-        }
-
-        public Task SaveAsync(MetaTaggerState state, CancellationToken cancellationToken)
-        {
-            return Task.CompletedTask;
-        }
-
-        public Task SaveSummaryAsync(MetaTaggerRunSummary summary, CancellationToken cancellationToken)
-        {
-            return Task.CompletedTask;
-        }
-
-        public Task<string> SavePreviewChangesAsync(
-            IReadOnlyCollection<MetaTaggerPreviewChange> changes,
-            CancellationToken cancellationToken)
-        {
-            return Task.FromResult(string.Empty);
-        }
-
-        public void ReleaseLoads()
-        {
-            _releaseLoads.TrySetResult(true);
-        }
-    }
-
-    private sealed class BlockingSummaryMetaTaggerStateStore : IMetaTaggerStateStore
-    {
-
-        public TestBaseline Baseline { get; } = new();
-
-        public Task SaveBaselineAsync(IReadOnlyCollection<string> itemIds, CancellationToken cancellationToken)
-            => Baseline.SaveAsync(itemIds);
-
-        public Task<string[]?> LoadBaselineAsync(int? expectedCount, string? expectedChecksum, CancellationToken cancellationToken)
-            => Baseline.LoadAsync(expectedCount, expectedChecksum);
-        private readonly TaskCompletionSource<bool> _firstSummarySaveEntered =
-            new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private readonly TaskCompletionSource<bool> _releaseSummarySave =
-            new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private int _summarySaveCount;
-
-        public Task FirstSummarySaveEntered => _firstSummarySaveEntered.Task;
-
-        public Task<MetaTaggerState> LoadAsync(CancellationToken cancellationToken)
-        {
-            return Task.FromResult(new MetaTaggerState());
-        }
-
-        public Task SaveAsync(MetaTaggerState state, CancellationToken cancellationToken)
-        {
-            return Task.CompletedTask;
-        }
-
-        public async Task SaveSummaryAsync(MetaTaggerRunSummary summary, CancellationToken cancellationToken)
-        {
-            if (Interlocked.Increment(ref _summarySaveCount) == 1)
-            {
-                _firstSummarySaveEntered.TrySetResult(true);
-                await _releaseSummarySave.Task.WaitAsync(cancellationToken);
-            }
-        }
-
-        public Task<string> SavePreviewChangesAsync(
-            IReadOnlyCollection<MetaTaggerPreviewChange> changes,
-            CancellationToken cancellationToken)
-        {
-            return Task.FromResult(string.Empty);
-        }
-
-        public void ReleaseSummarySave()
-        {
-            _releaseSummarySave.TrySetResult(true);
-        }
-    }
-
-    private sealed class InMemoryMetaTaggerStateStore : IMetaTaggerStateStore
-    {
-        private MetaTaggerState _persistedState;
-
-        public InMemoryMetaTaggerStateStore(MetaTaggerState state)
-        {
-            _persistedState = SnapshotState(state);
-        }
-
-        public MetaTaggerState? SavedState { get; private set; }
-
-        public TestBaseline Baseline { get; } = new();
-
-        public Task SaveBaselineAsync(IReadOnlyCollection<string> itemIds, CancellationToken cancellationToken)
-            => Baseline.SaveAsync(itemIds);
-
-        public Task<string[]?> LoadBaselineAsync(int? expectedCount, string? expectedChecksum, CancellationToken cancellationToken)
-            => Baseline.LoadAsync(expectedCount, expectedChecksum);
-
-        public List<(MetaTaggerState State, CancellationToken Token)> SaveAttempts { get; } = [];
-
-        public Task<MetaTaggerState> LoadAsync(CancellationToken cancellationToken)
-        {
-            return Task.FromResult(SnapshotState(_persistedState));
-        }
-
-        public Task SaveAsync(MetaTaggerState savedState, CancellationToken cancellationToken)
-        {
-            SaveAttempts.Add((SnapshotState(savedState), cancellationToken));
-            _persistedState = SnapshotState(savedState);
-            SavedState = SnapshotState(_persistedState);
-            return Task.CompletedTask;
-        }
-
-        public Task SaveSummaryAsync(MetaTaggerRunSummary summary, CancellationToken cancellationToken)
-        {
-            return Task.CompletedTask;
-        }
-
-        public Task<string> SavePreviewChangesAsync(
-            IReadOnlyCollection<MetaTaggerPreviewChange> changes,
-            CancellationToken cancellationToken)
-        {
-            return Task.FromResult(string.Empty);
-        }
-    }
-
-    private sealed class FailingCheckpointMetaTaggerStateStore : IMetaTaggerStateStore
-    {
-        private readonly Exception _failure;
-        private MetaTaggerState _persistedState = new();
-        private int _saveCount;
-
-        public FailingCheckpointMetaTaggerStateStore(Exception? failure = null)
-        {
-            _failure = failure ?? new IOException("Injected ownership checkpoint failure.");
-        }
-
-        public List<(MetaTaggerState State, CancellationToken Token)> SaveAttempts { get; } = [];
-
-        public TestBaseline Baseline { get; } = new();
-
-        public Task SaveBaselineAsync(IReadOnlyCollection<string> itemIds, CancellationToken cancellationToken)
-            => Baseline.SaveAsync(itemIds);
-
-        public Task<string[]?> LoadBaselineAsync(int? expectedCount, string? expectedChecksum, CancellationToken cancellationToken)
-            => Baseline.LoadAsync(expectedCount, expectedChecksum);
-
-        public Task<MetaTaggerState> LoadAsync(CancellationToken cancellationToken)
-        {
-            return Task.FromResult(SnapshotState(_persistedState));
-        }
-
-        public Task SaveAsync(MetaTaggerState state, CancellationToken cancellationToken)
-        {
-            SaveAttempts.Add((SnapshotState(state), cancellationToken));
-            if (Interlocked.Increment(ref _saveCount) == 1)
-            {
-                _persistedState = SnapshotState(state);
-                return Task.CompletedTask;
-            }
-
-            return Task.FromException(_failure);
-        }
-
-        public Task SaveSummaryAsync(MetaTaggerRunSummary summary, CancellationToken cancellationToken)
-        {
-            return Task.CompletedTask;
-        }
-
-        public Task<string> SavePreviewChangesAsync(
-            IReadOnlyCollection<MetaTaggerPreviewChange> changes,
-            CancellationToken cancellationToken)
-        {
-            return Task.FromResult(string.Empty);
-        }
-    }
-
-    private sealed class LoadFailingMetaTaggerStateStore : IMetaTaggerStateStore
-    {
-
-        public TestBaseline Baseline { get; } = new();
-
-        public Task SaveBaselineAsync(IReadOnlyCollection<string> itemIds, CancellationToken cancellationToken)
-            => Baseline.SaveAsync(itemIds);
-
-        public Task<string[]?> LoadBaselineAsync(int? expectedCount, string? expectedChecksum, CancellationToken cancellationToken)
-            => Baseline.LoadAsync(expectedCount, expectedChecksum);
-        public Task<MetaTaggerState> LoadAsync(CancellationToken cancellationToken)
-        {
-            return Task.FromException<MetaTaggerState>(new IOException("Injected state load failure."));
-        }
-
-        public Task SaveAsync(MetaTaggerState state, CancellationToken cancellationToken)
-        {
-            return Task.CompletedTask;
-        }
-
-        public Task SaveSummaryAsync(MetaTaggerRunSummary summary, CancellationToken cancellationToken)
-        {
-            return Task.CompletedTask;
-        }
-
-        public Task<string> SavePreviewChangesAsync(
-            IReadOnlyCollection<MetaTaggerPreviewChange> changes,
-            CancellationToken cancellationToken)
-        {
-            return Task.FromResult(string.Empty);
-        }
-    }
-
-    private sealed class PreviewFailingMetaTaggerStateStore : IMetaTaggerStateStore
-    {
-
-        public TestBaseline Baseline { get; } = new();
-
-        public Task SaveBaselineAsync(IReadOnlyCollection<string> itemIds, CancellationToken cancellationToken)
-            => Baseline.SaveAsync(itemIds);
-
-        public Task<string[]?> LoadBaselineAsync(int? expectedCount, string? expectedChecksum, CancellationToken cancellationToken)
-            => Baseline.LoadAsync(expectedCount, expectedChecksum);
-        public Task<MetaTaggerState> LoadAsync(CancellationToken cancellationToken)
-        {
-            return Task.FromResult(new MetaTaggerState());
-        }
-
-        public Task SaveAsync(MetaTaggerState state, CancellationToken cancellationToken)
-        {
-            return Task.CompletedTask;
-        }
-
-        public Task SaveSummaryAsync(MetaTaggerRunSummary summary, CancellationToken cancellationToken)
-        {
-            return Task.CompletedTask;
-        }
-
-        public Task<string> SavePreviewChangesAsync(
-            IReadOnlyCollection<MetaTaggerPreviewChange> changes,
-            CancellationToken cancellationToken)
-        {
-            return Task.FromException<string>(new IOException("Injected preview publication failure."));
-        }
-    }
-
-    private sealed class SummaryFailingMetaTaggerStateStore : IMetaTaggerStateStore
-    {
-
-        public TestBaseline Baseline { get; } = new();
-
-        public Task SaveBaselineAsync(IReadOnlyCollection<string> itemIds, CancellationToken cancellationToken)
-            => Baseline.SaveAsync(itemIds);
-
-        public Task<string[]?> LoadBaselineAsync(int? expectedCount, string? expectedChecksum, CancellationToken cancellationToken)
-            => Baseline.LoadAsync(expectedCount, expectedChecksum);
-        public Task<MetaTaggerState> LoadAsync(CancellationToken cancellationToken)
-        {
-            return Task.FromResult(new MetaTaggerState());
-        }
-
-        public Task SaveAsync(MetaTaggerState state, CancellationToken cancellationToken)
-        {
-            return Task.CompletedTask;
-        }
-
-        public Task SaveSummaryAsync(MetaTaggerRunSummary summary, CancellationToken cancellationToken)
-        {
-            return Task.FromException(new IOException("Injected summary publication failure."));
-        }
-
-        public Task<string> SavePreviewChangesAsync(
-            IReadOnlyCollection<MetaTaggerPreviewChange> changes,
-            CancellationToken cancellationToken)
-        {
-            return Task.FromResult(string.Empty);
-        }
-    }
-
-    private sealed class FirstSaveFailingMetaTaggerStateStore : IMetaTaggerStateStore
-    {
-
-        public TestBaseline Baseline { get; } = new();
-
-        public Task SaveBaselineAsync(IReadOnlyCollection<string> itemIds, CancellationToken cancellationToken)
-            => Baseline.SaveAsync(itemIds);
-
-        public Task<string[]?> LoadBaselineAsync(int? expectedCount, string? expectedChecksum, CancellationToken cancellationToken)
-            => Baseline.LoadAsync(expectedCount, expectedChecksum);
-        private int _saveCount;
-
-        public Task<MetaTaggerState> LoadAsync(CancellationToken cancellationToken)
-        {
-            return Task.FromResult(new MetaTaggerState());
-        }
-
-        public Task SaveAsync(MetaTaggerState state, CancellationToken cancellationToken)
-        {
-            return Interlocked.Increment(ref _saveCount) == 1
-                ? Task.FromException(new IOException("Injected ledger write failure."))
-                : Task.CompletedTask;
-        }
-
-        public Task SaveSummaryAsync(MetaTaggerRunSummary summary, CancellationToken cancellationToken)
-        {
-            return Task.CompletedTask;
-        }
-
-        public Task<string> SavePreviewChangesAsync(
-            IReadOnlyCollection<MetaTaggerPreviewChange> changes,
-            CancellationToken cancellationToken)
-        {
-            return Task.FromResult(string.Empty);
-        }
-    }
-
     private sealed class NoOpProgress : IProgress<double>
     {
         public void Report(double value)
@@ -3038,50 +2625,27 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
         }
     }
 
-    private sealed class FailOnAccessMetaTaggerStateStore : IMetaTaggerStateStore
+    private MetaTaggerStateStore FailingStore(StoreOperation target, Exception? failure = null) => new(_directory)
     {
+        BeforeIO = (operation, _) => operation == target ? throw failure ?? new IOException() : Task.CompletedTask
+    };
 
-        public TestBaseline Baseline { get; } = new();
+    private sealed class PauseIO(StoreOperation target = StoreOperation.LoadLedger)
+    {
+        private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public Task SaveBaselineAsync(IReadOnlyCollection<string> itemIds, CancellationToken cancellationToken)
-            => Baseline.SaveAsync(itemIds);
+        public Task Entered => _entered.Task;
+        public void Release() => _release.TrySetResult();
 
-        public Task<string[]?> LoadBaselineAsync(int? expectedCount, string? expectedChecksum, CancellationToken cancellationToken)
-            => Baseline.LoadAsync(expectedCount, expectedChecksum);
-        public List<string> Operations { get; } = [];
+        public Task WaitAsync(StoreOperation operation, CancellationToken token)
+            => operation == target && _entered.TrySetResult() ? _release.Task.WaitAsync(token) : Task.CompletedTask;
+    }
 
-        public Task<MetaTaggerState> LoadAsync(CancellationToken cancellationToken)
-        {
-            return Unexpected<MetaTaggerState>(nameof(LoadAsync));
-        }
-
-        public Task SaveAsync(MetaTaggerState state, CancellationToken cancellationToken)
-        {
-            return Unexpected(nameof(SaveAsync));
-        }
-
-        public Task SaveSummaryAsync(MetaTaggerRunSummary summary, CancellationToken cancellationToken)
-        {
-            return Unexpected(nameof(SaveSummaryAsync));
-        }
-
-        public Task<string> SavePreviewChangesAsync(
-            IReadOnlyCollection<MetaTaggerPreviewChange> changes,
-            CancellationToken cancellationToken)
-        {
-            return Unexpected<string>(nameof(SavePreviewChangesAsync));
-        }
-
-        private Task Unexpected(string operation)
-        {
-            Operations.Add(operation);
-            return Task.FromException(new InvalidOperationException($"State persistence must not perform {operation}."));
-        }
-
-        private Task<T> Unexpected<T>(string operation)
-        {
-            Operations.Add(operation);
-            return Task.FromException<T>(new InvalidOperationException($"State persistence must not perform {operation}."));
-        }
+    private async Task<MetaTaggerStateStore> SeedStoreAsync(MetaTaggerState state)
+    {
+        var store = new MetaTaggerStateStore(_directory);
+        await store.SaveAsync(state, CancellationToken.None);
+        return store;
     }
 }

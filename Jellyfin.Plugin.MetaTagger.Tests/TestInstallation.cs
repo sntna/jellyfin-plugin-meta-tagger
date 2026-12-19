@@ -36,22 +36,3 @@ internal static class TestInstallation
         return generation;
     }
 }
-
-internal sealed class TestBaseline
-{
-    internal string[] ItemIds { get; set; } = [];
-
-    internal Task SaveAsync(IReadOnlyCollection<string> itemIds)
-    {
-        ItemIds = itemIds.ToArray();
-        return Task.CompletedTask;
-    }
-
-    internal Task<string[]?> LoadAsync(int? expectedCount, string? expectedChecksum)
-    {
-        return Task.FromResult(expectedCount == ItemIds.Length
-            && string.Equals(MetaTaggerStateStore.ComputeBaselineChecksum(ItemIds), expectedChecksum, StringComparison.Ordinal)
-                ? ItemIds
-                : null);
-    }
-}

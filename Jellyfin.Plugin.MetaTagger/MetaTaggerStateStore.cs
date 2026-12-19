@@ -15,34 +15,28 @@ internal sealed class MetaTaggerStateFilePromoter : IMetaTaggerStateFilePromoter
     }
 }
 
-internal interface IGenerationBaselineStore
+public interface IGenerationBaselineStore
 {
-    Task SaveBaselineAsync(IReadOnlyCollection<string> itemIds, CancellationToken cancellationToken)
-        => Task.CompletedTask;
+    Task SaveBaselineAsync(IReadOnlyCollection<string> itemIds, CancellationToken cancellationToken);
 
-    // A store without baseline persistence can account for an empty baseline and nothing
-    // else. Null withholds generation rather than standing in for item IDs it does not hold.
-    Task<string[]?> LoadBaselineAsync(int? expectedCount, string? expectedChecksum, CancellationToken cancellationToken)
-        => Task.FromResult(expectedCount == 0
-            && string.Equals(MetaTaggerStateStore.ComputeBaselineChecksum([]), expectedChecksum, StringComparison.Ordinal)
-                ? []
-                : (string[]?)null);
+    Task<string[]?> LoadBaselineAsync(int? expectedCount, string? expectedChecksum, CancellationToken cancellationToken);
 }
 
-internal interface IMetaTaggerStateStore : IGenerationBaselineStore
+public interface IMetaTaggerStateStore : IGenerationBaselineStore
 {
-    Task<MetaTaggerState> LoadAsync(CancellationToken cancellationToken);
+    internal Task<LedgerLookup> LoadForInspectionAsync(CancellationToken cancellationToken);
 
-    async Task<LedgerLookup> LoadForInspectionAsync(CancellationToken cancellationToken)
-        => new((await LoadAsync(cancellationToken).ConfigureAwait(false)).Items);
+    internal Task<MetaTaggerStateStore.LedgerCycle> BeginCycleAsync(bool probeWrite, CancellationToken cancellationToken);
 
-    Task SaveAsync(MetaTaggerState state, CancellationToken cancellationToken);
+    Task SaveRunAsync(MetaTaggerRunRecord record, CancellationToken cancellationToken);
 
-    Task SaveCheckpointAsync(
-        MetaTaggerState state, IReadOnlyList<MetaTaggerStateItem> records, string? profileKey,
-        CancellationToken cancellationToken) => SaveAsync(state, cancellationToken);
+    Task<IReadOnlyList<MetaTaggerRunRecord>> LoadRunsAsync(CancellationToken cancellationToken);
 
-    Task SaveRunAsync(MetaTaggerRunRecord record, CancellationToken cancellationToken) => Task.CompletedTask;
+    Task<MetaTaggerRunRecord?> LoadRunAsync(Guid runId, CancellationToken cancellationToken);
+
+    Task<MetaTaggerRunSummary?> LoadSummaryAsync(CancellationToken cancellationToken);
+
+    Task<IReadOnlyCollection<MetaTaggerPreviewChange>> LoadPreviewChangesAsync(CancellationToken cancellationToken);
 
     Task SaveSummaryAsync(MetaTaggerRunSummary summary, CancellationToken cancellationToken);
 
@@ -51,6 +45,8 @@ internal interface IMetaTaggerStateStore : IGenerationBaselineStore
         CancellationToken cancellationToken);
 }
 
+internal enum StoreOperation { LoadLedger, LoadBaseline, Snapshot, Append, Preview, Summary }
+
 public sealed partial class MetaTaggerStateStore : IMetaTaggerStateStore, IDisposable
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -58,6 +54,11 @@ public sealed partial class MetaTaggerStateStore : IMetaTaggerStateStore, IDispo
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         WriteIndented = true
     };
+
+    internal Func<StoreOperation, CancellationToken, Task>? BeforeIO { get; set; }
+
+    private Task BeforeAsync(StoreOperation operation, CancellationToken token)
+        => BeforeIO?.Invoke(operation, token) ?? Task.CompletedTask;
 
     private readonly string _directory;
     private readonly IMetaTaggerStateFilePromoter _filePromoter;
@@ -82,6 +83,7 @@ public sealed partial class MetaTaggerStateStore : IMetaTaggerStateStore, IDispo
     public async Task SaveSummaryAsync(MetaTaggerRunSummary summary, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(summary);
+        await BeforeAsync(StoreOperation.Summary, cancellationToken).ConfigureAwait(false);
 
         var path = Path.Combine(_directory, "last-run-summary.json");
         await AtomicWriteAsync(path, summary, createBackup: false, cancellationToken).ConfigureAwait(false);
@@ -109,6 +111,7 @@ public sealed partial class MetaTaggerStateStore : IMetaTaggerStateStore, IDispo
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(changes);
+        await BeforeAsync(StoreOperation.Preview, cancellationToken).ConfigureAwait(false);
 
         var path = Path.Combine(_directory, "last-preview-changes.json");
         await AtomicWriteAsync(path, changes, createBackup: false, cancellationToken).ConfigureAwait(false);

@@ -19,10 +19,7 @@ public sealed partial class MetaTaggerRunner
 
     private sealed record LibraryItemContext(
         PluginConfiguration Configuration,
-        MetaTaggerState State,
-        MetaTaggerRunCursor Cursor,
-        string ProfileKey,
-        List<MetaTaggerStateItem> PendingRecords,
+        MetaTaggerStateStore.LedgerCycle Cycle,
         RunPlan Plan,
         GenerationPolicy.Snapshot? Eligibility,
         MetaTaggerRunBudget Budget,
@@ -49,7 +46,6 @@ public sealed partial class MetaTaggerRunner
     private sealed class ItemExecution(
         IMetaTaggerHost host,
         MetadataTagProcessor processor,
-        IMetaTaggerStateStore stateStore,
         IMetaTaggerClock clock,
         ILogger<MetaTaggerRunner> logger,
         ItemEvaluation evaluation)
@@ -58,7 +54,8 @@ public sealed partial class MetaTaggerRunner
             ItemPlan initial, MetaTaggerRunSummary summary, CancellationToken cancellationToken)
         {
             var budget = new MetaTaggerRunBudget(initial.Configuration!, summary.LastRunUtc!.Value);
-            await stateStore.SaveAsync(initial.State!, cancellationToken).ConfigureAwait(false);
+            var cycle = initial.Cycle!;
+            await cycle.StartItemAsync(initial.Inspection.ItemId.ToString("N"), cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             if (budget.ShouldStopBeforeItem(new MetaTaggerRunSummary(), clock.UtcNow, out var reason))
             {
@@ -67,7 +64,7 @@ public sealed partial class MetaTaggerRunner
             }
 
             var plan = await evaluation.PlanAsync(initial.Inspection.ItemId, null, forApply: true, cancellationToken,
-                summary.LastRunUtc).ConfigureAwait(false);
+                summary.LastRunUtc, cycle).ConfigureAwait(false);
             if (plan.Result is null) { return new(plan.Inspection, null, null); }
             var configuration = plan.Configuration!;
             if (!plan.Eligibility!.RequireBaseline(summary))
@@ -96,10 +93,10 @@ public sealed partial class MetaTaggerRunner
             var library = work as ItemWork.LibraryItem;
             var retainDetail = library?.RetainDetail ?? true;
             var configuration = single?.Plan.Configuration ?? library!.Context.Configuration;
-            var state = single?.Plan.State ?? library!.Context.State;
+            var cycle = single?.Plan.Cycle ?? library!.Context.Cycle;
+            var state = cycle.Records;
             var summary = single?.Summary ?? library!.Context.Summary;
             var budget = single?.Budget ?? library!.Context.Budget;
-            var cursor = library?.Context.Cursor;
             var options = library?.Context.Plan.Options ?? single!.Plan.Run!.Options;
             var item = single?.Plan.Item ?? library!.Item;
             var originalTags = single?.Plan.ExpectedTags ?? [.. item.Tags ?? []];
@@ -132,9 +129,9 @@ public sealed partial class MetaTaggerRunner
 
             void CompleteCursor()
             {
-                if (cursor is not null && !cursorAdvanced)
+                if (library is not null && !cursorAdvanced)
                 {
-                    AdvanceCursor(cursor, item.Id.ToString("N"));
+                    cycle.Skip(item.Id.ToString("N"));
                     cursorAdvanced = true;
                 }
             }
@@ -142,7 +139,7 @@ public sealed partial class MetaTaggerRunner
             ItemOutcome Complete(string outcome, string? reason = null, MetaTaggerPreviewChange? change = null)
             {
                 CompleteCursor();
-                summary.ItemsRemaining = cursor is null ? 0 : ItemsRemaining(cursor);
+                summary.ItemsRemaining = cycle.Remaining;
                 return new(ItemExecutionStatus.Completed, Describe(outcome, reason), change,
                     WriteDelay: writeOutcome == "Confirmed" ? budget.WriteDelay : null);
             }
@@ -176,7 +173,7 @@ public sealed partial class MetaTaggerRunner
                     }
                     if (library!.Context.Eligibility is { } snapshot)
                     {
-                        state.Items.TryGetValue(cursor!.PendingItemIds[cursor.NextIndex], out var entry);
+                        state.Items.TryGetValue(cycle.Current!, out var entry);
                         eligibility = snapshot.Decide(item, entry);
                         if (!options.PreviewOnly && eligibility != GenerationItemEligibility.Eligible)
                         {
@@ -234,7 +231,7 @@ public sealed partial class MetaTaggerRunner
                     && (budget.ShouldStopBeforeItem(new MetaTaggerRunSummary(), clock.UtcNow, out var reason)
                         || (result.ShouldWriteTags && !budget.CanWrite(summary, out reason))))
                 {
-                    MetaTaggerRunBudget.MarkBudgetLimitReached(summary, reason, cursor is null ? 1 : ItemsRemaining(cursor));
+                    MetaTaggerRunBudget.MarkBudgetLimitReached(summary, reason, single is not null ? 1 : cycle.Remaining);
                     return new(ItemExecutionStatus.Deferred, Describe("Not applied", "Item update or time limit reached."));
                 }
 
@@ -248,38 +245,17 @@ public sealed partial class MetaTaggerRunner
                     checkpointPending = true;
                     var entry = result.LedgerEntry
                         ?? throw new InvalidOperationException("A successful item write must have a corresponding ledger entry.");
-                    state.Items[input.ItemId] = entry;
-                    CompleteCursor();
-                    // Once Jellyfin confirms a write, ownership and cursor must commit together,
-                    // even if cancellation was requested during the host update.
-                    if (library is { Context: var context })
-                    {
-                        context.PendingRecords.Add(entry);
-                        await stateStore.SaveCheckpointAsync(state, context.PendingRecords, context.ProfileKey, CancellationToken.None)
-                            .ConfigureAwait(false);
-                        context.PendingRecords.Clear();
-                    }
-                    else
-                    {
-                        await stateStore.SaveCheckpointAsync(state, [entry], null, CancellationToken.None).ConfigureAwait(false);
-                    }
+                    await cycle.CommitAsync(entry, written: true, cancellationToken).ConfigureAwait(false);
+                    cursorAdvanced = true;
                     checkpointPending = false;
                     ownershipOutcome = "Confirmed";
                 }
                 else if (result.LedgerEntry is not null && eligibility is null or GenerationItemEligibility.Eligible)
                 {
-                    state.Items[input.ItemId] = result.LedgerEntry;
-                    if (single is not null)
-                    {
-                        ownershipOutcome = "Unconfirmed";
-                        await stateStore.SaveCheckpointAsync(state, [result.LedgerEntry], null, cancellationToken)
-                            .ConfigureAwait(false);
-                        ownershipOutcome = "Confirmed";
-                    }
-                    else if (!options.PreviewOnly && options.RunMode != MetadataTagRunMode.RebuildTrackingLedger)
-                    {
-                        library!.Context.PendingRecords.Add(result.LedgerEntry);
-                    }
+                    if (single is not null) { ownershipOutcome = "Unconfirmed"; }
+                    await cycle.CommitAsync(result.LedgerEntry, written: false, cancellationToken).ConfigureAwait(false);
+                    cursorAdvanced = true;
+                    if (single is not null) { ownershipOutcome = "Confirmed"; }
                 }
 
                 if (library is not null && merge.PreviewRemovedTags.Count > 0)

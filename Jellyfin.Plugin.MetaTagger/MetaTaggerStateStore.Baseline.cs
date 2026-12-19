@@ -44,6 +44,7 @@ public sealed partial class MetaTaggerStateStore
 
     public async Task<string[]?> LoadBaselineAsync(int? expectedCount, string? expectedChecksum, CancellationToken cancellationToken)
     {
+        await BeforeAsync(StoreOperation.LoadBaseline, cancellationToken).ConfigureAwait(false);
         if (expectedCount is null || string.IsNullOrEmpty(expectedChecksum))
         {
             return null;
