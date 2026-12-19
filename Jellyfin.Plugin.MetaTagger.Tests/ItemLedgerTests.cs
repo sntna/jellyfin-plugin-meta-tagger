@@ -10,6 +10,40 @@ public sealed class ItemLedgerAllocationCollection;
 public sealed partial class MetaTaggerRunnerTests
 {
     [Fact]
+    public async Task ItemApply_UnreadableLedgerReturnsPreviewWithoutGrantingOrReplacingRecords()
+    {
+        var item = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] };
+        var host = new InMemoryMetaTaggerHost(new PluginConfiguration(), [item]);
+        Directory.CreateDirectory(_directory);
+        var path = Path.Combine(_directory, "meta-tagger-state.json");
+        await File.WriteAllTextAsync(path, "{ interrupted");
+
+        var summary = await CreateRunner(host).ApplyItemAsync(item.Id, CancellationToken.None);
+
+        Assert.Equal("Preview fallback", summary.Outcome);
+        Assert.True(summary.PreviewOnly);
+        Assert.Equal(1, summary.EstimatedWrites);
+        Assert.Empty(host.UpdateAttempts);
+        Assert.Empty(host.CurrentConfiguration.Installation!.Generation!.AuthorizedItemIds!);
+        Assert.Equal("{ interrupted", await File.ReadAllTextAsync(path));
+    }
+
+    [Fact]
+    public async Task ItemApply_AppendsToExistingLedgerWithoutReplacingSnapshot()
+    {
+        var item = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] };
+        var store = new MetaTaggerStateStore(_directory);
+        await store.SaveAsync(new(), CancellationToken.None);
+        var runner = CreateRunner(new InMemoryMetaTaggerHost(new PluginConfiguration(), [item]), store);
+
+        await runner.ApplyItemAsync(item.Id, CancellationToken.None);
+
+        Assert.False(File.Exists(Path.Combine(_directory, "meta-tagger-state.json.bak")));
+        var saved = await new MetaTaggerStateStore(_directory).LoadAsync(CancellationToken.None);
+        Assert.Equal(["meta:genre:drama"], saved.Items[item.Id.ToString("N")].LastAppliedTags);
+    }
+
+    [Fact]
     public async Task ItemLedger_SecondInspectionUsesTheParsedEntryWithoutReopeningTheFile()
     {
         var item = new Movie { Id = Guid.NewGuid() };
@@ -81,14 +115,14 @@ public sealed partial class MetaTaggerRunnerTests
         await RecordGeneratedTags(store, item, "meta:genre:drama");
         var runner = CreateRunner(new InMemoryMetaTaggerHost(new PluginConfiguration(), [item]), store);
         var writer = anotherStore ? new MetaTaggerStateStore(_directory) : store;
-        var state = await writer.LoadAsync(CancellationToken.None);
+        var cycle = await writer.BeginCycleAsync(false, CancellationToken.None);
+        await cycle.StartItemAsync(item.Id.ToString("N"), CancellationToken.None);
         var first = await runner.InspectItemAsync(item.Id, null, CancellationToken.None);
         Assert.Equal(["meta:genre:drama"], first.MissingRecordedTags);
 
         var key = item.Id.ToString("N");
         var entry = new MetaTaggerStateItem { ItemId = key, LastAppliedTags = ["meta:genre:action"] };
-        state.Items[key] = entry;
-        await writer.SaveCheckpointAsync(state, [entry], null, CancellationToken.None);
+        await cycle.CommitAsync(entry, true, CancellationToken.None);
         var afterCheckpoint = await runner.InspectItemAsync(item.Id, null, CancellationToken.None);
         Assert.Equal(["meta:genre:action"], afterCheckpoint.MissingRecordedTags);
 

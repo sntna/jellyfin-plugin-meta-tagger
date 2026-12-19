@@ -40,6 +40,7 @@ public sealed partial class MetaTaggerStateStore
 
     async Task<LedgerLookup> IMetaTaggerStateStore.LoadForInspectionAsync(CancellationToken cancellationToken)
     {
+        await BeforeAsync(StoreOperation.LoadLedger, cancellationToken).ConfigureAwait(false);
         await _stateFileGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -96,8 +97,11 @@ public sealed partial class MetaTaggerStateStore
         {
             var (state, committedLength, length) = await ReadLedgerAsync(path, cancellationToken).ConfigureAwait(false);
             var position = new LedgerPosition(length, committedLength, File.GetLastWriteTimeUtc(path));
-            if (_position != position) { _inspectionLedger = null; }
-            _position = position;
+            if (_position != position)
+            {
+                _inspectionLedger = null;
+                _position = position;
+            }
             _recoveredFromBackup = false;
             return state;
         }
@@ -131,43 +135,32 @@ public sealed partial class MetaTaggerStateStore
     {
         var path = LedgerPath;
         _inspectionLedger = null;
+        await BeforeAsync(StoreOperation.Snapshot, cancellationToken).ConfigureAwait(false);
         await AtomicWriteAsync(path, state, createBackup, cancellationToken).ConfigureAwait(false);
         var snapshot = new FileInfo(path);
         _position = new(snapshot.Length, snapshot.Length, snapshot.LastWriteTimeUtc);
         _recoveredFromBackup = false;
     }
 
-    Task IMetaTaggerStateStore.SaveCheckpointAsync(
-        MetaTaggerState state, IReadOnlyList<MetaTaggerStateItem> records, string? profileKey,
-        CancellationToken cancellationToken) => SaveCheckpointAsync(state, records, profileKey, cancellationToken);
-
-    internal async Task SaveCheckpointAsync(
-        MetaTaggerState state, IReadOnlyList<MetaTaggerStateItem> records, string? profileKey,
-        CancellationToken cancellationToken)
+    private async Task<LedgerPosition> AppendAsync(LedgerPosition position,
+        IReadOnlyList<MetaTaggerStateItem> records, CursorAdvance? cursor, CancellationToken cancellationToken)
     {
         await _stateFileGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             using var writer = AcquireWriteAccess();
             _inspectionLedger = null;
-            if (_recoveredFromBackup)
-            {
-                // The first checkpoint after backup recovery repairs the primary in one publication.
-                await SaveSnapshotAsync(state, createBackup: false, cancellationToken).ConfigureAwait(false);
-                return;
-            }
-
             var path = LedgerPath;
+            await BeforeAsync(StoreOperation.Append, cancellationToken).ConfigureAwait(false);
             long committedLength;
             using (var stream = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.Read))
             {
-                if (_position is not { } position || stream.Length != position.Length
+                if (!ReferenceEquals(_position, position) || stream.Length != position.Length
                     || File.GetLastWriteTimeUtc(path) != position.LastWriteUtc)
                 {
                     throw new IOException("The tracking ledger changed before its checkpoint could be saved.");
                 }
 
-                var cursor = profileKey is null ? null : new CursorAdvance(profileKey, state.RunCursors[profileKey].NextIndex);
                 var payload = JsonSerializer.SerializeToUtf8Bytes(
                     new Checkpoint(position.CommittedLength, records, cursor), CheckpointJsonOptions);
                 var frame = new byte[1 + DigestLength * 2 + 1 + payload.Length + 1];
@@ -190,7 +183,7 @@ public sealed partial class MetaTaggerStateStore
             }
 
             // Windows can defer the timestamp update until the write handle closes.
-            _position = new(committedLength, committedLength, File.GetLastWriteTimeUtc(path));
+            return _position = new(committedLength, committedLength, File.GetLastWriteTimeUtc(path));
         }
         finally
         {

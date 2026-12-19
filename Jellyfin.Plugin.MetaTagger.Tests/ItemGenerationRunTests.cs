@@ -12,23 +12,24 @@ public sealed partial class MetaTaggerRunnerTests
     {
         var item = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] };
         var host = new InMemoryMetaTaggerHost(new PluginConfiguration { MaxRunMinutes = 1 }, [item]);
-        var store = new BlockingLoadMetaTaggerStateStore();
+        var pause = new PauseIO();
+        var store = new MetaTaggerStateStore(_directory) { BeforeIO = pause.WaitAsync };
         var clock = new ItemApprovalClock();
         var runner = CreateRunner(host, store, clock);
         var occupyingRun = runner.PreviewItemAsync(item.Id, CancellationToken.None);
-        await store.FirstLoadEntered.WaitAsync(AsyncTestTimeout);
+        await pause.Entered.WaitAsync(AsyncTestTimeout);
         try
         {
             var queued = runner.StartItemApply(item.Id);
             Assert.Equal("Queued", queued.State);
             clock.UtcNow += TimeSpan.FromMinutes(2);
-            store.ReleaseLoads();
+            pause.Release();
             var completed = await WaitForRun(runner, queued.RunId);
             Assert.Equal(1, completed.Summary!.WritesApplied);
             Assert.Equal("Completed", completed.State);
             Assert.Contains("meta:genre:drama", item.Tags);
         }
-        finally { store.ReleaseLoads(); await occupyingRun.WaitAsync(AsyncTestTimeout); }
+        finally { pause.Release(); await occupyingRun.WaitAsync(AsyncTestTimeout); }
     }
 
     [Fact]
@@ -36,10 +37,11 @@ public sealed partial class MetaTaggerRunnerTests
     {
         var item = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] };
         var host = new InMemoryMetaTaggerHost(new PluginConfiguration(), [item]);
-        var store = new BlockingLoadMetaTaggerStateStore();
+        var pause = new PauseIO();
+        var store = new MetaTaggerStateStore(_directory) { BeforeIO = pause.WaitAsync };
         var runner = CreateRunner(host, store);
         var occupyingRun = runner.PreviewItemAsync(item.Id, CancellationToken.None);
-        await store.FirstLoadEntered.WaitAsync(AsyncTestTimeout);
+        await pause.Entered.WaitAsync(AsyncTestTimeout);
         try
         {
             var queued = runner.StartItemApply(item.Id);
@@ -51,7 +53,7 @@ public sealed partial class MetaTaggerRunnerTests
             Assert.Empty(host.UpdateAttempts);
             Assert.False(runner.CancelRun(queued.RunId));
         }
-        finally { store.ReleaseLoads(); await occupyingRun.WaitAsync(AsyncTestTimeout); }
+        finally { pause.Release(); await occupyingRun.WaitAsync(AsyncTestTimeout); }
     }
 
     [Fact]

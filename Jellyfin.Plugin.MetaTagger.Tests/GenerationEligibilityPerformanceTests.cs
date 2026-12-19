@@ -35,15 +35,14 @@ public sealed class GenerationEligibilityPerformanceTests(ITestOutputHelper outp
         var before = GC.GetTotalAllocatedBytes(precise: true);
         var snapshot = await GenerationPolicy.LoadAsync(store, installation, CancellationToken.None);
         // The process counter covers asynchronous snapshot loading and all 1,000 decisions.
-        // Also isolate the synchronous loop from allocations on xUnit's reporting thread.
         _ = snapshot.Decide(items[0], null); // Warm up the runtime comparers.
-        var decisions = GC.GetAllocatedBytesForCurrentThread();
+        var decisions = GC.GetTotalAllocatedBytes(precise: true);
         var eligible = 0;
         foreach (var item in items)
         {
             if (snapshot.Decide(item, null) == GenerationItemEligibility.Eligible) { eligible++; }
         }
-        var loopBytes = GC.GetAllocatedBytesForCurrentThread() - decisions;
+        var loopBytes = GC.GetTotalAllocatedBytes(precise: true) - decisions;
         var after = GC.GetTotalAllocatedBytes(precise: true);
         var single = GC.GetTotalAllocatedBytes(precise: true);
         var decision = snapshot.Decide(items[0], null);

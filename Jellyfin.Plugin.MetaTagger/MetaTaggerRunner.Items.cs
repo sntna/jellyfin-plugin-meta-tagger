@@ -68,26 +68,7 @@ public sealed partial class MetaTaggerRunner
             }
             var plan = await _itemEvaluation.PlanAsync(itemId, configuration, forApply: false, cancellationToken).ConfigureAwait(false);
             var inspection = plan.Inspection;
-            summary.ItemsScanned = 1;
-            if (plan.Result is not null)
-            {
-                summary.ItemsProcessed = 1;
-                if (inspection.GenerationEligibility == nameof(GenerationItemEligibility.BackfillRequired)) { summary.ItemsPreviewedBaseline = 1; }
-                AddCounts(summary, plan.Result.Merge, plan.Run!.Rules.Format);
-                summary.ItemsChanged = inspection.Status == "Changes" ? 1 : 0;
-                summary.EstimatedWrites = plan.Result.Merge.HasChangesToApply ? 1 : 0;
-            }
-            else if (inspection.Status == "Protected")
-            {
-                if (inspection.Reason?.StartsWith("Jellyfin", StringComparison.Ordinal) == true) { summary.ItemsSkippedLocked = 1; }
-                else { summary.ItemsSkippedManual = 1; }
-            }
-            else
-            {
-                summary.Outcome = inspection.Status;
-                if (inspection.Status == "Failed") { summary.Failures++; }
-            }
-            record.AddItem(InspectionHistory(inspection, writeOutcome: plan.Result is null ? "NotAttempted" : "Proposal"));
+            RecordPreview(plan, summary, record);
             return inspection;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { summary.Outcome = "Cancelled"; throw; }
@@ -97,6 +78,31 @@ public sealed partial class MetaTaggerRunner
             if (record is not null) { await PublishHistoryAsync(record, finished: true).ConfigureAwait(false); }
             _runGate.Release();
         }
+    }
+
+    private static void RecordPreview(ItemPlan plan, MetaTaggerRunSummary summary, MetaTaggerRunRecord record)
+    {
+        var inspection = plan.Inspection;
+        summary.ItemsScanned = 1;
+        if (plan.Result is not null)
+        {
+            summary.ItemsProcessed = 1;
+            if (inspection.GenerationEligibility == nameof(GenerationItemEligibility.BackfillRequired)) { summary.ItemsPreviewedBaseline = 1; }
+            AddCounts(summary, plan.Result.Merge, plan.Run!.Rules.Format);
+            summary.ItemsChanged = inspection.Status == "Changes" ? 1 : 0;
+            summary.EstimatedWrites = plan.Result.Merge.HasChangesToApply ? 1 : 0;
+        }
+        else if (inspection.Status == "Protected")
+        {
+            if (inspection.Reason?.StartsWith("Jellyfin", StringComparison.Ordinal) == true) { summary.ItemsSkippedLocked = 1; }
+            else { summary.ItemsSkippedManual = 1; }
+        }
+        else
+        {
+            summary.Outcome = inspection.Status;
+            if (inspection.Status == "Failed") { summary.Failures++; }
+        }
+        record.AddItem(InspectionHistory(inspection, writeOutcome: plan.Result is null ? "NotAttempted" : "Proposal"));
     }
 
     public Task<MetaTaggerRunSummary> ApplyItemAsync(Guid itemId, CancellationToken cancellationToken)
@@ -127,6 +133,15 @@ public sealed partial class MetaTaggerRunner
             {
                 summary.ItemsScanned = 1;
                 throw new InvalidOperationException(plan.Inspection.Reason ?? "This item cannot be updated.");
+            }
+            if (plan.Run!.PreviewFallback)
+            {
+                _logger.LogError(plan.Cycle!.Error, "Meta Tagger could not prepare its tracking ledger. Falling back to Preview.");
+                summary.PreviewOnly = true;
+                summary.Outcome = "Preview fallback";
+                summary.ItemsRemaining = 0;
+                RecordPreview(plan, summary, record);
+                return summary;
             }
             var configuration = plan.Configuration!;
             if (!plan.Eligibility!.CanCaptureOrUseBaseline(summary)) { return summary; }
