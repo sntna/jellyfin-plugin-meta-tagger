@@ -4,7 +4,7 @@ namespace Jellyfin.Plugin.MetaTagger;
 
 internal static class KeywordTagSelector
 {
-    public static IReadOnlyCollection<string> Select(IEnumerable<string> existingTags, PluginConfiguration configuration)
+    public static IReadOnlyCollection<string> Select(IEnumerable<string> existingTags, PluginConfiguration configuration, TagFormat format)
     {
         ArgumentNullException.ThrowIfNull(existingTags);
         ArgumentNullException.ThrowIfNull(configuration);
@@ -14,8 +14,8 @@ internal static class KeywordTagSelector
         var selected = existingTags
             .Where(tag => !string.IsNullOrWhiteSpace(tag))
             .Select(tag => tag.Trim())
-            .Where(tag => !TagFormat.IsGenerated(tag, configuration))
-            .Where(tag => !TagFormat.IsManual(tag, configuration))
+            .Where(tag => !format.IsGenerated(tag))
+            .Where(tag => !format.IsManual(tag))
             .Where(tag => !HasExcludedPrefix(tag, excludedPrefixes))
             .Distinct(StringComparer.OrdinalIgnoreCase);
 

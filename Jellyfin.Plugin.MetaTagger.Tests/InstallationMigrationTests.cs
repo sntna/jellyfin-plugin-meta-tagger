@@ -49,7 +49,7 @@ public sealed partial class MetaTaggerRunnerTests
         var item = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] };
 
         var result = await CreateRunner(new PersistedConfigurationHost(plugin, [item]))
-            .RunAsync(new NoOpProgress(), CancellationToken.None);
+            .RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
 
         Assert.False(result.PreviewOnly);
         Assert.Empty(item.Tags);
@@ -94,7 +94,7 @@ public sealed partial class MetaTaggerRunnerTests
         var item = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] };
 
         var result = await CreateRunner(new PersistedConfigurationHost(plugin, [item]))
-            .RunAsync(new NoOpProgress(), CancellationToken.None, new MetaTaggerRunOptions { PreviewOnly = false });
+            .RunLibraryAsync(RunRequest.Apply, new NoOpProgress(), CancellationToken.None);
 
         Assert.True(result.PreviewOnly);
         Assert.Equal("Preview fallback", result.Outcome);
@@ -126,7 +126,7 @@ public sealed partial class MetaTaggerRunnerTests
         {
             var plugin = CreatePersistedPlugin();
             var result = await CreateRunner(new PersistedConfigurationHost(plugin, [item]), store)
-                .RunAsync(new NoOpProgress(), CancellationToken.None, new MetaTaggerRunOptions { PreviewOnly = false });
+                .RunLibraryAsync(RunRequest.Apply, new NoOpProgress(), CancellationToken.None);
 
             Assert.True(result.PreviewOnly);
             Assert.Equal(0, result.WritesApplied);
@@ -217,7 +217,7 @@ public sealed partial class MetaTaggerRunnerTests
         {
             plugin = CreatePersistedPlugin();
             var result = await CreateRunner(new PersistedConfigurationHost(plugin, [movie, series]), store)
-                .RunAsync(new NoOpProgress(), CancellationToken.None);
+                .RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
 
             Assert.Equal(previewOnly, result.PreviewOnly);
             Assert.Equal(1, result.ItemsScanned);
@@ -288,7 +288,7 @@ public sealed partial class MetaTaggerRunnerTests
         {
             var plugin = CreatePersistedPlugin();
             await CreateRunner(new PersistedConfigurationHost(plugin, [item]))
-                .RunAsync(new NoOpProgress(), CancellationToken.None);
+                .RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
         });
 
         Assert.Empty(item.Tags);
@@ -341,7 +341,7 @@ public sealed partial class MetaTaggerRunnerTests
         plugin = CreatePersistedPlugin();
 
         var summary = await CreateRunner(new PersistedConfigurationHost(plugin, [selected, excluded]))
-            .RunAsync(new NoOpProgress(), CancellationToken.None);
+            .RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
 
         Assert.Equal(1, summary.WritesApplied);
         Assert.Equal(["meta:studio:workshop-pictures"], selected.Tags);
@@ -369,7 +369,7 @@ public sealed partial class MetaTaggerRunnerTests
         var episode = new MediaBrowser.Controller.Entities.TV.Episode { Id = Guid.NewGuid(), Genres = ["Drama"] };
 
         var result = await CreateRunner(new PersistedConfigurationHost(plugin, [episode]))
-            .RunAsync(new NoOpProgress(), CancellationToken.None);
+            .RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
 
         Assert.True(result.PreviewOnly);
         Assert.Empty(episode.Tags);
@@ -395,7 +395,7 @@ public sealed partial class MetaTaggerRunnerTests
         serializer.FailWrites = false;
         var movie = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] };
         var result = await CreateRunner(new PersistedConfigurationHost(plugin, [movie]))
-            .RunAsync(new NoOpProgress(), CancellationToken.None);
+            .RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
         var restarted = CreatePersistedPlugin();
 
         Assert.True(result.PreviewOnly);
@@ -417,7 +417,7 @@ public sealed partial class MetaTaggerRunnerTests
         {
             var plugin = CreatePersistedPlugin(serializer);
             await CreateRunner(new PersistedConfigurationHost(plugin, [item]))
-                .RunAsync(new NoOpProgress(), CancellationToken.None);
+                .RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
         });
 
         Assert.Equal(["manual:keep", "unmanaged"], item.Tags);
@@ -427,7 +427,7 @@ public sealed partial class MetaTaggerRunnerTests
         serializer.FailWrites = false;
         var restarted = CreatePersistedPlugin(serializer);
         var result = await CreateRunner(new PersistedConfigurationHost(restarted, [item]))
-            .RunAsync(new NoOpProgress(), CancellationToken.None);
+            .RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
         Assert.Equal(1, result.WritesApplied);
         Assert.Equal(InstallationOrigin.Established, restarted.Configuration.Installation!.Origin);
         Assert.Contains("meta:genre:drama", item.Tags);
@@ -487,7 +487,7 @@ public sealed partial class MetaTaggerRunnerTests
 
             Assert.Equal(0, movie.Writes);
             Assert.IsType<InvalidOperationException>(exception);
-            await Assert.ThrowsAsync<InvalidOperationException>(() => runner.RunAsync(new NoOpProgress(), CancellationToken.None));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None));
             await Assert.ThrowsAsync<InvalidOperationException>(() => runner.PreviewItemAsync(movie.Id, CancellationToken.None));
             await Assert.ThrowsAsync<InvalidOperationException>(() => new LibraryPostScanTask(runner, store, new MetaTaggerClock())
                 .Run(new NoOpProgress(), CancellationToken.None));

@@ -25,7 +25,7 @@ public sealed partial class MetaTaggerRunnerTests
         // Preview processes these items on one thread and reports after each item.
         var allocations = new List<long>(movies.Length);
         var progress = new GenerationProgress(() => allocations.Add(GC.GetAllocatedBytesForCurrentThread()));
-        var summary = await CreateRunner(host, disk, new ItemApprovalClock()).RunAsync(progress, CancellationToken.None);
+        var summary = await CreateRunner(host, disk, new ItemApprovalClock()).RunLibraryAsync(RunRequest.Daily, progress, CancellationToken.None);
 
         var reopened = new MetaTaggerStateStore(_directory);
         var detail = (await reopened.LoadRunAsync(summary.RunId, CancellationToken.None))!;
@@ -72,7 +72,7 @@ public sealed partial class MetaTaggerRunnerTests
         });
         // Progress publishes on an interval, so the clock passes it between reads.
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => CreateRunner(host, disk, new SteppingClock(TimeSpan.FromSeconds(3)))
-            .RunAsync(progress, cancellation.Token));
+            .RunLibraryAsync(RunRequest.Daily, progress, cancellation.Token));
         Assert.Equal("Interrupted", snapshot!.Outcome);
         Assert.Equal(1, snapshot.Summary.ItemsScanned);
         Assert.Equal(1, snapshot.Summary.ItemsRemaining);
@@ -93,7 +93,7 @@ public sealed partial class MetaTaggerRunnerTests
         var clock = new CancellableItemClock();
         var runner = CreateRunner(host, disk, clock);
         var runTask = itemApply ? runner.ApplyItemAsync(movie.Id, cancellation.Token)
-            : runner.RunAsync(new NoOpProgress(), cancellation.Token);
+            : runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), cancellation.Token);
         await clock.DelayEntered.Task.WaitAsync(AsyncTestTimeout);
         var reopened = new MetaTaggerStateStore(_directory);
         try
@@ -115,7 +115,7 @@ public sealed partial class MetaTaggerRunnerTests
         }
         var retry = CreateRunner(host, reopened);
         var retried = itemApply ? await retry.ApplyItemAsync(movie.Id, CancellationToken.None)
-            : await retry.RunAsync(new NoOpProgress(), CancellationToken.None);
+            : await retry.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
         Assert.Equal(0, retried.WritesApplied);
         Assert.Single(host.UpdateAttempts);
     }
@@ -133,7 +133,7 @@ public sealed partial class MetaTaggerRunnerTests
         state.Items[movie.Id.ToString("N")] = new MetaTaggerStateItem { LastAppliedTags = ["meta:year:2023"] };
         await store.SaveAsync(state, CancellationToken.None);
         var runner = CreateRunner(host, store);
-        var summary = await runner.RunAsync(new NoOpProgress(), CancellationToken.None);
+        var summary = await runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
         var detail = (await store.LoadRunAsync(summary.RunId, CancellationToken.None))!;
         var item = Assert.Single(detail.Items);
         Assert.Equal(failWrite ? "Unconfirmed" : "Confirmed", item.WriteOutcome);
@@ -181,8 +181,7 @@ public sealed partial class MetaTaggerRunnerTests
         var second = new Movie { Id = Guid.Parse("02020202-0202-0202-0202-020202020202"), Genres = ["Comedy"] };
         var host = new InMemoryMetaTaggerHost(new PluginConfiguration { MaxItemsPerRun = 1, EnableAudioLanguages = false }, [first, second]);
         var store = new MetaTaggerStateStore(_directory);
-        var summary = await CreateRunner(host, store).RunTaskAsync(new NoOpProgress(), CancellationToken.None,
-            new MetaTaggerRunOptions { PreviewOnly = false }, authorizeBackfill: true);
+        var summary = await CreateRunner(host, store).RunLibraryAsync(RunRequest.Apply, new NoOpProgress(), CancellationToken.None);
         var detail = (await new MetaTaggerStateStore(_directory).LoadRunAsync(summary.RunId, CancellationToken.None))!;
         Assert.Equal("Item types", detail.Summary.BackfillAuthorization);
         Assert.Equal(1, detail.Summary.ItemsScanned);

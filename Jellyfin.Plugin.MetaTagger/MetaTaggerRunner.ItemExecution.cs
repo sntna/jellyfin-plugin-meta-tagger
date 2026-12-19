@@ -23,7 +23,7 @@ public sealed partial class MetaTaggerRunner
         MetaTaggerRunCursor Cursor,
         string ProfileKey,
         List<MetaTaggerStateItem> PendingRecords,
-        MetaTaggerRunOptions Options,
+        RunPlan Plan,
         GenerationPolicy.Snapshot? Eligibility,
         MetaTaggerRunBudget Budget,
         DateTimeOffset Started,
@@ -66,7 +66,8 @@ public sealed partial class MetaTaggerRunner
                 return new(initial.Inspection, initial.Configuration, null);
             }
 
-            var plan = await evaluation.PlanAsync(initial.Inspection.ItemId, null, forApply: true, cancellationToken).ConfigureAwait(false);
+            var plan = await evaluation.PlanAsync(initial.Inspection.ItemId, null, forApply: true, cancellationToken,
+                summary.LastRunUtc).ConfigureAwait(false);
             if (plan.Result is null) { return new(plan.Inspection, null, null); }
             var configuration = plan.Configuration!;
             if (!plan.Eligibility!.RequireBaseline(summary))
@@ -77,9 +78,8 @@ public sealed partial class MetaTaggerRunner
             summary.ConfigurationRevision = configuration.ConfigurationRevision;
             summary.ItemsScanned = 1;
             summary.ItemsProcessed = 1;
-            var result = processor.Process(plan.Input!, configuration, plan.State!,
-                new MetaTaggerRunOptions { Force = true, PreviewOnly = false }, summary.LastRunUtc.Value);
-            AddCounts(summary, result.Merge, configuration);
+            var result = plan.Result;
+            AddCounts(summary, result.Merge, plan.Run!.Rules.Format);
             summary.ItemsChanged = result.Merge.HasChangesToApply ? 1 : 0;
             if (budget.ShouldStopBeforeItem(new MetaTaggerRunSummary(), clock.UtcNow, out reason)
                 || (result.ShouldWriteTags && !budget.CanWrite(summary, out reason)))
@@ -100,7 +100,7 @@ public sealed partial class MetaTaggerRunner
             var summary = single?.Summary ?? library!.Context.Summary;
             var budget = single?.Budget ?? library!.Context.Budget;
             var cursor = library?.Context.Cursor;
-            var options = library?.Context.Options ?? new MetaTaggerRunOptions { Force = true, PreviewOnly = false };
+            var options = library?.Context.Plan.Options ?? single!.Plan.Run!.Options;
             var item = single?.Plan.Item ?? library!.Item;
             var originalTags = single?.Plan.ExpectedTags ?? [.. item.Tags ?? []];
             var inspection = single?.Plan.Inspection;
@@ -167,8 +167,9 @@ public sealed partial class MetaTaggerRunner
                         return Complete("Protected", item.IsLocked
                             ? "Jellyfin metadata lock protects this item." : "Jellyfin metadata lock on Tags protects this item.");
                     }
-                    if ((item.Tags ?? []).Any(tag => string.Equals(tag, TagFormat.ManualControlTag(configuration, "skip"), StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(tag, TagFormat.ManualControlTag(configuration, "lock"), StringComparison.OrdinalIgnoreCase)))
+                    var rules = library!.Context.Plan.Rules;
+                    if ((item.Tags ?? []).Any(tag => string.Equals(tag, rules.Format.Skip, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(tag, rules.Format.Lock, StringComparison.OrdinalIgnoreCase)))
                     {
                         summary.ItemsSkippedManual++;
                         return Complete("Protected", "Skipped because this item has a manual skip tag or its older lock alias.");
@@ -193,7 +194,7 @@ public sealed partial class MetaTaggerRunner
                         : evaluation.ProjectMetadata(item, configuration, state, cancellationToken);
                     if (retainDetail && !options.ClearGeneratedTags)
                     {
-                        sourceExplanations = new MetadataTagService().ExplainSources(input, configuration);
+                        sourceExplanations = new MetadataTagService().ExplainSources(input, configuration, rules.Format);
                     }
                     if (options.ClearGeneratedTags && options.PreviewOnly && options.CleanupItemId == item.Id
                         && state.Items.TryGetValue(input.ItemId, out var previous))
@@ -201,7 +202,7 @@ public sealed partial class MetaTaggerRunner
                         library!.MissingRecordedTags?.AddRange(previous.LastAppliedTags.Except(input.ExistingTags, StringComparer.OrdinalIgnoreCase));
                     }
                     summary.ItemsProcessed++;
-                    result = processor.Process(input, configuration, state, options, library!.Context.Started);
+                    result = processor.Process(input, configuration, state, options, rules, library.Context.Started);
                     if (options.PreviewOnly && eligibility == GenerationItemEligibility.BackfillRequired)
                     {
                         summary.ItemsPreviewedBaseline++;
@@ -216,7 +217,7 @@ public sealed partial class MetaTaggerRunner
                         summary.ItemsSkippedManual++;
                         return Complete("Protected", "Skipped because this item has a manual skip tag or its older lock alias.");
                     }
-                    AddCounts(summary, result.Merge, configuration);
+                    AddCounts(summary, result.Merge, rules.Format);
                     if (result.Merge.HasChangesToApply || result.Merge.PreviewRemovedTags.Count > 0)
                     {
                         summary.ItemsChanged++;

@@ -11,13 +11,16 @@ public sealed class MetadataFingerprintService
     private const string NormalizerVersion = "1";
 
     public string CreateFingerprint(MetadataTagInput input, PluginConfiguration configuration)
+        => CreateFingerprint(input, configuration, PluginConfigurationValidator.Validate(configuration).Format);
+
+    internal string CreateFingerprint(MetadataTagInput input, PluginConfiguration configuration, TagFormat format)
     {
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(configuration);
 
         var payload = new
         {
-            Source = SourceMetadata(input, configuration),
+            Source = SourceMetadata(input, configuration, format),
             configuration.EnableGenres,
             configuration.EnableParentalRating,
             configuration.EnableExistingTagsAsKeywords,
@@ -34,9 +37,9 @@ public sealed class MetadataFingerprintService
                         .ToArray()
                 }
                 : null,
-            GeneratedTagNamespace = TagFormat.GeneratedNamespace(configuration),
-            ManualTagNamespace = TagFormat.ManualNamespace(configuration),
-            TagSeparator = TagFormat.Separator(configuration),
+            GeneratedTagNamespace = format.GeneratedNamespace,
+            ManualTagNamespace = format.ManualNamespace,
+            TagSeparator = format.Separator,
             NormalizerVersion
         };
 
@@ -55,13 +58,13 @@ public sealed class MetadataFingerprintService
         return "sha256:" + Convert.ToHexString(hash).ToLower(CultureInfo.InvariantCulture);
     }
 
-    private static object SourceMetadata(MetadataTagInput input, PluginConfiguration configuration)
+    private static object SourceMetadata(MetadataTagInput input, PluginConfiguration configuration, TagFormat format)
     {
         return new
         {
             Genres = configuration.EnableGenres ? Sorted(input.Genres) : [],
             ParentalRatings = configuration.EnableParentalRating ? Sorted(input.ParentalRatings) : [],
-            ExistingKeywordTags = configuration.EnableExistingTagsAsKeywords ? KeywordTags(input, configuration) : [],
+            ExistingKeywordTags = configuration.EnableExistingTagsAsKeywords ? KeywordTags(input, configuration, format) : [],
             Studios = configuration.EnableStudios ? Sorted(input.Studios) : [],
             ProductionCountries = configuration.EnableProductionCountries ? Sorted(input.ProductionCountries) : [],
             ProviderIds = configuration.EnableProviderIds ? ProviderIds(input) : [],
@@ -90,9 +93,9 @@ public sealed class MetadataFingerprintService
             .ToArray();
     }
 
-    private static string[] KeywordTags(MetadataTagInput input, PluginConfiguration configuration)
+    private static string[] KeywordTags(MetadataTagInput input, PluginConfiguration configuration, TagFormat format)
     {
-        return KeywordTagSelector.Select(input.KeywordSourceTags, configuration)
+        return KeywordTagSelector.Select(input.KeywordSourceTags, configuration, format)
             .Order(StringComparer.OrdinalIgnoreCase)
             .ToArray();
     }

@@ -9,28 +9,31 @@ public sealed class TagMergeService
         IEnumerable<string> generatedTags,
         PluginConfiguration configuration,
         IEnumerable<string>? ownedTags = null)
+        => Merge(existingTags, generatedTags, TagRules.FromSettings(configuration), ownedTags);
+
+    internal TagMergeResult Merge(IEnumerable<string> existingTags, IEnumerable<string> generatedTags,
+        TagRules rules, IEnumerable<string>? ownedTags)
     {
         ArgumentNullException.ThrowIfNull(existingTags);
         ArgumentNullException.ThrowIfNull(generatedTags);
-        ArgumentNullException.ThrowIfNull(configuration);
 
         var existing = DistinctPreservingOrder(existingTags);
         var generated = DistinctPreservingOrder(generatedTags);
         var generatedSet = generated.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var ownedSet = (ownedTags ?? []).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var currentGeneratedExisting = existing
-            .Where(tag => TagFormat.IsGenerated(tag, configuration))
-            .Where(tag => !TagFormat.IsManual(tag, configuration))
+            .Where(tag => rules.Format.IsGenerated(tag))
+            .Where(tag => !rules.Format.IsManual(tag))
             .ToArray();
         var managedExisting = existing
-            .Where(tag => !TagFormat.IsManual(tag, configuration))
-            .Where(tag => TagFormat.IsGenerated(tag, configuration) || ownedSet.Contains(tag))
+            .Where(tag => !rules.Format.IsManual(tag))
+            .Where(tag => rules.Format.IsGenerated(tag) || ownedSet.Contains(tag))
             .ToArray();
         var legacyTags = currentGeneratedExisting
             .Where(tag => !ownedSet.Contains(tag))
             .ToArray();
         var staleManaged = managedExisting
-            .Where(tag => ownedSet.Contains(tag) || configuration.ClaimExistingGeneratedTagsForCleanup)
+            .Where(tag => ownedSet.Contains(tag) || rules.ClaimLegacy)
             .Where(tag => !generatedSet.Contains(tag))
             .ToArray();
 
@@ -39,7 +42,7 @@ public sealed class TagMergeService
 
         foreach (var tag in existing)
         {
-            if (configuration.StaleTagMode == StaleTagMode.Remove && staleSet.Contains(tag))
+            if (rules.StaleTagMode == StaleTagMode.Remove && staleSet.Contains(tag))
             {
                 continue;
             }
@@ -58,11 +61,11 @@ public sealed class TagMergeService
         var finalSet = final.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var existingSet = existing.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var added = final.Where(tag => !existingSet.Contains(tag)).ToArray();
-        var removed = configuration.StaleTagMode == StaleTagMode.Remove
+        var removed = rules.StaleTagMode == StaleTagMode.Remove
             ? existing.Where(tag => !finalSet.Contains(tag)).ToArray()
             : [];
-        var previewRemoved = configuration.StaleTagMode == StaleTagMode.Preview ? staleManaged : [];
-        var legacyClaimed = configuration.ClaimExistingGeneratedTagsForCleanup
+        var previewRemoved = rules.StaleTagMode == StaleTagMode.Preview ? staleManaged : [];
+        var legacyClaimed = rules.ClaimLegacy
             ? legacyTags
             : legacyTags.Where(generatedSet.Contains).ToArray();
         var legacyKept = legacyTags

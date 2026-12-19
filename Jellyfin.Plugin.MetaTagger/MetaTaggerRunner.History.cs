@@ -27,7 +27,8 @@ public sealed partial class MetaTaggerRunner
     }
 
     private MetaTaggerRunRecord CreateRunRecord(MetaTaggerRunSummary summary, string operation, string scope,
-        string invocation = "Dashboard", string[]? itemTypes = null, PluginConfiguration? configuration = null)
+        string invocation = "Dashboard", string[]? itemTypes = null, PluginConfiguration? configuration = null,
+        TagRules? rules = null)
     {
         summary.Outcome = "Running";
         summary.Invocation = invocation;
@@ -36,7 +37,7 @@ public sealed partial class MetaTaggerRunner
         {
             RunId = summary.RunId, Operation = operation, Scope = scope, Invocation = invocation,
             ConfigurationRevision = summary.ConfigurationRevision, StartedUtc = summary.LastRunUtc ?? _clock.UtcNow,
-            Summary = summary, DetailVersion = 1, RecordedRules = MetaTaggerRecordedRules.Capture(configuration),
+            Summary = summary, DetailVersion = 1, RecordedRules = MetaTaggerRecordedRules.Capture(configuration, rules),
             ItemTypes = itemTypes ?? GetIncludedItemTypes(configuration).Select(type => type.ToString()).ToArray()
         };
     }

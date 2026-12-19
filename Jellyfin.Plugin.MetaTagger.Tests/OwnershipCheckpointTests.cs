@@ -10,7 +10,7 @@ public sealed partial class MetaTaggerRunnerTests
     private const string V020MovieApplyProfile = "v1-2a451ae497be1a9131b9a27ac414fa4b334fee40bf3e0e137d46eafb9fca1652";
 
     [Fact]
-    public async Task RunAsync_ConfirmedCheckpointAppendsAndRestartsAtNextPendingItem()
+    public async Task RunLibraryAsync_ConfirmedCheckpointAppendsAndRestartsAtNextPendingItem()
     {
         var first = new Movie { Id = Guid.Parse("11111111-1111-1111-1111-111111111111"), Genres = ["Drama"], Tags = ["Favorites"] };
         var next = new Movie { Id = Guid.Parse("22222222-2222-2222-2222-222222222222"), Genres = ["Drama"], Tags = ["Favorites"] };
@@ -32,7 +32,7 @@ public sealed partial class MetaTaggerRunnerTests
         host.AfterWrite = cancellation.Cancel;
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            CreateRunner(host, store).RunAsync(new NoOpProgress(), cancellation.Token, new() { PreviewOnly = false }));
+            CreateRunner(host, store).RunLibraryAsync(RunRequest.Apply, new NoOpProgress(), cancellation.Token));
 
         var checkpointed = await File.ReadAllBytesAsync(path);
         Assert.True(checkpointed.Length > beforeWrite.Length && checkpointed.AsSpan().StartsWith(beforeWrite),
@@ -46,13 +46,13 @@ public sealed partial class MetaTaggerRunnerTests
 
         host.BeforeWrite = null;
         host.AfterWrite = null;
-        await CreateRunner(host, reopened).RunAsync(new NoOpProgress(), CancellationToken.None, new() { PreviewOnly = false });
+        await CreateRunner(host, reopened).RunLibraryAsync(RunRequest.Apply, new NoOpProgress(), CancellationToken.None);
         Assert.Equal([first.Id.ToString("N"), next.Id.ToString("N")], host.UpdateAttempts.Select(attempt => attempt.ItemId));
         Assert.Equal(["Favorites", "meta:genre:drama"], next.Tags);
     }
 
     [Fact]
-    public async Task RunAsync_ResumesTheV020LibraryApplyProfile()
+    public async Task RunLibraryAsync_ResumesTheV020LibraryApplyProfile()
     {
         var first = WritableMovie("11111111-1111-1111-1111-111111111111", "Action");
         var second = WritableMovie("22222222-2222-2222-2222-222222222222", "Drama");
@@ -71,8 +71,7 @@ public sealed partial class MetaTaggerRunnerTests
             }
             """);
 
-        var summary = await CreateRunner(host).RunAsync(new NoOpProgress(), CancellationToken.None,
-            new() { PreviewOnly = false });
+        var summary = await CreateRunner(host).RunLibraryAsync(RunRequest.Apply, new NoOpProgress(), CancellationToken.None);
 
         Assert.Equal(second.Id.ToString("N"), Assert.Single(host.UpdateAttempts).ItemId);
         Assert.Equal(1, summary.ItemsRemaining);
@@ -81,7 +80,7 @@ public sealed partial class MetaTaggerRunnerTests
     }
 
     [Fact]
-    public async Task RunAsync_TrimmedResumeQueueCheckpointsAndRestartsAtNextPendingItem()
+    public async Task RunLibraryAsync_TrimmedResumeQueueCheckpointsAndRestartsAtNextPendingItem()
     {
         var first = WritableMovie("11111111-1111-1111-1111-111111111111", "Drama");
         var second = WritableMovie("22222222-2222-2222-2222-222222222222", "Drama");
@@ -110,7 +109,7 @@ public sealed partial class MetaTaggerRunnerTests
         };
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            CreateRunner(host, store).RunAsync(new NoOpProgress(), cancellation.Token, new() { PreviewOnly = false }));
+            CreateRunner(host, store).RunLibraryAsync(RunRequest.Apply, new NoOpProgress(), cancellation.Token));
 
         Assert.Equal(firstId, Assert.Single(host.UpdateAttempts).ItemId);
         var checkpointed = await File.ReadAllBytesAsync(path);
@@ -126,12 +125,12 @@ public sealed partial class MetaTaggerRunnerTests
 
         host.BeforeWrite = null;
         host.AfterWrite = null;
-        await CreateRunner(host, reopened).RunAsync(new NoOpProgress(), CancellationToken.None, new() { PreviewOnly = false });
+        await CreateRunner(host, reopened).RunLibraryAsync(RunRequest.Apply, new NoOpProgress(), CancellationToken.None);
         Assert.Equal([firstId, secondId, thirdId], host.UpdateAttempts.Select(attempt => attempt.ItemId));
     }
 
     [Fact]
-    public async Task RunAsync_ResumedQueueReportsProgressForRemainingItems()
+    public async Task RunLibraryAsync_ResumedQueueReportsProgressForRemainingItems()
     {
         var processed = WritableMovie("11111111-1111-1111-1111-111111111111", "Action");
         var firstPending = WritableMovie("22222222-2222-2222-2222-222222222222", "Drama");
@@ -154,14 +153,14 @@ public sealed partial class MetaTaggerRunnerTests
         var host = new InMemoryMetaTaggerHost(V020MovieApplyConfiguration(), [processed, firstPending, lastPending]);
         var progress = new RecordingRunProgress();
 
-        await CreateRunner(host, store).RunAsync(progress, CancellationToken.None, new() { PreviewOnly = false });
+        await CreateRunner(host, store).RunLibraryAsync(RunRequest.Apply, progress, CancellationToken.None);
 
         Assert.Equal([firstPendingId, lastPendingId], host.UpdateAttempts.Select(attempt => attempt.ItemId));
         Assert.Equal([50d, 100d], progress.Values);
     }
 
     [Fact]
-    public async Task RunAsync_CheckpointIncludesEarlierOwnershipRecognitionAndTheExactCursorAdvance()
+    public async Task RunLibraryAsync_CheckpointIncludesEarlierOwnershipRecognitionAndTheExactCursorAdvance()
     {
         var recognized = new Movie { Id = Guid.Parse("11111111-1111-1111-1111-111111111111"), Genres = ["Drama"], Tags = ["Favorites", "meta:genre:drama"] };
         var written = new Movie { Id = Guid.Parse("22222222-2222-2222-2222-222222222222"), Genres = ["Drama"], Tags = ["Favorites"] };
@@ -177,7 +176,7 @@ public sealed partial class MetaTaggerRunnerTests
         var store = new MetaTaggerStateStore(_directory);
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            CreateRunner(host, store).RunAsync(new NoOpProgress(), cancellation.Token, new() { PreviewOnly = false }));
+            CreateRunner(host, store).RunLibraryAsync(RunRequest.Apply, new NoOpProgress(), cancellation.Token));
 
         var reloaded = await new MetaTaggerStateStore(_directory).LoadAsync(CancellationToken.None);
         Assert.Equal(written.Id.ToString("N"), Assert.Single(host.UpdateAttempts).ItemId);

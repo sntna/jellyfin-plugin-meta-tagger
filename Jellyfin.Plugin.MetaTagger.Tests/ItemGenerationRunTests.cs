@@ -15,7 +15,7 @@ public sealed partial class MetaTaggerRunnerTests
         var store = new BlockingLoadMetaTaggerStateStore();
         var clock = new ItemApprovalClock();
         var runner = CreateRunner(host, store, clock);
-        var occupyingRun = runner.RunAsync(new NoOpProgress(), CancellationToken.None);
+        var occupyingRun = runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
         await store.FirstLoadEntered.WaitAsync(AsyncTestTimeout);
         try
         {
@@ -38,7 +38,7 @@ public sealed partial class MetaTaggerRunnerTests
         var host = new InMemoryMetaTaggerHost(new PluginConfiguration(), [item]);
         var store = new BlockingLoadMetaTaggerStateStore();
         var runner = CreateRunner(host, store);
-        var occupyingRun = runner.RunAsync(new NoOpProgress(), CancellationToken.None);
+        var occupyingRun = runner.RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
         await store.FirstLoadEntered.WaitAsync(AsyncTestTimeout);
         try
         {

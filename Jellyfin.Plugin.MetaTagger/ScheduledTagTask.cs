@@ -27,13 +27,5 @@ public sealed class ScheduledTagTask : MetaTaggerScheduledTaskBase
         ];
     }
 
-    protected override Task ExecuteRunnerAsync(IProgress<double> progress, CancellationToken cancellationToken)
-    {
-        return Runner.RunDefaultScheduledAsync(progress, cancellationToken);
-    }
-
-    protected override MetaTaggerRunOptions? CreateOptions()
-    {
-        return null;
-    }
+    private protected override RunRequest Request => RunRequest.Daily;
 }

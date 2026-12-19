@@ -43,7 +43,11 @@ public static class PluginConfigurationValidator
     {
         ArgumentNullException.ThrowIfNull(configuration);
 
-        var validation = Validate(configuration);
+        return Sanitize(configuration, Validate(configuration));
+    }
+
+    internal static PluginConfiguration Sanitize(PluginConfiguration configuration, PluginConfigurationValidationResult validation)
+    {
         var generatedPrefix = RemoveTrailingSeparator(validation.EffectiveGeneratedNamespace, validation.EffectiveSeparator);
         var manualPrefix = RemoveTrailingSeparator(validation.EffectiveManualNamespace, validation.EffectiveSeparator);
 

@@ -6,11 +6,17 @@ namespace Jellyfin.Plugin.MetaTagger;
 public sealed class MetadataTagService
 {
     public IReadOnlyCollection<string> GenerateTags(MetadataTagInput input, PluginConfiguration configuration)
+        => GenerateTags(input, configuration, PluginConfigurationValidator.Validate(configuration).Format);
+
+    internal IReadOnlyCollection<string> GenerateTags(MetadataTagInput input, PluginConfiguration configuration, TagFormat format)
     {
-        return ExplainTags(input, configuration).Select(source => source.Tag).ToArray();
+        return ExplainTags(input, configuration, format).Select(source => source.Tag).ToArray();
     }
 
     public IReadOnlyCollection<MetaTaggerTagSource> ExplainTags(MetadataTagInput input, PluginConfiguration configuration)
+        => ExplainTags(input, configuration, PluginConfigurationValidator.Validate(configuration).Format);
+
+    internal IReadOnlyCollection<MetaTaggerTagSource> ExplainTags(MetadataTagInput input, PluginConfiguration configuration, TagFormat format)
     {
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(configuration);
@@ -23,58 +29,61 @@ public sealed class MetadataTagService
         var tags = new SortedDictionary<string, MetaTaggerTagSource>(StringComparer.OrdinalIgnoreCase);
         if (configuration.EnableGenres)
         {
-            AddValues(tags, configuration, "genre", input.Genres);
+            AddValues(tags, format, "genre", input.Genres);
         }
 
         if (configuration.EnableParentalRating)
         {
-            AddValues(tags, configuration, "rating", input.ParentalRatings);
+            AddValues(tags, format, "rating", input.ParentalRatings);
         }
 
         if (configuration.EnableExistingTagsAsKeywords)
         {
-            AddValues(tags, configuration, "keyword", KeywordTagSelector.Select(input.KeywordSourceTags, configuration));
+            AddValues(tags, format, "keyword", KeywordTagSelector.Select(input.KeywordSourceTags, configuration, format));
         }
 
         if (configuration.EnableStudios)
         {
-            AddValues(tags, configuration, "studio", input.Studios);
+            AddValues(tags, format, "studio", input.Studios);
         }
 
         if (configuration.EnableProductionCountries)
         {
-            AddValues(tags, configuration, "country", input.ProductionCountries);
+            AddValues(tags, format, "country", input.ProductionCountries);
         }
 
         if (configuration.EnableProviderIds)
         {
-            AddValues(tags, configuration, "provider", input.ProviderIdSources
+            AddValues(tags, format, "provider", input.ProviderIdSources
                 .Where(provider => !string.IsNullOrWhiteSpace(provider.Value))
                 .Select(provider => provider.Name));
         }
 
         if (configuration.EnableProductionYear)
         {
-            AddValues(tags, configuration, "year", input.ProductionYears
+            AddValues(tags, format, "year", input.ProductionYears
                 .Select(year => year.ToString(CultureInfo.InvariantCulture)));
         }
 
         if (configuration.EnableAudioLanguages)
         {
-            AddValues(tags, configuration, "audio-language", RecordedLanguages(input.AudioLanguages));
+            AddValues(tags, format, "audio-language", RecordedLanguages(input.AudioLanguages));
         }
 
         if (configuration.EnableSubtitleLanguages)
         {
-            AddValues(tags, configuration, "subtitle-language", RecordedLanguages(input.SubtitleLanguages));
+            AddValues(tags, format, "subtitle-language", RecordedLanguages(input.SubtitleLanguages));
         }
 
         return tags.Values.ToArray();
     }
 
     public IReadOnlyCollection<MetaTaggerSourceExplanation> ExplainSources(MetadataTagInput input, PluginConfiguration configuration)
+        => ExplainSources(input, configuration, PluginConfigurationValidator.Validate(configuration).Format);
+
+    internal IReadOnlyCollection<MetaTaggerSourceExplanation> ExplainSources(MetadataTagInput input, PluginConfiguration configuration, TagFormat format)
     {
-        var tags = ExplainTags(input, configuration);
+        var tags = ExplainTags(input, configuration, format);
         return SourceSettings(configuration).Select(source =>
         {
             var generated = tags.Where(tag => tag.Source == source.Name).Select(tag => tag.Tag).ToArray();
@@ -135,7 +144,7 @@ public sealed class MetadataTagService
 
     private static void AddValues(
         IDictionary<string, MetaTaggerTagSource> tags,
-        PluginConfiguration configuration,
+        TagFormat format,
         string source,
         IEnumerable<string?> values)
     {
@@ -144,7 +153,7 @@ public sealed class MetadataTagService
             var normalized = TagNormalizer.NormalizeValue(value);
             if (normalized.Length > 0)
             {
-                var tag = TagFormat.GeneratedTag(configuration, source, normalized);
+                var tag = format.GeneratedTag(source, normalized);
                 if (!tags.TryGetValue(tag, out var explanation))
                 {
                     explanation = new MetaTaggerTagSource { Tag = tag, Source = source };
