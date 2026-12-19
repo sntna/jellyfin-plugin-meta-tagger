@@ -109,7 +109,7 @@ public sealed partial class MetaTaggerRunnerTests
         // Jellyfin 12 rethrows OperationCanceledException from a post-scan task and abandons the scan.
         Assert.Null(await Record.ExceptionAsync(() => scan.WaitAsync(AsyncTestTimeout)));
         Assert.Equal("Cancelled", controller.GetRunStatus(running.RunId).Value!.State);
-        Assert.Equal("Cancelled", (await controller.GetRunAsync(running.RunId, CancellationToken.None)).Value!.Outcome);
+        Assert.Equal("Cancelled", (await controller.GetRunAsync(running.RunId, null, CancellationToken.None)).Value!.Outcome);
     }
 
     [Fact]
