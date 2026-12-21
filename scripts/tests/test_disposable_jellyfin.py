@@ -22,9 +22,9 @@ class LibraryTimingTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = pathlib.Path(temp.name).resolve()
-        dll = self.root / 'Jellyfin.Plugin.MetaTagger/bin/Release/net10.0/Jellyfin.Plugin.MetaTagger.dll'
-        dll.parent.mkdir(parents=True)
-        dll.write_bytes(b'build')
+        self.dll = self.root / 'Jellyfin.Plugin.MetaTagger/bin/Release/net10.0/Jellyfin.Plugin.MetaTagger.dll'
+        self.dll.parent.mkdir(parents=True)
+        self.dll.write_bytes(b'build')
         self.movies = 2
         self.scanned = 2
         self.writes = 2
@@ -109,6 +109,14 @@ class LibraryTimingTests(unittest.TestCase):
         self.assertEqual((2, ''), self.command('--size=0'))
         self.assertIn('--size', self.stderr.getvalue())
         self.assertEqual((2, ''), self.command('--size', '-1'))
+        self.assertFalse((self.root / '.jellyfin-test').exists())
+
+    def test_missing_release_dll_exits_before_creating_state_or_running_docker(self):
+        self.dll.unlink()
+        with patch('subprocess.run', side_effect=AssertionError('Docker ran without a Release DLL')):
+            self.assertEqual((1, ''), self.command('--size=2'))
+        self.assertIn('Release DLL', self.stderr.getvalue())
+        self.assertIn('./scripts/build.sh', self.stderr.getvalue())
         self.assertFalse((self.root / '.jellyfin-test').exists())
 
     def test_requested_movies_have_local_media_and_tag_sources(self):
