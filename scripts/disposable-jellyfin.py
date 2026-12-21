@@ -11,6 +11,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -284,6 +285,10 @@ def generate_movies(directory, size):
 
 def time_library(args):
     dll = ROOT / "Jellyfin.Plugin.MetaTagger/bin/Release/net10.0/Jellyfin.Plugin.MetaTagger.dll"
+    if not dll.is_file():
+        print(f"Missing Release DLL {dll}. Build first: ./scripts/build.sh", file=sys.stderr)
+        raise SystemExit(1)
+
     directory, meta = prepare_generated(args)
     plugin = directory / "config/plugins/Meta Tagger"
     plugin.mkdir(parents=True)
