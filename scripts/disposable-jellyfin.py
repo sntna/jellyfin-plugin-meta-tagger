@@ -10,6 +10,7 @@ import pathlib
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -240,6 +241,16 @@ def generate_track_sample(directory, destination, image, labelled=False):
 
 
 def prepare_generated(args, container_name=None):
+    try:
+        with socket.socket() as probe:
+            if os.name == "posix":
+                # Docker can reuse a port while connections from the last server are in TIME_WAIT.
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind(("127.0.0.1", args.port))
+    except (OSError, OverflowError) as error:
+        print(f"Cannot bind 127.0.0.1:{args.port} ({error}). Choose another port with --port.", file=sys.stderr)
+        raise SystemExit(1)
+
     identity = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(3)
     directory = ROOT / ".jellyfin-test" / ("v12-" + identity)
     directory.mkdir(parents=True, exist_ok=False)
