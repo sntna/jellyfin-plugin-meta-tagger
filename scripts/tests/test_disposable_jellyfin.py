@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import pathlib
+import socket
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -117,6 +118,28 @@ class LibraryTimingTests(unittest.TestCase):
             self.assertEqual((1, ''), self.command('--size=2'))
         self.assertIn('Release DLL', self.stderr.getvalue())
         self.assertIn('./scripts/build.sh', self.stderr.getvalue())
+        self.assertFalse((self.root / '.jellyfin-test').exists())
+
+    def test_time_library_rejects_busy_port_before_creating_state_or_running_docker(self):
+        with socket.create_server(('127.0.0.1', 0)) as listener, \
+                patch('subprocess.run', side_effect=AssertionError('Docker ran with a busy port')):
+            port = listener.getsockname()[1]
+            self.assertEqual((1, ''), self.command('--size=2', '--port', str(port)))
+        self.assertIn(str(port), self.stderr.getvalue())
+        self.assertIn('--port', self.stderr.getvalue())
+        self.assertFalse((self.root / '.jellyfin-test').exists())
+
+    def test_create_generated_rejects_busy_port_before_creating_state_or_running_docker(self):
+        stderr = io.StringIO()
+        with socket.create_server(('127.0.0.1', 0)) as listener, \
+                patch('subprocess.run', side_effect=AssertionError('Docker ran with a busy port')), \
+                patch.object(module, 'ROOT', self.root), contextlib.redirect_stderr(stderr):
+            port = listener.getsockname()[1]
+            with self.assertRaises(SystemExit) as error:
+                module.create_generated(argparse.Namespace(port=port))
+        self.assertEqual(1, error.exception.code)
+        self.assertIn(str(port), stderr.getvalue())
+        self.assertIn('--port', stderr.getvalue())
         self.assertFalse((self.root / '.jellyfin-test').exists())
 
     def test_requested_movies_have_local_media_and_tag_sources(self):
