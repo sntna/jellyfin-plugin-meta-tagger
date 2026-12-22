@@ -32,10 +32,16 @@ class LibraryTimingTests(unittest.TestCase):
         self.enterContext(patch('subprocess.run', self.docker))
         self.enterContext(patch('urllib.request.urlopen', self.jellyfin))
 
-    def command(self, *args):
+    def command(self, *args, port=None):
+        if port is None:
+            with socket.socket() as probe:
+                probe.bind(('127.0.0.1', 0))
+                port = probe.getsockname()[1]
+        self.port = str(port)
+        argv = ['disposable', 'time-library', '--port', self.port, *args]
         output = io.StringIO()
         self.stderr = io.StringIO()
-        with patch.object(module, 'ROOT', self.root), patch('sys.argv', ['disposable', 'time-library', *args]), \
+        with patch.object(module, 'ROOT', self.root), patch('sys.argv', argv), \
                 contextlib.redirect_stdout(output), contextlib.redirect_stderr(self.stderr):
             try:
                 module.main()
@@ -51,7 +57,7 @@ class LibraryTimingTests(unittest.TestCase):
             directory, = (self.root / '.jellyfin-test').iterdir()
             meta = json.loads((directory / 'disposable.json').read_text())
             inspection = {'Config': {'Labels': {module.LABEL: meta['id']}},
-                          'HostConfig': {'PortBindings': {'8096/tcp': [{'HostIp': '127.0.0.1', 'HostPort': '8097'}]}},
+                          'HostConfig': {'PortBindings': {'8096/tcp': [{'HostIp': '127.0.0.1', 'HostPort': self.port}]}},
                           'Mounts': [{'Source': str(directory / 'config'), 'Destination': '/config'}]}
             return SimpleNamespace(stdout=json.dumps([inspection]))
         return SimpleNamespace(stdout='container-id')
@@ -124,10 +130,22 @@ class LibraryTimingTests(unittest.TestCase):
         with socket.create_server(('127.0.0.1', 0)) as listener, \
                 patch('subprocess.run', side_effect=AssertionError('Docker ran with a busy port')):
             port = listener.getsockname()[1]
-            self.assertEqual((1, ''), self.command('--size=2', '--port', str(port)))
+            self.assertEqual((1, ''), self.command('--size=2', port=port))
         self.assertIn(str(port), self.stderr.getvalue())
         self.assertIn('--port', self.stderr.getvalue())
         self.assertFalse((self.root / '.jellyfin-test').exists())
+
+    def test_time_library_can_reuse_a_port_in_time_wait(self):
+        with socket.create_server(('127.0.0.1', 0)) as listener:
+            address = listener.getsockname()
+            with socket.create_connection(address) as client:
+                connection, _ = listener.accept()
+                connection.close()
+                client.recv(1)  # Wait for the server to close first so its port enters TIME_WAIT.
+
+        status, output = self.command('--size=2', port=address[1])
+        self.assertEqual(0, status, self.stderr.getvalue())
+        self.assertIn('Synthetic library: 2 movies', output)
 
     def test_create_generated_rejects_busy_port_before_creating_state_or_running_docker(self):
         stderr = io.StringIO()

@@ -243,6 +243,9 @@ def generate_track_sample(directory, destination, image, labelled=False):
 def prepare_generated(args, container_name=None):
     try:
         with socket.socket() as probe:
+            if os.name == "posix":
+                # Docker can reuse a port while connections from the last server are in TIME_WAIT.
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind(("127.0.0.1", args.port))
     except (OSError, OverflowError) as error:
         print(f"Cannot bind 127.0.0.1:{args.port} ({error}). Choose another port with --port.", file=sys.stderr)
