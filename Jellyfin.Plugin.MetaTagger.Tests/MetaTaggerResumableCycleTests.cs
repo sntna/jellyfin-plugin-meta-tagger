@@ -224,6 +224,16 @@ public sealed class MetaTaggerResumableCycleTests : IDisposable
         var configuration = MovieConfiguration();
         configuration.MaxItemsPerRun = 1;
         configuration.EnableAudioLanguages = false;
+        var baseline = RunRequest.Apply;
+        if (difference == "force")
+        {
+            // Daily and CheckAll share the automatic profile. Apply also changes the backfill grant.
+            baseline = RunRequest.Daily;
+            configuration.DefaultRunMode = MetadataTagRunMode.FullScan;
+            configuration.PreviewOnly = false;
+        }
+
+        var baselineMode = configuration.DefaultRunMode;
         var host = new InMemoryHost(
             configuration,
             [
@@ -232,16 +242,16 @@ public sealed class MetaTaggerResumableCycleTests : IDisposable
             ]);
         var stateStore = new MetaTaggerStateStore(_directory);
         var runner = CreateRunner(host, stateStore);
-        var baseline = RunRequest.Apply;
+        var baselinePlan = baseline.Bind(configuration).Resolve(LedgerAccess.Available);
 
         await runner.RunLibraryAsync(baseline, new NoOpProgress(), CancellationToken.None);
 
-        configuration.DefaultRunMode = difference == "mode" ? MetadataTagRunMode.FullScan : MetadataTagRunMode.Incremental;
+        configuration.DefaultRunMode = difference == "mode" ? MetadataTagRunMode.FullScan : baselineMode;
         var distinct = difference switch
         {
             "mode" => RunRequest.Apply,
             "preview" => RunRequest.Preview,
-            "force" => RunRequest.CheckAll,
+            "force" => CheckAllWithOnlyForceChanged(configuration, baselinePlan),
             "types" => IncludeVideos(configuration, baseline),
             "behavior" => DisableGenres(configuration, baseline),
             "audio-languages" => EnableLanguages(configuration, baseline, audio: true),
@@ -257,7 +267,7 @@ public sealed class MetaTaggerResumableCycleTests : IDisposable
             cursors.Values,
             cursor => Assert.Equal(["22222222222222222222222222222222"], PendingIds(cursor)));
 
-        configuration.DefaultRunMode = MetadataTagRunMode.Incremental;
+        configuration.DefaultRunMode = baselineMode;
         configuration.IncludeVideos = false;
         configuration.EnableGenres = true;
         configuration.EnableAudioLanguages = false;
@@ -441,6 +451,22 @@ public sealed class MetaTaggerResumableCycleTests : IDisposable
             IncludeEpisodes = false,
             IncludeVideos = false
         };
+    }
+
+    private static RunRequest CheckAllWithOnlyForceChanged(PluginConfiguration configuration, RunPlan baseline)
+    {
+        var request = RunRequest.CheckAll;
+        var forced = request.Bind(configuration).Resolve(LedgerAccess.Available);
+
+        Assert.False(baseline.Options.Force);
+        Assert.True(forced.Options.Force);
+        Assert.Equal(baseline.Options.RunMode, forced.Options.RunMode);
+        Assert.Equal(baseline.Options.PreviewOnly, forced.Options.PreviewOnly);
+        Assert.Equal(baseline.Options.ClearGeneratedTags, forced.Options.ClearGeneratedTags);
+        Assert.Equal(baseline.Options.CleanupItemId, forced.Options.CleanupItemId);
+        Assert.Equal(baseline.Options.ApprovedCleanupChanges, forced.Options.ApprovedCleanupChanges);
+        Assert.Equal(baseline with { Options = forced.Options }, forced);
+        return request;
     }
 
     private static RunRequest IncludeVideos(
