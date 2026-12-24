@@ -2869,7 +2869,7 @@
                             var feedbackId = runFeedback(following);
                             following = null;
                             delete pendingRequests.runStop;
-                            recoverRun(feedbackId);
+                            recoverRun(feedbackId).then(function (accepted) { if (accepted) { loadRuns(); } });
                             return;
                         }
                         document.querySelector('#' + runFeedback(following)).textContent = 'Run status unavailable. Retrying…';
