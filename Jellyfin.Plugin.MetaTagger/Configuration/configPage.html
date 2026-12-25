@@ -2835,10 +2835,16 @@
                     return !!following || !!pendingRequests.runStart || !!pendingRequests.runRecovery;
                 }
                 function runFeedback(run) { return run.ItemId ? 'ItemRunFeedback' : 'TaskFeedback'; }
+                function showRunPointer() {
+                    document.querySelector('#' + pointerFeedbackId).textContent = pointerFeedbackId === 'TaskFeedback'
+                        ? 'An item run is active. Follow it in Items.' : 'A library run is active. Follow it in Activity.';
+                    setFeedbackTone(pointerFeedbackId, 'neutral');
+                }
                 function clearRunPointer() {
-                    if (pointerFeedbackId === 'TaskFeedback') { updateActivitySettingsFeedback(); }
-                    else if (pointerFeedbackId) { document.querySelector('#' + pointerFeedbackId).textContent = ''; }
+                    var feedbackId = pointerFeedbackId;
                     pointerFeedbackId = null;
+                    if (feedbackId === 'TaskFeedback') { updateActivitySettingsFeedback(); }
+                    else if (feedbackId) { document.querySelector('#' + feedbackId).textContent = ''; }
                 }
                 function followRun(run) {
                     var summary = run.Summary;
@@ -2872,9 +2878,7 @@
                 function followRunFrom(feedbackId, run) {
                     if (feedbackId && feedbackId !== runFeedback(run)) {
                         pointerFeedbackId = feedbackId;
-                        document.querySelector('#' + feedbackId).textContent = run.ItemId
-                            ? 'An item run is active. Follow it in Items.' : 'A library run is active. Follow it in Activity.';
-                        setFeedbackTone(feedbackId, 'neutral');
+                        showRunPointer();
                     }
                     followRun(run);
                 }
@@ -3824,6 +3828,7 @@
                 function updateActivitySettingsFeedback() {
                     // Only library progress shares Activity's status with settings.
                     if (following && !following.ItemId) { return; }
+                    if (pointerFeedbackId === 'TaskFeedback') { showRunPointer(); return; }
                     setFeedbackTone('TaskFeedback', hasUnsavedChanges ? 'warning' : 'neutral');
                     document.querySelector('#TaskFeedback').textContent = hasUnsavedChanges
                         ? 'Save settings before running a preview.'

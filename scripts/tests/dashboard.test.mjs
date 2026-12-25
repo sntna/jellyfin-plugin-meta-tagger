@@ -4086,16 +4086,55 @@ test('the pointer moves to the item panel when a library run replaces the item r
     assert.equal(page.element('ItemRunFeedback').textContent, '');
 });
 
-test('the pointer to Items gives way to the unsaved settings warning when the item run ends', async () => {
+test('the pointer to Items stays during an unsaved edit and gives way to the settings warning when the item run ends', async () => {
     const page = await libraryStartPointingToItems();
     await page.edit('IsEnabled', false);
+    assert.equal(page.element('TaskFeedback').textContent, 'An item run is active. Follow it in Items.');
+    assert.equal(page.element('TaskFeedback').getAttribute('data-feedback-tone'), 'neutral');
     await page.respond('MetaTagger/RunHandles/single', itemFinished);
     assert.equal(page.element('TaskFeedback').textContent, 'Save settings before running a preview.');
     assert.equal(page.element('TaskFeedback').getAttribute('data-feedback-tone'), 'warning');
 });
 
-test('reopening the page forgets the pointer and keeps the settings status', async () => {
+test('the pointer to Items stays after Discard until the item run ends', async () => {
     const page = await libraryStartPointingToItems();
+    await page.edit('IsEnabled', false);
+    await page.click('DiscardSettingsButton');
+    await page.respond('MetaTagger/RunHandles/single', itemRunning);
+    assert.equal(page.element('TaskFeedback').textContent, 'An item run is active. Follow it in Items.');
+    await page.tick();
+    await page.respond('MetaTagger/RunHandles/single', itemFinished);
+    assert.equal(page.element('TaskFeedback').textContent, 'Ready to preview with saved settings.');
+});
+
+test('the pointer to Items stays after Save until the item run ends', async () => {
+    const page = await libraryStartPointingToItems();
+    await page.edit('IsEnabled', false);
+    await page.click('SaveSettingsButton');
+    await page.acceptSave();
+    await page.respond('MetaTagger/RunHandles/single', itemRunning);
+    assert.equal(page.element('TaskFeedback').textContent, 'An item run is active. Follow it in Items.');
+    await page.tick();
+    await page.respond('MetaTagger/RunHandles/single', itemFinished);
+    assert.equal(page.element('TaskFeedback').textContent, 'Tagging is off. Turn it on in Settings and save to run a preview.');
+});
+
+test('the pointer to Items stays after Discard while recovery looks for the run that is gone', async () => {
+    const page = await libraryStartPointingToItems();
+    await page.fail('MetaTagger/RunHandles/single', { status: 404 });
+    await page.edit('IsEnabled', false);
+    await page.click('DiscardSettingsButton');
+    assert.equal(page.element('TaskFeedback').textContent, 'An item run is active. Follow it in Items.');
+    await page.respond('MetaTagger/RunHandles/Current', null);
+    assert.equal(page.element('TaskFeedback').textContent, 'Ready to preview with saved settings.');
+});
+
+test('the pointer a failed library start leaves is forgotten when the page reopens', async () => {
+    const page = await readyDashboard();
+    await page.click('RunApplyButton');
+    await page.fail('MetaTagger/RunHandles/Apply');
+    await page.respond('MetaTagger/RunHandles/Current', itemRunning);
+    assert.equal(page.element('TaskFeedback').textContent, 'An item run is active. Follow it in Items.');
     await page.event('MetaTaggerConfigPage', 'pagehide');
     await page.event('MetaTaggerConfigPage', 'pageshow');
     await page.respond('MetaTagger/RunHandles/Current', null);
