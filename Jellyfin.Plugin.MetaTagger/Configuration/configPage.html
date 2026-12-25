@@ -2827,18 +2827,26 @@
                 });
                 var handles = 'MetaTagger/RunHandles/';
                 var following = null;
+                // The start panel that points to a run shown on the other panel.
+                var pointerFeedbackId = null;
                 var runTimer;
 
                 function runBusy() {
                     return !!following || !!pendingRequests.runStart || !!pendingRequests.runRecovery;
                 }
                 function runFeedback(run) { return run.ItemId ? 'ItemRunFeedback' : 'TaskFeedback'; }
+                function clearRunPointer() {
+                    if (pointerFeedbackId === 'TaskFeedback') { updateActivitySettingsFeedback(); }
+                    else if (pointerFeedbackId) { document.querySelector('#' + pointerFeedbackId).textContent = ''; }
+                    pointerFeedbackId = null;
+                }
                 function followRun(run) {
                     var summary = run.Summary;
                     var feedback = document.querySelector('#' + runFeedback(run));
                     var state = run.State;
                     if (summary) {
                         following = null;
+                        clearRunPointer();
                         delete pendingRequests.runStop;
                         if (run.ItemId) { displayItemRun(run); }
                         else {
@@ -2860,6 +2868,15 @@
                         setFeedbackTone('TaskFeedback', 'neutral');
                     }
                     runTimer = setTimeout(pollRun, 1000);
+                }
+                function followRunFrom(feedbackId, run) {
+                    if (feedbackId && feedbackId !== runFeedback(run)) {
+                        pointerFeedbackId = feedbackId;
+                        document.querySelector('#' + feedbackId).textContent = run.ItemId
+                            ? 'An item run is active. Follow it in Items.' : 'A library run is active. Follow it in Activity.';
+                        setFeedbackTone(feedbackId, 'neutral');
+                    }
+                    followRun(run);
                 }
                 function pollRun() {
                     if (!active || !following) { return; }
@@ -2885,11 +2902,7 @@
                             throw error;
                         });
                     }, function (run) {
-                        if (feedbackId !== runFeedback(run)) {
-                            document.querySelector('#' + feedbackId).textContent = run.ItemId
-                                ? 'An item run is active. Follow it in Items.' : 'A library run is active. Follow it in Activity.';
-                        }
-                        followRun(run);
+                        followRunFrom(feedbackId, run);
                     }, function () {
                         document.querySelector('#' + feedbackId).textContent = 'Checking for an existing run…';
                         recoverRun(feedbackId).then(function (accepted) { if (accepted) { loadRuns(); } });
@@ -3050,12 +3063,14 @@
                 });
                 function recoverRun(feedbackId) {
                     return runRequest('runRecovery', function () { return ApiClient.getJSON(ApiClient.getUrl(handles + 'Current')); }, function (run) {
-                        if (run && !run.Summary) { followRun(run); }
-                        else if (!feedbackId && run && run.ItemId) { displayItemRun(run); }
+                        if (run && !run.Summary) { followRunFrom(feedbackId, run); return; }
+                        clearRunPointer();
+                        if (!feedbackId && run && run.ItemId) { displayItemRun(run); }
                         else if (feedbackId) {
                             document.querySelector('#' + feedbackId).textContent = 'No active run was found. Check Earlier activity before you retry Apply.';
                         }
                     }, function () {
+                        clearRunPointer();
                         document.querySelector('#' + (feedbackId || 'TaskFeedback')).textContent = 'Current run unavailable. Reload to check again.';
                     });
                 }
@@ -4104,6 +4119,7 @@
                     searchTimer = null;
                     clearTimeout(runTimer);
                     following = null;
+                    pointerFeedbackId = null;
                     delete pendingRequests.runStart;
                     delete pendingRequests.runStop;
                     delete pendingRequests.runPoll;

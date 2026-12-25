@@ -3961,6 +3961,147 @@ test('a 409 follows the busy run handle without issuing another Apply', async ()
     assert.equal(page.sent('MetaTagger/RunHandles/busy').length, 1);
 });
 
+const busy = run => ({ status: 409, json: async () => run });
+const itemRunning = runningStatus({ RunId: 'single', ItemId: 'movie' });
+const itemFinished = runStatus({ RunId: 'single', ItemId: 'movie', ScopeLabel: 'One item', Summary: { RunId: 'single', WritesApplied: 1 } });
+
+test('a library start that meets an item run points to Items until that run ends', async () => {
+    const page = await readyDashboard();
+    await page.click('RunApplyButton');
+    await page.fail('MetaTagger/RunHandles/Apply', busy(itemRunning));
+    await page.tick();
+    await page.respond('MetaTagger/RunHandles/single', itemRunning);
+    assert.equal(page.element('TaskFeedback').textContent, 'An item run is active. Follow it in Items.');
+    assert.equal(page.element('ItemRunFeedback').textContent, 'Item movie. Applying current tags…');
+    await page.tick();
+    await page.respond('MetaTagger/RunHandles/single', itemFinished);
+    assert.equal(page.element('TaskFeedback').textContent, 'Ready to preview with saved settings.');
+    assert.equal(page.element('ItemRunFeedback').textContent, 'Item movie. Completed. Items updated: 1. Failures: 0.');
+});
+
+test('an item start that meets a library run points to Activity until that run ends', async () => {
+    const page = await readyDashboard();
+    await page.activate(page.element('PreviewChanges').children[0].children.at(-1));
+    await page.click('ApplyItemButton');
+    await page.fail('MetaTagger/RunHandles/Items/movie/Apply', busy(applying));
+    await page.tick();
+    await page.respond('MetaTagger/RunHandles/saved', { ...applying, ItemsScanned: 25 });
+    assert.equal(page.element('ItemRunFeedback').textContent, 'A library run is active. Follow it in Activity.');
+    assert.equal(page.element('TaskFeedback').textContent, 'Applying tags. Items checked: 25 · Items updated: 0');
+    await page.tick();
+    await page.respond('MetaTagger/RunHandles/saved', applied);
+    assert.equal(page.element('ItemRunFeedback').textContent, '');
+    assert.match(page.element('TaskFeedback').textContent, /^Completed\. .*Items updated: 1/);
+});
+
+test('a failed library start that finds an item run points to Items until that run ends', async () => {
+    const page = await readyDashboard();
+    await page.click('RunApplyButton');
+    await page.fail('MetaTagger/RunHandles/Apply');
+    assert.equal(page.element('TaskFeedback').textContent, 'Checking for an existing run…');
+    await page.respond('MetaTagger/RunHandles/Current', itemRunning);
+    assert.equal(page.element('TaskFeedback').textContent, 'An item run is active. Follow it in Items.');
+    assert.equal(page.element('TaskFeedback').getAttribute('data-feedback-tone'), 'neutral');
+    await page.tick();
+    await page.respond('MetaTagger/RunHandles/single', itemFinished);
+    assert.equal(page.element('TaskFeedback').textContent, 'Ready to preview with saved settings.');
+    assert.equal(page.element('ItemRunFeedback').textContent, 'Item movie. Completed. Items updated: 1. Failures: 0.');
+});
+
+test('a failed item start that finds a library run points to Activity until that run ends', async () => {
+    const page = await readyDashboard();
+    await page.activate(page.element('PreviewChanges').children[0].children.at(-1));
+    await page.click('ApplyItemButton');
+    await page.fail('MetaTagger/RunHandles/Items/movie/Apply');
+    assert.equal(page.element('ItemRunFeedback').textContent, 'Checking for an existing run…');
+    await page.respond('MetaTagger/RunHandles/Current', applying);
+    assert.equal(page.element('ItemRunFeedback').textContent, 'A library run is active. Follow it in Activity.');
+    assert.equal(page.element('ItemRunFeedback').getAttribute('data-feedback-tone'), 'neutral');
+    await page.tick();
+    await page.respond('MetaTagger/RunHandles/saved', applied);
+    assert.equal(page.element('ItemRunFeedback').textContent, '');
+    assert.match(page.element('TaskFeedback').textContent, /^Completed\. .*Items updated: 1/);
+});
+
+// Each start leaves a pointer on its own panel while the page follows a run shown on the other panel.
+async function libraryStartPointingToItems() {
+    const page = await readyDashboard();
+    await page.click('RunApplyButton');
+    await page.fail('MetaTagger/RunHandles/Apply', busy(itemRunning));
+    await page.tick();
+    return page;
+}
+async function itemStartPointingToActivity() {
+    const page = await readyDashboard();
+    await page.activate(page.element('PreviewChanges').children[0].children.at(-1));
+    await page.click('ApplyItemButton');
+    await page.fail('MetaTagger/RunHandles/Items/movie/Apply', busy(applying));
+    await page.tick();
+    return page;
+}
+
+test('the pointer to Items clears when the item run is gone and no run is current', async () => {
+    const page = await libraryStartPointingToItems();
+    await page.fail('MetaTagger/RunHandles/single', { status: 404 });
+    await page.respond('MetaTagger/RunHandles/Current', null);
+    assert.equal(page.element('TaskFeedback').textContent, 'Ready to preview with saved settings.');
+    assert.equal(page.element('ItemRunFeedback').textContent, 'No active run was found. Check Earlier activity before you retry Apply.');
+});
+
+test('the pointer to Activity clears when the library run is gone and no run is current', async () => {
+    const page = await itemStartPointingToActivity();
+    await page.fail('MetaTagger/RunHandles/saved', { status: 404 });
+    await page.respond('MetaTagger/RunHandles/Current', null);
+    assert.equal(page.element('ItemRunFeedback').textContent, '');
+    assert.equal(page.element('TaskFeedback').textContent, 'No active run was found. Check Earlier activity before you retry Apply.');
+});
+
+test('the pointer to Items clears when the item run is gone and the current run is unavailable', async () => {
+    const page = await libraryStartPointingToItems();
+    await page.fail('MetaTagger/RunHandles/single', { status: 404 });
+    await page.fail('MetaTagger/RunHandles/Current');
+    assert.equal(page.element('TaskFeedback').textContent, 'Ready to preview with saved settings.');
+    assert.equal(page.element('ItemRunFeedback').textContent, 'Current run unavailable. Reload to check again.');
+});
+
+test('the pointer to Items stays when another item run replaces the one that is gone', async () => {
+    const page = await libraryStartPointingToItems();
+    await page.fail('MetaTagger/RunHandles/single', { status: 404 });
+    await page.respond('MetaTagger/RunHandles/Current', runningStatus({ RunId: 'next', ItemId: 'episode' }));
+    assert.equal(page.element('TaskFeedback').textContent, 'An item run is active. Follow it in Items.');
+    await page.tick();
+    await page.respond('MetaTagger/RunHandles/next', runStatus({ RunId: 'next', ItemId: 'episode', Summary: { RunId: 'next', WritesApplied: 1 } }));
+    assert.equal(page.element('TaskFeedback').textContent, 'Ready to preview with saved settings.');
+});
+
+test('the pointer moves to the item panel when a library run replaces the item run that is gone', async () => {
+    const page = await libraryStartPointingToItems();
+    await page.fail('MetaTagger/RunHandles/single', { status: 404 });
+    await page.respond('MetaTagger/RunHandles/Current', { ...applying, ItemsScanned: 25 });
+    assert.equal(page.element('TaskFeedback').textContent, 'Applying tags. Items checked: 25 · Items updated: 0');
+    assert.equal(page.element('ItemRunFeedback').textContent, 'A library run is active. Follow it in Activity.');
+    await page.tick();
+    await page.respond('MetaTagger/RunHandles/saved', applied);
+    assert.match(page.element('TaskFeedback').textContent, /^Completed\. .*Items updated: 1/);
+    assert.equal(page.element('ItemRunFeedback').textContent, '');
+});
+
+test('the pointer to Items gives way to the unsaved settings warning when the item run ends', async () => {
+    const page = await libraryStartPointingToItems();
+    await page.edit('IsEnabled', false);
+    await page.respond('MetaTagger/RunHandles/single', itemFinished);
+    assert.equal(page.element('TaskFeedback').textContent, 'Save settings before running a preview.');
+    assert.equal(page.element('TaskFeedback').getAttribute('data-feedback-tone'), 'warning');
+});
+
+test('reopening the page forgets the pointer and keeps the settings status', async () => {
+    const page = await libraryStartPointingToItems();
+    await page.event('MetaTaggerConfigPage', 'pagehide');
+    await page.event('MetaTaggerConfigPage', 'pageshow');
+    await page.respond('MetaTagger/RunHandles/Current', null);
+    assert.equal(page.element('TaskFeedback').textContent, 'Loading settings…');
+});
+
 test('reopening after item Apply finishes replaces the old running message with confirmed writes', async () => {
     const page = await readyDashboard();
     await page.activate(page.element('PreviewChanges').children[0].children.at(-1));
