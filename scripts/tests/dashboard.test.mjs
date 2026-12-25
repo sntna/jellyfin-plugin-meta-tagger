@@ -162,7 +162,7 @@ function dashboard() {
             return found;
         },
         async respond(kind, value) { this.request(kind).resolve(value); await flush(); },
-        async fail(kind) { this.request(kind).reject(new Error('Injected request failure')); await flush(); },
+        async fail(kind, error = new Error('Injected request failure')) { this.request(kind).reject(error); await flush(); },
         async acceptSave(server = {}) {
             const save = this.request('MetaTagger/Settings');
             save.resolve(storedSettings(save, server));
@@ -3887,6 +3887,53 @@ test('an unconfirmed Apply with no current run reloads the Earlier activity it i
     assert.equal(page.element('RunsFeedback').textContent, 'Latest 1 runs. Up to 20 runs are retained.');
     assert.equal(page.element('OverviewOutcome').textContent, 'Apply tag changes · Completed');
 });
+
+for (const [scope, itemId, feedbackId] of [['library', undefined, 'TaskFeedback'], ['item', 'movie', 'ItemRunFeedback']]) {
+    async function followedRun() {
+        const page = dashboard();
+        await page.event('MetaTaggerConfigPage', 'pageshow');
+        await page.respond('MetaTagger/RunHandles/Current', runningStatus({ RunId: 'followed', ItemId: itemId }));
+        await page.respond('load-settings', { IsEnabled: true });
+        assert.equal(page.element('RunsFeedback').textContent, 'Earlier activity loads when the current run ends.');
+        await page.tick();
+        return page;
+    }
+
+    test('a followed ' + scope + ' run that is gone with no current run reloads Earlier activity', async () => {
+        const page = await followedRun();
+        await page.fail('MetaTagger/RunHandles/followed', { status: 404 });
+        assert.equal(page.sent('MetaTagger/Runs').length, 0);
+        await page.respond('MetaTagger/RunHandles/Current', null);
+        assert.equal(page.element(feedbackId).textContent, 'No active run was found. Check Earlier activity before you retry Apply.');
+        assert.equal(page.sent('MetaTagger/Runs').length, 1);
+        await page.respond('MetaTagger/Runs', [runView({ RunId: 'followed' })]);
+        assert.equal(page.element('RunsFeedback').textContent, 'Latest 1 runs. Up to 20 runs are retained.');
+        assert.equal(page.element('RunFeed').children.length, 1);
+        assert.match(feedToggle(page, 'followed').textContent, /Completed/);
+    });
+
+    test('a followed ' + scope + ' run whose status is unavailable keeps following without reading Earlier activity', async () => {
+        const page = await followedRun();
+        await page.fail('MetaTagger/RunHandles/followed', { status: 500 });
+        assert.equal(page.element(feedbackId).textContent, 'Run status unavailable. Retrying…');
+        assert.equal(page.sent('MetaTagger/RunHandles/Current').length, 1);
+        assert.equal(page.sent('MetaTagger/Runs').length, 0);
+        await page.tick();
+        assert.equal(page.sent('MetaTagger/RunHandles/followed').length, 2);
+    });
+
+    test('a followed ' + scope + ' run that is gone while another runs reads Earlier activity only when that run ends', async () => {
+        const page = await followedRun();
+        await page.fail('MetaTagger/RunHandles/followed', { status: 404 });
+        await page.respond('MetaTagger/RunHandles/Current', runningStatus({ RunId: 'next', ItemId: itemId }));
+        assert.equal(page.sent('MetaTagger/Runs').length, 0);
+        assert.equal(page.element('RunsFeedback').textContent, 'Earlier activity loads when the current run ends.');
+        await page.tick();
+        await page.respond('MetaTagger/RunHandles/next', runStatus({ RunId: 'next', ItemId: itemId, Summary: { RunId: 'next', WritesApplied: 1 } }));
+        assert.match(page.element(feedbackId).textContent, /Items updated: 1/);
+        assert.equal(page.sent('MetaTagger/Runs').length, 1);
+    });
+}
 
 test('stop targets the scheduled run handle returned by Current', async () => {
     const page = dashboard();
