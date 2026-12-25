@@ -22,16 +22,23 @@ public sealed partial class MetaTaggerRunnerTests
         {
             var files = Directory.GetFiles(_directory, "*", SearchOption.AllDirectories);
             Assert.NotEmpty(files);
-            foreach (var file in files) { File.SetLastAccessTimeUtc(file, DateTime.UnixEpoch); }
-            var current = Assert.IsType<MetaTaggerRunStatus>(runner.GetCurrentRun());
-            Assert.Equal("Running", current.State);
-            var controller = new MetaTaggerDashboardController(store, () => config, runner);
-            var conflict = Assert.IsType<ConflictObjectResult>(controller.StartItemApply(item.Id).Result);
-            Assert.Equal(current.RunId, Assert.IsType<MetaTaggerRunStatus>(conflict.Value).RunId);
-            var status = await Task.Run(() => controller.GetRunStatus(current.RunId)).WaitAsync(AsyncTestTimeout);
-            Assert.Equal(1, status.Value!.ItemsScanned);
-            Assert.Equal(1, status.Value.WritesApplied);
-            Assert.All(files, file => Assert.Equal(DateTime.UnixEpoch, File.GetLastAccessTimeUtc(file)));
+            MetaTaggerRunStatus current;
+            var locks = new List<FileStream>();
+            try
+            {
+                // Lock before the first status call. Reading a locked file throws IOException on any mount.
+                foreach (var file in files) { locks.Add(new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None)); }
+                current = Assert.IsType<MetaTaggerRunStatus>(runner.GetCurrentRun());
+                Assert.Equal("Running", current.State);
+                var controller = new MetaTaggerDashboardController(store, () => config, runner);
+                var conflict = Assert.IsType<ConflictObjectResult>(controller.StartItemApply(item.Id).Result);
+                Assert.Equal(current.RunId, Assert.IsType<MetaTaggerRunStatus>(conflict.Value).RunId);
+                var status = await Task.Run(() => controller.GetRunStatus(current.RunId)).WaitAsync(AsyncTestTimeout);
+                Assert.Equal("Running", status.Value!.State);
+                Assert.Equal(1, status.Value.ItemsScanned);
+                Assert.Equal(1, status.Value.WritesApplied);
+            }
+            finally { locks.ForEach(handle => handle.Dispose()); }
             Assert.True(runner.CancelRun(current.RunId));
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => task.WaitAsync(AsyncTestTimeout));
             Assert.Equal("Cancelled", runner.GetRunStatus(current.RunId)?.State);
