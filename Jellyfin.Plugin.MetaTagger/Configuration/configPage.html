@@ -3729,7 +3729,7 @@
                     var libraryBusy = runBusy();
                     document.querySelector('#RefreshRunsButton').disabled = libraryBusy;
                     document.querySelector('#SaveApplyButton').disabled = document.querySelector('#SaveApplyButton').disabled || libraryBusy;
-                    document.querySelector('#SaveApplyFeedback').textContent = libraryBusy ? 'Wait for the current library run before using Save & apply tags now.' : '';
+                    document.querySelector('#SaveApplyFeedback').textContent = libraryBusy ? 'Wait for the current run before using Save & apply tags now.' : '';
                     MetaTaggerConfig.fields.concat(['EarlierInstallationChoice']).forEach(function (field) {
                         document.querySelector('#' + field).disabled = !active || !settingsLoaded;
                     });

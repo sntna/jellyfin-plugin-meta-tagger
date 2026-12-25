@@ -2171,7 +2171,24 @@ test('Save and Apply cannot silently save during a pending or running library ch
     await page.respond('MetaTagger/RunHandles/Preview', checking);
     await page.tick();
     assert.equal(page.element('SaveApplyButton').disabled, true);
-    assert.match(page.element('SaveApplyFeedback').textContent, /Wait for the current library run/);
+    assert.match(page.element('SaveApplyFeedback').textContent, /Wait for the current run/);
+});
+
+test('Save and Apply waits for the current run while an item run starts and runs', async () => {
+    const page = await readyDashboard();
+    await page.activate(page.element('PreviewChanges').children[0].children.at(-1));
+    await page.click('ApplyItemButton');
+    assert.equal(page.element('SaveApplyButton').disabled, true);
+    assert.match(page.element('SaveApplyFeedback').textContent, /current run/i);
+    assert.doesNotMatch(page.element('SaveApplyFeedback').textContent, /library/i);
+    await page.respond('MetaTagger/RunHandles/Items/movie/Apply', runningStatus({ RunId: 'run', ItemId: 'movie' }));
+    assert.equal(page.element('SaveApplyButton').disabled, true);
+    assert.match(page.element('SaveApplyFeedback').textContent, /current run/i);
+    assert.doesNotMatch(page.element('SaveApplyFeedback').textContent, /library/i);
+    await page.tick();
+    await page.respond('MetaTagger/RunHandles/run', runStatus({ RunId: 'run', ItemId: 'movie', ScopeLabel: 'One item', Summary: { RunId: 'run', WritesApplied: 1 } }));
+    assert.equal(page.element('SaveApplyButton').disabled, false);
+    assert.equal(page.element('SaveApplyFeedback').textContent, '');
 });
 
 test('a late Stop failure cannot overwrite confirmed item writes', async () => {
