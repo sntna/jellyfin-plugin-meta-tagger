@@ -465,7 +465,8 @@ public sealed partial class MetaTaggerRunner
         }
     }
 
-    // A tag the cycle passed stops waiting once it is recorded, removed or protected.
+    // A tag the cycle passed stops waiting once it is recorded, removed or protected. A person can change the item
+    // after the run listed or passed it, so only the item as it is now decides.
     private bool ClaimWaits(LibraryItemContext context, Dictionary<string, BaseItem> itemsById, MetaTaggerRunRecord record,
         CancellationToken cancellationToken)
     {
@@ -473,17 +474,11 @@ public sealed partial class MetaTaggerRunner
         var unverified = false;
         foreach (var (itemId, noted) in context.Cycle.WaitingTags)
         {
-            if (!itemsById.TryGetValue(itemId, out var listed)) { continue; }
+            var certain = noted.Length > 0;
+            // One uncertain tag is enough for the instruction.
+            if ((unverified && !certain) || !itemsById.TryGetValue(itemId, out var listed)) { continue; }
             var entry = context.Cycle.Records.Items.GetValueOrDefault(itemId);
-            if (noted.Length == 0)
-            {
-                unverified |= !IsMetadataLocked(listed) && !HasSkipControl(listed, format)
-                    && UnrecordedTags(listed.Tags, entry, format).Length > 0;
-                continue;
-            }
-
-            var tags = noted.Except(entry?.LastAppliedTags ?? [], StringComparer.OrdinalIgnoreCase).ToArray();
-            if (tags.Length == 0) { continue; }
+            if (certain && !noted.Except(entry?.LastAppliedTags ?? [], StringComparer.OrdinalIgnoreCase).Any()) { continue; }
 
             cancellationToken.ThrowIfCancellationRequested();
             // The cycle already used its item allowance. Only elapsed time applies here.
@@ -496,12 +491,10 @@ public sealed partial class MetaTaggerRunner
 
             try
             {
-                if (_host.GetItem(listed.Id) is { } item && !IsMetadataLocked(item)
-                    && !HasSkipControl(item, format)
-                    && tags.Intersect(item.Tags ?? [], StringComparer.OrdinalIgnoreCase).Any())
-                {
-                    return true;
-                }
+                if (_host.GetItem(listed.Id) is not { } item || IsMetadataLocked(item) || HasSkipControl(item, format)) { continue; }
+                var tags = UnrecordedTags(item.Tags, entry, format);
+                if (tags.Intersect(noted, StringComparer.OrdinalIgnoreCase).Any()) { return true; }
+                unverified |= !certain && tags.Length > 0;
             }
             catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
@@ -511,9 +504,11 @@ public sealed partial class MetaTaggerRunner
                 {
                     ItemId = itemId, Name = listed.Name, ItemType = listed.GetType().Name, Outcome = "Failed",
                     WriteOutcome = "NotAttempted", OwnershipOutcome = "NotApplicable", KeptTags = [.. listed.Tags ?? []],
-                    Reason = "Jellyfin could not read this item to check its waiting tags. Next scheduled run stays on. Check the server log."
+                    Reason = "Jellyfin could not read this item to check its waiting tags. Check the server log."
+                        + (certain ? " Next scheduled run stays on." : string.Empty)
                 });
-                return true;
+                if (certain) { return true; }
+                unverified = true;
             }
         }
 

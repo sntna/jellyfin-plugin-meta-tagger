@@ -158,23 +158,23 @@ public sealed partial class MetaTaggerRunner
                     item = host.GetItem(item.Id)
                         ?? throw new InvalidOperationException("The queued item is no longer available.");
                     originalTags = [.. item.Tags ?? []];
+                    NoteWaitingTags(library!.Context, item);
                     if (IsMetadataLocked(item))
                     {
                         summary.ItemsSkippedLocked++;
                         return Complete("Protected", item.IsLocked
                             ? "Jellyfin metadata lock protects this item." : "Jellyfin metadata lock on Tags protects this item.");
                     }
-                    var rules = library!.Context.Plan.Rules;
+                    var rules = library.Context.Plan.Rules;
                     if (HasSkipControl(item, rules.Format))
                     {
                         summary.ItemsSkippedManual++;
                         return Complete("Protected", "Skipped because this item has a manual skip tag or its older lock alias.");
                     }
-                    if (library!.Context.Eligibility is { } snapshot)
+                    if (library.Context.Eligibility is { } snapshot)
                     {
                         state.Items.TryGetValue(cycle.Current!, out var entry);
                         eligibility = snapshot.Decide(item, entry);
-                        NoteWaitingTags(library.Context, item);
                         if (!options.PreviewOnly && eligibility != GenerationItemEligibility.Eligible)
                         {
                             if (eligibility == GenerationItemEligibility.BackfillRequired) { summary.ItemsSkippedBaseline++; }

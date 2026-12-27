@@ -551,6 +551,106 @@ public sealed partial class MetaTaggerRunnerTests
         Assert.Empty(await LatestGuidanceAsync());
     }
 
+    // The run lists its items once. A person can change an item before the last check.
+    [Theory]
+    [InlineData("lock removed", false, true)]
+    [InlineData("lock removed", true, true)]
+    [InlineData("skip tag removed", false, true)]
+    [InlineData("skip tag removed", true, true)]
+    [InlineData("lock added", false, false)]
+    [InlineData("skip tag added", false, false)]
+    [InlineData("tag removed", false, false)]
+    [InlineData("item deleted", false, false)]
+    public async Task NextRunClaim_SaysToRunApplyFirstByTheItemAsItIsWhenTheCycleEnds(string change, bool previewOnly, bool says)
+    {
+        var (configuration, host, item) = await UpgradedCycleThatPassedARecordedItemAsync(previewOnly);
+        var listed = new Movie { Id = item.Id, Genres = item.Genres, Tags = item.Tags, IsLocked = change == "lock removed" };
+        if (change == "skip tag removed") { listed.Tags = [.. item.Tags, "manual:tagger:skip"]; }
+        item.IsLocked = change == "lock added";
+        if (change == "skip tag added") { item.Tags = [.. item.Tags, "manual:tagger:skip"]; }
+        if (change == "tag removed") { item.Tags = ["meta:genre:drama"]; }
+        var last = host.CurrentItems[1];
+        host = new InMemoryMetaTaggerHost(configuration, [listed, last]) { CurrentItems = change == "item deleted" ? [last] : [item, last] };
+
+        await RunDailyTaskAsync(host);
+
+        Assert.False(configuration.ClaimExistingGeneratedTagsOnNextRun);
+        Assert.Equal(says ? ["EarlierTagsUnverified"] : [], await LatestGuidanceAsync());
+    }
+
+    [Fact]
+    public async Task NextRunClaim_SaysToRunApplyFirstWhenTheLastCheckCannotReadTheItem()
+    {
+        var (configuration, host, item) = await UpgradedCycleThatPassedARecordedItemAsync();
+        host.BeforeLookup = id => { if (id == item.Id) { throw new IOException("Injected lookup failure."); } };
+
+        await RunDailyTaskAsync(host);
+
+        Assert.False(configuration.ClaimExistingGeneratedTagsOnNextRun);
+        Assert.Equal(["PartialFailure", "EarlierTagsUnverified"], await LatestGuidanceAsync());
+        var store = new MetaTaggerStateStore(_directory);
+        var run = await store.LoadRunAsync((await store.LoadRunsAsync(CancellationToken.None))[0].RunId, CancellationToken.None);
+        var failed = Assert.Single(run!.Items, row => row.Outcome == "Failed");
+        Assert.Equal(item.Id.ToString("N"), failed.ItemId);
+        Assert.DoesNotContain("stays on", failed.Reason);
+    }
+
+    [Fact]
+    public async Task NextRunClaim_StopsReadingUncertainItemsOnceOneNeedsApplyFirst()
+    {
+        var (configuration, host, first) = SplitCycleWithAWaitingItem();
+        configuration.MaxItemsPerRun = 2;
+        var second = new Movie { Id = new Guid(3, 0, 0, new byte[8]), Genres = ["Drama"], Tags = ["meta:genre:old"] };
+        var last = new Movie { Id = new Guid(4, 0, 0, new byte[8]), IsLocked = true };
+        host = new InMemoryMetaTaggerHost(configuration, [first, second, last]);
+        await RunDailyTaskAsync(host);
+        await KeepOnlyVersion020CursorFieldsAsync();
+        await CreateRunner(host).ApplyItemAsync(first.Id, CancellationToken.None);
+        await CreateRunner(host).ApplyItemAsync(second.Id, CancellationToken.None);
+        var read = new List<Guid>();
+        host.BeforeLookup = read.Add;
+
+        await RunDailyTaskAsync(host);
+
+        Assert.Equal(["EarlierTagsUnverified"], await LatestGuidanceAsync());
+        Assert.Equal([last.Id, first.Id], read);
+    }
+
+    [Fact]
+    public async Task NextRunClaim_SaysToRunApplyFirstInTheNextRunWhenTheLastCheckRanOutOfTime()
+    {
+        var (configuration, host, item) = await UpgradedCycleThatPassedARecordedItemAsync();
+        configuration.MaxRunMinutes = 1;
+        var clock = new ItemApprovalClock();
+        host.BeforeLookup = _ => clock.UtcNow += TimeSpan.FromMinutes(1);
+        await CreateRunner(host, clock: clock).RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), CancellationToken.None);
+        host.BeforeLookup = null;
+        Assert.True(configuration.ClaimExistingGeneratedTagsOnNextRun);
+
+        await RunDailyTaskAsync(host);
+
+        Assert.False(configuration.ClaimExistingGeneratedTagsOnNextRun);
+        Assert.Contains("meta:genre:old", item.Tags);
+        Assert.Equal(["EarlierTagsUnverified"], await LatestGuidanceAsync());
+    }
+
+    [Theory]
+    [InlineData("lock")]
+    [InlineData("skip tag")]
+    public async Task NextRunClaim_StaysOnWhenProtectionIsRemovedAfterTheCyclePassedTheItem(string protection)
+    {
+        var (configuration, host, waiting) = SplitCycleWithAWaitingItem();
+        waiting.IsLocked = protection == "lock";
+        if (protection == "skip tag") { waiting.Tags = ["meta:genre:old", "manual:tagger:skip"]; }
+        await RunDailyTaskAsync(host);
+        waiting.IsLocked = false;
+        waiting.Tags = ["meta:genre:old"];
+
+        await RunDailyTaskAsync(host);
+
+        Assert.True(configuration.ClaimExistingGeneratedTagsOnNextRun);
+    }
+
     [Fact]
     public async Task NextRunClaim_StaysOnWhenAnEveryLibraryRunPassedTheItemInItsCycle()
     {
@@ -583,8 +683,12 @@ public sealed partial class MetaTaggerRunnerTests
         await RunDailyTaskAsync(host);
         await CreateRunner(host).ApplyItemAsync(waiting.Id, CancellationToken.None);
         if (enteredBeforeTheCycleEnds) { waiting.Tags = ["meta:genre:drama", "meta:genre:hand-entered"]; }
+        // The records already show that nothing waits, so the run does not read the item again.
+        host.BeforeLookup = id => { if (id == waiting.Id) { throw new IOException("Injected lookup failure."); } };
 
         await RunDailyTaskAsync(host);
+        Assert.False(configuration.ClaimExistingGeneratedTagsOnNextRun);
+        host.BeforeLookup = null;
         waiting.Tags = ["meta:genre:drama", "meta:genre:hand-entered"];
         configuration.MaxItemsPerRun = 0;
         await RunDailyTaskAsync(host);
@@ -595,6 +699,7 @@ public sealed partial class MetaTaggerRunnerTests
 
     [Theory]
     [InlineData("tag removed")]
+    [InlineData("tag replaced")]
     [InlineData("item locked")]
     [InlineData("skip tag added")]
     [InlineData("item deleted")]
@@ -605,6 +710,7 @@ public sealed partial class MetaTaggerRunnerTests
         waiting.Tags = change switch
         {
             "tag removed" => ["Favorite"],
+            "tag replaced" => ["meta:genre:hand-entered"],
             "skip tag added" => ["meta:genre:old", "manual:tagger:skip"],
             _ => waiting.Tags
         };
@@ -614,6 +720,7 @@ public sealed partial class MetaTaggerRunnerTests
         await RunDailyTaskAsync(host);
 
         Assert.False(configuration.ClaimExistingGeneratedTagsOnNextRun);
+        Assert.Empty(await LatestGuidanceAsync());
     }
 
     // Lookups 1 and 2 visit the queue. Lookup 3 checks the waiting item again when the cycle ends.
@@ -633,7 +740,9 @@ public sealed partial class MetaTaggerRunnerTests
         var summary = (await store.LoadSummaryAsync(CancellationToken.None))!;
         Assert.Equal(("Partial failure", 1, 2, 0), (summary.Outcome, summary.Failures, summary.ItemsScanned, summary.ItemsRemaining));
         var run = await store.LoadRunAsync(Assert.Single(await store.LoadRunsAsync(CancellationToken.None)).RunId, CancellationToken.None);
-        Assert.Equal(waiting.Id.ToString("N"), Assert.Single(run!.Items, item => item.Outcome == "Failed").ItemId);
+        var failed = Assert.Single(run!.Items, item => item.Outcome == "Failed");
+        Assert.Equal(waiting.Id.ToString("N"), failed.ItemId);
+        Assert.Equal(failedLookup == 3, failed.Reason!.Contains("Next scheduled run stays on.", StringComparison.Ordinal));
         Assert.True(configuration.ClaimExistingGeneratedTagsOnNextRun);
     }
 
@@ -787,6 +896,17 @@ public sealed partial class MetaTaggerRunnerTests
         var waiting = new Movie { Id = new Guid(1, 0, 0, new byte[8]), Genres = ["Drama"], Tags = ["meta:genre:old"] };
         var last = new Movie { Id = new Guid(2, 0, 0, new byte[8]), Tags = ["manual:tagger:skip"] };
         return (configuration, new InMemoryMetaTaggerHost(configuration, [waiting, last]), waiting);
+    }
+
+    // 0.2.0 skipped the item for backfill. Item Apply then recorded meta:genre:drama, and meta:genre:old is still unrecorded.
+    private async Task<(PluginConfiguration Configuration, InMemoryMetaTaggerHost Host, Movie Item)> UpgradedCycleThatPassedARecordedItemAsync(bool previewOnly = false)
+    {
+        var cycle = SplitCycleWithAWaitingItem();
+        cycle.Configuration.PreviewOnly = previewOnly;
+        await RunDailyTaskAsync(cycle.Host);
+        await KeepOnlyVersion020CursorFieldsAsync();
+        await CreateRunner(cycle.Host).ApplyItemAsync(cycle.Waiting.Id, CancellationToken.None);
+        return cycle;
     }
 
     private async Task KeepOnlyVersion020CursorFieldsAsync()
