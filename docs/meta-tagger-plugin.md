@@ -164,8 +164,9 @@ between post-scan runs is 30 minutes.
 - **Items to check per run** offers **New or changed items** to skip items whose
   metadata, tags, and settings match the plugin records, or **All selected item
   types** to recheck them. Both respect Jellyfin locks, skip tags, and run limits.
-  Preview, Apply, and runs after library scans use this choice. A next-run
-  action can override it for the daily Generate metadata tags task.
+  Preview, Apply, Generate metadata tags, and runs after library scans use this
+  choice. A next-run action can override it for the daily Generate metadata tags
+  task.
 - **Preview scheduled and post-scan runs** keeps tags unchanged during Generate metadata tags,
   Check all items for metadata tag changes, and runs after library scans. Clear
   the checkbox to let these runs apply changes. Preview metadata tag changes
