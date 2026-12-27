@@ -833,6 +833,115 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
     }
 
     [Fact]
+    public async Task Cleanup_SingleItem_PreviewAndApplyLoadThatItemInsteadOfTheLibrary()
+    {
+        var target = WritableMovie("01010101-0101-0101-0101-010101010101", "Animation");
+        var other = WritableMovie("02020202-0202-0202-0202-020202020202", "Drama");
+        target.Tags = ["meta:genre:animation", "Favorite"];
+        other.Tags = ["meta:genre:drama"];
+        var store = await StoreWithRecordedTagsAsync(target, "meta:genre:animation");
+        var host = new InMemoryMetaTaggerHost(ConfigurationWithNoItemTypes(), [target, other]);
+        var lookups = new HashSet<Guid>();
+        host.BeforeLookup = id => lookups.Add(id);
+        var runner = CreateRunner(host, store);
+
+        var preview = await runner.PreviewCleanupAsync(target.Id, new NoOpProgress(), CancellationToken.None);
+
+        Assert.Empty(host.Queries);
+        Assert.Equal(target.Id, Assert.Single(lookups));
+        Assert.Equal(["meta:genre:animation"], Assert.Single(preview.Changes).RemovedTags);
+        lookups.Clear();
+
+        var applied = await runner.ApplyCleanupAsync(preview.Token!, new NoOpProgress(), CancellationToken.None);
+
+        Assert.Empty(host.Queries);
+        Assert.Equal(target.Id, Assert.Single(lookups));
+        Assert.Equal(1, applied.WritesApplied);
+        Assert.Equal(["Favorite"], target.Tags);
+        Assert.Equal(["meta:genre:drama"], other.Tags);
+    }
+
+    [Theory]
+    [InlineData(typeof(MediaBrowser.Controller.Entities.TV.Series))]
+    [InlineData(typeof(MediaBrowser.Controller.Entities.TV.Episode))]
+    [InlineData(typeof(Video))]
+    public async Task Cleanup_SingleItemOfOtherSupportedType_PreviewsItsRecordedTags(Type itemType)
+    {
+        var item = (BaseItem)Activator.CreateInstance(itemType)!;
+        item.Id = Guid.Parse("01010101-0101-0101-0101-010101010101");
+        item.Tags = ["meta:genre:animation"];
+        var store = await StoreWithRecordedTagsAsync(item, "meta:genre:animation");
+        var runner = CreateRunner(new InMemoryMetaTaggerHost(ConfigurationWithNoItemTypes(), [item]), store);
+
+        var preview = await runner.PreviewCleanupAsync(item.Id, new NoOpProgress(), CancellationToken.None);
+
+        Assert.Equal(["meta:genre:animation"], Assert.Single(preview.Changes).RemovedTags);
+    }
+
+    [Theory]
+    [InlineData(typeof(MediaBrowser.Controller.Entities.Audio.Audio))]
+    [InlineData(typeof(MusicVideo))]
+    [InlineData(typeof(Trailer))]
+    public async Task Cleanup_SingleItemOfUnsupportedType_ReturnsEmptyResult(Type itemType)
+    {
+        var item = (BaseItem)Activator.CreateInstance(itemType)!;
+        item.Id = Guid.Parse("01010101-0101-0101-0101-010101010101");
+        item.Tags = ["meta:genre:animation"];
+        var store = await StoreWithRecordedTagsAsync(item, "meta:genre:animation", "meta:genre:missing");
+        var runner = CreateRunner(new InMemoryMetaTaggerHost(ConfigurationWithNoItemTypes(), [item]), store);
+
+        var preview = await runner.PreviewCleanupAsync(item.Id, new NoOpProgress(), CancellationToken.None);
+
+        AssertEmptyRemoval(preview);
+    }
+
+    [Fact]
+    public async Task Cleanup_SingleItemWithoutRecordedTags_ReturnsEmptyResult()
+    {
+        var item = WritableMovie("01010101-0101-0101-0101-010101010101", "Animation");
+        var other = WritableMovie("02020202-0202-0202-0202-020202020202", "Drama");
+        item.Tags = ["meta:genre:animation"];
+        other.Tags = ["meta:genre:drama"];
+        var store = await StoreWithRecordedTagsAsync(other, "meta:genre:drama");
+        var runner = CreateRunner(new InMemoryMetaTaggerHost(ConfigurationWithNoItemTypes(), [item, other]), store);
+
+        var preview = await runner.PreviewCleanupAsync(item.Id, new NoOpProgress(), CancellationToken.None);
+
+        AssertEmptyRemoval(preview);
+    }
+
+    [Fact]
+    public async Task Cleanup_UnknownSingleItem_ReturnsEmptyResultEvenWithRecordedTags()
+    {
+        var removed = WritableMovie("01010101-0101-0101-0101-010101010101", "Animation");
+        var store = await StoreWithRecordedTagsAsync(removed, "meta:genre:animation");
+        var runner = CreateRunner(new InMemoryMetaTaggerHost(ConfigurationWithNoItemTypes()), store);
+
+        var preview = await runner.PreviewCleanupAsync(removed.Id, new NoOpProgress(), CancellationToken.None);
+
+        AssertEmptyRemoval(preview);
+    }
+
+    [Fact]
+    public async Task Cleanup_SingleItemDeletedAfterPreview_AppliesNothingWithoutFailure()
+    {
+        var item = WritableMovie("01010101-0101-0101-0101-010101010101", "Animation");
+        item.Tags = ["meta:genre:animation"];
+        var store = await StoreWithRecordedTagsAsync(item, "meta:genre:animation");
+        var host = new InMemoryMetaTaggerHost(ConfigurationWithNoItemTypes(), [item]);
+        var runner = CreateRunner(host, store);
+        var preview = await runner.PreviewCleanupAsync(item.Id, new NoOpProgress(), CancellationToken.None);
+        host.CurrentItems = [];
+
+        var applied = await runner.ApplyCleanupAsync(preview.Token!, new NoOpProgress(), CancellationToken.None);
+
+        Assert.Equal(0, applied.ItemsScanned);
+        Assert.Equal(0, applied.Failures);
+        Assert.Equal("Completed", applied.Outcome);
+        Assert.Empty(host.UpdateAttempts);
+    }
+
+    [Fact]
     public async Task Cleanup_ItemChangedAfterPreview_PreservesNewTagsAndOtherItemsOwnership()
     {
         var configuration = ConfigurationWithNoItemTypes();
@@ -1840,6 +1949,21 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
     }
 
     [Fact]
+    public async Task RunLibraryAsync_CheckAllWithEveryItemType_QueriesAllSupportedTypesOnce()
+    {
+        var configuration = new PluginConfiguration
+        {
+            IncludeMovies = true, IncludeSeries = true, IncludeEpisodes = true, IncludeVideos = true
+        };
+        var host = new InMemoryMetaTaggerHost(configuration);
+
+        await CreateRunner(host).RunLibraryAsync(RunRequest.CheckAll, new NoOpProgress(), CancellationToken.None);
+
+        Assert.Equal([BaseItemKind.Movie, BaseItemKind.Series, BaseItemKind.Episode, BaseItemKind.Video],
+            Assert.Single(host.Queries));
+    }
+
+    [Fact]
     public async Task RunLibraryAsync_JellyfinMetadataLockedItem_DoesNotWriteOrTrackTags()
     {
         var configuration = ConfigurationWithNoItemTypes();
@@ -2433,6 +2557,29 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
             ItemId = itemId,
             ItemType = itemType
         };
+    }
+
+    private static void AssertEmptyRemoval(MetaTaggerCleanupPreview preview)
+    {
+        Assert.Null(preview.Token);
+        Assert.Empty(preview.Changes);
+        Assert.Empty(preview.MissingRecordedTags);
+        Assert.Equal(0, preview.Summary.ItemsScanned);
+        Assert.Equal(0, preview.Summary.Failures);
+        Assert.Equal("Completed", preview.Summary.Outcome);
+    }
+
+    private async Task<MetaTaggerStateStore> StoreWithRecordedTagsAsync(BaseItem item, params string[] recordedTags)
+    {
+        var itemId = item.Id.ToString("N");
+        var state = new MetaTaggerState();
+        state.Items[itemId] = new MetaTaggerStateItem
+        {
+            ItemId = itemId, ItemType = item.GetType().Name, LastAppliedTags = recordedTags
+        };
+        var store = new MetaTaggerStateStore(_directory);
+        await store.SaveAsync(state, CancellationToken.None);
+        return store;
     }
 
     private static Movie WritableMovie(string id, string genre)
