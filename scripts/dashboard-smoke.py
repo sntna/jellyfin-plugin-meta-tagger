@@ -45,7 +45,10 @@ def read_tag_records(path):
             state["items"][record["itemId"]] = record
         cursor = checkpoint["cursor"]
         if cursor is not None:
-            state["runCursors"][cursor["profileKey"]]["nextIndex"] = cursor["nextIndex"]
+            saved = state["runCursors"][cursor["profileKey"]]
+            saved["nextIndex"] = cursor["nextIndex"]
+            if cursor.get("waitingTags"):
+                saved["waitingTags"] = {**(saved.get("waitingTags") or {}), **cursor["waitingTags"]}
         offset = end + 1
     return state
 

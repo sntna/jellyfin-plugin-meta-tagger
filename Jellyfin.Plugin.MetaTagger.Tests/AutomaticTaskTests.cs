@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Jellyfin.Plugin.MetaTagger;
 using Jellyfin.Plugin.MetaTagger.Configuration;
 using MediaBrowser.Controller.Entities;
@@ -290,6 +291,110 @@ public sealed partial class MetaTaggerRunnerTests
         Assert.True(configuration.ClaimExistingGeneratedTagsOnNextRun);
     }
 
+    [Theory]
+    [InlineData("saved by version 0.2.0")]
+    [InlineData("started under Every library run")]
+    public async Task NextRunClaim_StaysOnAfterResumingACycleItDidNotStart(string cursor)
+    {
+        var (configuration, host, waiting) = SplitCycleWithAWaitingItem();
+        configuration.ClaimExistingGeneratedTagsForCleanup = cursor == "started under Every library run";
+        configuration.ClaimExistingGeneratedTagsOnNextRun = !configuration.ClaimExistingGeneratedTagsForCleanup;
+        await RunDailyTaskAsync(host);
+        if (cursor == "saved by version 0.2.0") { await KeepOnlyVersion020CursorFieldsAsync(); }
+        configuration.ClaimExistingGeneratedTagsForCleanup = false;
+        configuration.ClaimExistingGeneratedTagsOnNextRun = true;
+
+        configuration.MaxItemsPerRun = 0;
+        await RunDailyTaskAsync(host);
+
+        Assert.Equal(0, (await new MetaTaggerStateStore(_directory).LoadSummaryAsync(CancellationToken.None))!.ItemsRemaining);
+        Assert.Empty(await RecordedTagsAsync(waiting));
+        Assert.True(configuration.ClaimExistingGeneratedTagsOnNextRun);
+    }
+
+    [Fact]
+    public async Task NextRunClaim_StaysOnWhenAnEveryLibraryRunPassedTheItemInItsCycle()
+    {
+        var configuration = UnauthorizedLibraryWithNextRunClaim();
+        configuration.MaxItemsPerRun = 1;
+        var first = new Movie { Id = new Guid(1, 0, 0, new byte[8]), Tags = ["manual:tagger:skip"] };
+        var waiting = new Movie { Id = new Guid(2, 0, 0, new byte[8]), Tags = ["meta:genre:old"] };
+        var last = new Movie { Id = new Guid(3, 0, 0, new byte[8]), Tags = ["manual:tagger:skip"] };
+        var host = new InMemoryMetaTaggerHost(configuration, [first, waiting, last]);
+        await RunDailyTaskAsync(host);
+        configuration.ClaimExistingGeneratedTagsOnNextRun = false;
+        configuration.ClaimExistingGeneratedTagsForCleanup = true;
+        await RunDailyTaskAsync(host);
+        configuration.ClaimExistingGeneratedTagsForCleanup = false;
+        configuration.ClaimExistingGeneratedTagsOnNextRun = true;
+
+        await RunDailyTaskAsync(host);
+
+        Assert.Equal(0, (await new MetaTaggerStateStore(_directory).LoadSummaryAsync(CancellationToken.None))!.ItemsRemaining);
+        Assert.True(configuration.ClaimExistingGeneratedTagsOnNextRun);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NextRunClaim_ClearsAndKeepsALaterTagWhenItemApplyRecordedTheWaitingTag(bool enteredBeforeTheCycleEnds)
+    {
+        var (configuration, host, waiting) = SplitCycleWithAWaitingItem();
+        waiting.Tags = ["meta:genre:drama"];
+        await RunDailyTaskAsync(host);
+        await CreateRunner(host).ApplyItemAsync(waiting.Id, CancellationToken.None);
+        if (enteredBeforeTheCycleEnds) { waiting.Tags = ["meta:genre:drama", "meta:genre:hand-entered"]; }
+
+        await RunDailyTaskAsync(host);
+        waiting.Tags = ["meta:genre:drama", "meta:genre:hand-entered"];
+        configuration.MaxItemsPerRun = 0;
+        await RunDailyTaskAsync(host);
+
+        Assert.False(configuration.ClaimExistingGeneratedTagsOnNextRun);
+        Assert.Equal(["meta:genre:drama", "meta:genre:hand-entered"], waiting.Tags);
+    }
+
+    [Theory]
+    [InlineData("tag removed")]
+    [InlineData("item locked")]
+    [InlineData("skip tag added")]
+    [InlineData("item deleted")]
+    public async Task NextRunClaim_ClearsWhenTheWaitingTagNoLongerWaitsAtTheEndOfTheCycle(string change)
+    {
+        var (configuration, host, waiting) = SplitCycleWithAWaitingItem();
+        await RunDailyTaskAsync(host);
+        waiting.Tags = change switch
+        {
+            "tag removed" => ["Favorite"],
+            "skip tag added" => ["meta:genre:old", "manual:tagger:skip"],
+            _ => waiting.Tags
+        };
+        waiting.IsLocked = change == "item locked";
+        host.CurrentItems = host.CurrentItems.Where(item => item != waiting || change != "item deleted").ToArray();
+
+        await RunDailyTaskAsync(host);
+
+        Assert.False(configuration.ClaimExistingGeneratedTagsOnNextRun);
+    }
+
+    [Fact]
+    public async Task NextRunClaim_StaysOnWhenTheBaselineIsRepairedAfterTheCyclePassedTheItem()
+    {
+        var (configuration, host, waiting) = SplitCycleWithAWaitingItem();
+        configuration.MaxItemsPerRun = 0;
+        await new ApplyMetadataTagTask(CreateRunner(host)).ExecuteAsync(new NoOpProgress(), CancellationToken.None);
+        configuration.MaxItemsPerRun = 1;
+        var baseline = Path.Combine(_directory, "meta-tagger-baseline.json");
+        File.Move(baseline, baseline + ".lost");
+        await RunDailyTaskAsync(host);
+        File.Move(baseline + ".lost", baseline);
+
+        await RunDailyTaskAsync(host);
+
+        Assert.DoesNotContain("meta:genre:old", await RecordedTagsAsync(waiting));
+        Assert.True(configuration.ClaimExistingGeneratedTagsOnNextRun);
+    }
+
     [Fact]
     public async Task NextRunClaim_StaysOnWhenTheServerStopsAfterTheCyclePassedTheWaitingItem()
     {
@@ -301,27 +406,44 @@ public sealed partial class MetaTaggerRunnerTests
             new ScheduledTagTask(CreateRunner(stopping)).ExecuteAsync(new NoOpProgress(), stop.Token));
         await RunDailyTaskAsync(new PersistedConfigurationHost(plugin, items));
 
-        var resumed = await new MetaTaggerStateStore(_directory).LoadSummaryAsync(CancellationToken.None);
-        Assert.Equal((1, 0), (resumed!.ItemsScanned, resumed.ItemsRemaining));
-        Assert.True(plugin.Configuration.ClaimExistingGeneratedTagsOnNextRun);
+        await AssertCycleCompletedWithNextOnAsync(plugin, itemsScanned: 1);
+    }
+
+    [Fact]
+    public async Task NextRunClaim_StaysOnWhenACheckpointAfterTheWaitingItemIsRefused()
+    {
+        var (plugin, items) = await CreateLibraryWithAWaitingItemAndTwoAdditionsAsync();
+        var host = new PersistedConfigurationHost(plugin, items);
+
+        await Assert.ThrowsAsync<IOException>(() => new ScheduledTagTask(CreateRunner(host, FailingStore(StoreOperation.Append)))
+            .ExecuteAsync(new NoOpProgress(), CancellationToken.None));
+        await RunDailyTaskAsync(host);
+
+        await AssertCycleCompletedWithNextOnAsync(plugin, itemsScanned: 3);
     }
 
     [Theory]
     [InlineData(false, 3)]
     [InlineData(true, 2)]
-    public async Task NextRunClaim_StaysOnWhenSavingTheWaitingItemFails(bool landed, int itemsLeft)
+    public async Task NextRunClaim_StaysOnWhenSavingAPartialCycleFails(bool landed, int itemsLeft)
     {
         var (plugin, items) = await CreateLibraryWithAWaitingItemAndTwoAdditionsAsync();
         var host = new PersistedConfigurationHost(plugin, items);
-        var store = new MetaTaggerStateStore(_directory, new InterruptedWaitingClaim(landed));
+        var store = new MetaTaggerStateStore(_directory, new InterruptedSecondLedgerSave(landed));
+        plugin.Configuration.MaxItemsPerRun = 1;
 
         await Assert.ThrowsAsync<IOException>(() =>
             new ScheduledTagTask(CreateRunner(host, store)).ExecuteAsync(new NoOpProgress(), CancellationToken.None));
-        Assert.Empty(items[1].Tags);
+        plugin.Configuration.MaxItemsPerRun = 0;
         await RunDailyTaskAsync(host);
 
-        var resumed = await new MetaTaggerStateStore(_directory).LoadSummaryAsync(CancellationToken.None);
-        Assert.Equal((itemsLeft, 0), (resumed!.ItemsScanned, resumed.ItemsRemaining));
+        await AssertCycleCompletedWithNextOnAsync(plugin, itemsLeft);
+    }
+
+    private async Task AssertCycleCompletedWithNextOnAsync(Plugin plugin, int itemsScanned)
+    {
+        var summary = await new MetaTaggerStateStore(_directory).LoadSummaryAsync(CancellationToken.None);
+        Assert.Equal((itemsScanned, 0), (summary!.ItemsScanned, summary.ItemsRemaining));
         Assert.True(plugin.Configuration.ClaimExistingGeneratedTagsOnNextRun);
     }
 
@@ -339,16 +461,41 @@ public sealed partial class MetaTaggerRunnerTests
         return (plugin, items);
     }
 
-    // Fails the ledger save that first says an item waits, before or after the new file is in place.
-    private sealed class InterruptedWaitingClaim(bool landed) : IMetaTaggerStateFilePromoter
+    // A run saves the ledger when its cycle starts and again when the run ends.
+    private sealed class InterruptedSecondLedgerSave(bool landed) : IMetaTaggerStateFilePromoter
     {
+        private int _saves;
+
         public void Promote(string tempPath, string destinationPath)
         {
-            var interrupts = destinationPath.EndsWith("meta-tagger-state.json", StringComparison.Ordinal)
-                && File.ReadAllText(tempPath).Contains("\"claimWaits\": true", StringComparison.Ordinal);
+            var interrupts = destinationPath.EndsWith("meta-tagger-state.json", StringComparison.Ordinal) && ++_saves == 2;
             if (!interrupts || landed) { File.Move(tempPath, destinationPath, overwrite: true); }
             if (interrupts) { throw new IOException("Injected ledger failure."); }
         }
+    }
+
+    // The first daily run passes the waiting item and the second completes the cycle with a protected item.
+    private static (PluginConfiguration Configuration, InMemoryMetaTaggerHost Host, Movie Waiting) SplitCycleWithAWaitingItem()
+    {
+        var configuration = UnauthorizedLibraryWithNextRunClaim();
+        configuration.MaxItemsPerRun = 1;
+        configuration.StaleTagMode = StaleTagMode.Remove;
+        var waiting = new Movie { Id = new Guid(1, 0, 0, new byte[8]), Genres = ["Drama"], Tags = ["meta:genre:old"] };
+        var last = new Movie { Id = new Guid(2, 0, 0, new byte[8]), Tags = ["manual:tagger:skip"] };
+        return (configuration, new InMemoryMetaTaggerHost(configuration, [waiting, last]), waiting);
+    }
+
+    private async Task KeepOnlyVersion020CursorFieldsAsync()
+    {
+        var path = Path.Combine(_directory, "meta-tagger-state.json");
+        var ledger = JsonNode.Parse(await File.ReadAllTextAsync(path))!.AsObject();
+        var cursors = ledger["runCursors"]!.AsObject();
+        var (profile, cursor) = Assert.Single(cursors);
+        cursors[profile] = new JsonObject
+        {
+            ["pendingItemIds"] = cursor!["pendingItemIds"]!.DeepClone(), ["nextIndex"] = cursor["nextIndex"]!.DeepClone()
+        };
+        await File.WriteAllTextAsync(path, ledger.ToJsonString());
     }
 
     private static PluginConfiguration UnauthorizedLibraryWithNextRunClaim() => new()
@@ -372,7 +519,7 @@ public sealed partial class MetaTaggerRunnerTests
         return plugin;
     }
 
-    private Task RunDailyTaskAsync(PersistedConfigurationHost host)
+    private Task RunDailyTaskAsync(IMetaTaggerHost host)
         => new ScheduledTagTask(CreateRunner(host)).ExecuteAsync(new NoOpProgress(), CancellationToken.None);
 
     private async Task<string[]> RecordedTagsAsync(BaseItem item)

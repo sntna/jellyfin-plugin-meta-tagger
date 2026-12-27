@@ -24,21 +24,6 @@ public sealed class OwnershipJournalTests : IDisposable
     }
 
     [Fact]
-    public async Task ClaimWaits_DoesNotReplaceALedgerChangedDuringTheCycle()
-    {
-        using var store = new MetaTaggerStateStore(_directory);
-        await SaveFirstAsync(store);
-        var cycle = await store.BeginCycleAsync(false, Token);
-        await cycle.StartLibraryAsync("apply", new HashSet<string> { "first", "second", "third" }, false, Token);
-        await new MetaTaggerStateStore(_directory).SaveAsync(new MetaTaggerState { Items = { ["other"] = Record("other") } }, Token);
-        cycle.MarkClaimWaits();
-
-        await Assert.ThrowsAsync<IOException>(() => cycle.SaveClaimWaitsAsync(Token));
-
-        Assert.Equal(["other"], (await new MetaTaggerStateStore(_directory).LoadAsync(Token)).Items.Keys);
-    }
-
-    [Fact]
     public async Task Commit_RejectsOutOfOrderItemBeforeWriting()
     {
         using var store = new MetaTaggerStateStore(_directory);
@@ -133,6 +118,17 @@ public sealed class OwnershipJournalTests : IDisposable
         state.Items["other"] = Record("other");
         await store.SaveAsync(state, Token);
 
+        // Each checkpoint carries only the waiting tags noted since the previous one.
+        var claim = await store.BeginCycleAsync(false, Token);
+        await claim.StartLibraryAsync("claim", new HashSet<string> { "a", "b", "c", "d" }, false, Token, noteWaitingTags: true);
+        claim.NoteWaitingTags(["meta:genre:old"]);
+        claim.Skip("a");
+        await claim.CommitAsync(Record("b"), true, Token);
+        claim.NoteWaitingTags(["meta:genre:older"]);
+        claim.Skip("c");
+        await claim.CommitAsync(Record("d"), true, Token);
+        state = await store.LoadAsync(Token);
+
         await AdvanceAsync(store, state, "second");
         state.Items["first"].LastAppliedTags = ["meta:genre:animation"];
         var cycle = await store.BeginCycleAsync(false, Token);
@@ -146,6 +142,8 @@ public sealed class OwnershipJournalTests : IDisposable
         using var export = JsonDocument.Parse(await File.ReadAllBytesAsync(Ledger));
         AssertMatchesExport("items");
         AssertMatchesExport("runCursors");
+        Assert.Equal("""{"a":["meta:genre:old"],"c":["meta:genre:older"]}""", JsonSerializer.Serialize(
+            export.RootElement.GetProperty("runCursors").GetProperty("claim").GetProperty("waitingTags")));
 
         void AssertMatchesExport(string property)
         {

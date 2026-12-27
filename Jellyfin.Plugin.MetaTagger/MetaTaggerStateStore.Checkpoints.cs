@@ -34,7 +34,7 @@ public sealed partial class MetaTaggerStateStore
         public bool Matches(FileInfo file) => file.Exists && file.Length == Length && file.LastWriteTimeUtc == LastWriteUtc;
     }
 
-    private sealed record CursorAdvance(string ProfileKey, int NextIndex);
+    private sealed record CursorAdvance(string ProfileKey, int NextIndex, Dictionary<string, string[]>? WaitingTags = null);
 
     private sealed record Checkpoint(long Offset, IReadOnlyList<MetaTaggerStateItem> Records, CursorAdvance? Cursor);
 
@@ -267,6 +267,7 @@ public sealed partial class MetaTaggerStateStore
             }
 
             cursor.NextIndex = advance.NextIndex;
+            foreach (var (itemId, tags) in advance.WaitingTags ?? []) { (cursor.WaitingTags ??= [])[itemId] = tags; }
         }
 
         foreach (var record in checkpoint.Records)

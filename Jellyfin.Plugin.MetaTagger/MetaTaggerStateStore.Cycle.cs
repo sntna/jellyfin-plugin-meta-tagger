@@ -14,6 +14,7 @@ public sealed partial class MetaTaggerStateStore
         private readonly MetaTaggerStateStore _store;
         private readonly MetaTaggerState _state;
         private readonly List<MetaTaggerStateItem> _pending = [];
+        private readonly Dictionary<string, string[]> _unsavedWaitingTags = [];
         private LedgerPosition? _expected;
         private readonly LedgerPosition? _primary;
         private readonly LedgerPosition? _backup;
@@ -21,7 +22,6 @@ public sealed partial class MetaTaggerStateStore
         private string? _profile;
         private string? _singleItem;
         private bool _ready;
-        private bool _claimUnsaved;
 
         private LedgerCycle(MetaTaggerStateStore store, MetaTaggerState state, LedgerAccess access, Exception? error)
         {
@@ -43,7 +43,7 @@ public sealed partial class MetaTaggerStateStore
         internal Exception? Error { get; }
         internal MetaTaggerState Records { get; }
         internal int Remaining => _cursor is null ? 0 : _cursor.PendingItemIds.Length - _cursor.NextIndex;
-        internal bool ClaimWaits => _cursor?.ClaimWaits == true;
+        internal IReadOnlyDictionary<string, string[]> WaitingTags => _cursor?.WaitingTags ?? [];
         internal string? Current => Remaining > 0 ? _cursor!.PendingItemIds[_cursor.NextIndex] : _singleItem;
 
         internal static async Task<LedgerCycle> OpenAsync(MetaTaggerStateStore store, bool probeWrite, CancellationToken cancellationToken)
@@ -92,7 +92,8 @@ public sealed partial class MetaTaggerStateStore
             _ready = true;
         }
 
-        internal async Task StartLibraryAsync(string profile, IReadOnlySet<string> ids, bool restart, CancellationToken token)
+        internal async Task StartLibraryAsync(string profile, IReadOnlySet<string> ids, bool restart, CancellationToken token,
+            bool noteWaitingTags = false)
         {
             EnsureNew();
             ArgumentException.ThrowIfNullOrWhiteSpace(profile);
@@ -102,9 +103,15 @@ public sealed partial class MetaTaggerStateStore
                 throw new ArgumentException("Invalid ledger profile or item ID.");
             }
             _profile = profile;
-            if (restart || !_state.RunCursors.TryGetValue(profile, out _cursor))
+            // A cycle that did not note waiting tags from its start cannot show which items it passed.
+            if (restart || !_state.RunCursors.TryGetValue(profile, out _cursor)
+                || (noteWaitingTags && _cursor.WaitingTags is null))
             {
-                _cursor = new() { PendingItemIds = ids.Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.Ordinal).ToArray() };
+                _cursor = new()
+                {
+                    PendingItemIds = ids.Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.Ordinal).ToArray(),
+                    WaitingTags = noteWaitingTags ? [] : null
+                };
                 _state.RunCursors[profile] = _cursor;
             }
             else if (_cursor.PendingItemIds.Skip(_cursor.NextIndex).Any(id => !ids.Contains(id)))
@@ -137,19 +144,12 @@ public sealed partial class MetaTaggerStateStore
             _cursor.NextIndex++;
         }
 
-        internal void MarkClaimWaits()
+        // Saved with the cursor's next advance, so a cycle cannot resume past the item without them.
+        internal void NoteWaitingTags(string[] tags)
         {
-            if (_cursor is null) { throw new InvalidOperationException("Only a library cycle can hold a claim."); }
-            _claimUnsaved |= !_cursor.ClaimWaits;
-            _cursor.ClaimWaits = true;
-        }
-
-        // A later checkpoint moves the saved cursor past the item, so save the claim before processing continues.
-        internal async Task SaveClaimWaitsAsync(CancellationToken token)
-        {
-            if (!_claimUnsaved) { return; }
-            await PrepareFileAsync(token).ConfigureAwait(false);
-            _claimUnsaved = false;
+            if (tags.Length == 0 || _cursor?.WaitingTags is not { } waiting) { return; }
+            waiting[Current!] = tags;
+            _unsavedWaitingTags[Current!] = tags;
         }
 
         private void Validate(string itemId)
@@ -176,10 +176,12 @@ public sealed partial class MetaTaggerStateStore
             {
                 // A failed append may already be durable. Only a fresh load can safely resume.
                 _ready = false;
-                var advance = _cursor is null ? null : new CursorAdvance(_profile!, _cursor.NextIndex + 1);
+                var advance = _cursor is null ? null : new CursorAdvance(_profile!, _cursor.NextIndex + 1,
+                    _unsavedWaitingTags.Count == 0 ? null : _unsavedWaitingTags);
                 _expected = await _store.AppendAsync(_expected!, _pending, advance,
                     written ? CancellationToken.None : token).ConfigureAwait(false);
                 _pending.Clear();
+                _unsavedWaitingTags.Clear();
             }
             _state.Items[record.ItemId] = record;
             if (_cursor is not null) { _cursor.NextIndex++; }

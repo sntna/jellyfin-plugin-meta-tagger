@@ -256,17 +256,20 @@ public sealed partial class MetaTaggerRunner
             var itemsById = ItemsById(scopedItems);
             var scopedItemIds = itemsById.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
             var runProfileKey = plan.ProfileKey(generation);
+            var claims = plan.Actions.HasFlag(MetaTaggerOneTimeAction.Claim);
             var generationSnapshot = await generation.StartAsync(
                 () => cycle.StartLibraryAsync(runProfileKey, scopedItemIds,
-                    generation.RestartCycle || options.ApprovedCleanupChanges is not null, cancellationToken),
+                    generation.RestartCycle || options.ApprovedCleanupChanges is not null, cancellationToken, claims),
                 cancellationToken).ConfigureAwait(false);
             activeCycle = cycle;
             var itemContext = new LibraryItemContext(configuration, cycle, plan, generationSnapshot, budget, started, summary);
             await ProcessLibraryItemsAsync(itemContext, itemsById, record, previewChanges, missingRecordedTags,
                 progress, cancellationToken).ConfigureAwait(false);
+            var claimWaits = false;
             if (summary.ItemsRemaining == 0)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                claimWaits = claims && ClaimWaits(cycle, itemsById, plan.Rules.Format);
                 if (ShouldPruneLedger(options))
                 {
                     summary.LedgerEntriesPruned = state.PruneMissingItems(
@@ -296,7 +299,7 @@ public sealed partial class MetaTaggerRunner
             var acknowledgedActions = summary.ItemsRemaining == 0 && !summary.BudgetLimitReached
                 ? plan.Actions
                 : MetaTaggerOneTimeAction.None;
-            if (cycle.ClaimWaits) { acknowledgedActions &= ~MetaTaggerOneTimeAction.Claim; }
+            if (claimWaits) { acknowledgedActions &= ~MetaTaggerOneTimeAction.Claim; }
             _host.PublishRunConfiguration(new MetaTaggerRunConfigurationPublication(
                 sourceConfiguration,
                 MetaTaggerRunSummaryFormatter.Format(summary),
@@ -373,7 +376,6 @@ public sealed partial class MetaTaggerRunner
                     new ItemWork.LibraryItem(item, itemContext, missingRecordedTags, record.CanRetainItem()),
                     cancellationToken).ConfigureAwait(false);
                 if (result.Detail is { } detail) { record.AddItem(detail); }
-                await cycle.SaveClaimWaitsAsync(cancellationToken).ConfigureAwait(false);
                 if (result.PreviewChange is not null) { previewChanges.Add(result.PreviewChange); }
                 if (result.Status == ItemExecutionStatus.Deferred) { break; }
                 if (result.Status is ItemExecutionStatus.Uncertain or ItemExecutionStatus.Cancelled) { result.Error!.Throw(); }
@@ -431,6 +433,25 @@ public sealed partial class MetaTaggerRunner
                 : 1;
         }
     }
+
+    // A tag the cycle passed stops waiting once it is recorded, removed or protected.
+    private bool ClaimWaits(MetaTaggerStateStore.LedgerCycle cycle, Dictionary<string, BaseItem> itemsById, TagFormat format)
+        => cycle.WaitingTags.Any(waiting => itemsById.TryGetValue(waiting.Key, out var listed)
+            && _host.GetItem(listed.Id) is { } item
+            && !IsMetadataLocked(item) && !HasSkipControl(item, format)
+            && UnrecordedTags(item, cycle.Records.Items.GetValueOrDefault(waiting.Key), format)
+                .Intersect(waiting.Value, StringComparer.OrdinalIgnoreCase).Any());
+
+    private static IEnumerable<string> UnrecordedTags(BaseItem item, MetaTaggerStateItem? entry, TagFormat format)
+        => (item.Tags ?? []).Where(tag => format.IsGenerated(tag) && !format.IsManual(tag))
+            .Except(entry?.LastAppliedTags ?? [], StringComparer.OrdinalIgnoreCase);
+
+    private static bool IsMetadataLocked(BaseItem item)
+        => item.IsLocked || item.LockedFields?.Contains(MetadataField.Tags) == true;
+
+    private static bool HasSkipControl(BaseItem item, TagFormat format)
+        => (item.Tags ?? []).Any(tag => string.Equals(tag, format.Skip, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(tag, format.Lock, StringComparison.OrdinalIgnoreCase));
 
     private static bool ShouldPruneLedger(MetaTaggerRunOptions options)
     {
