@@ -3686,6 +3686,10 @@ test('earlier-installation copy names the tasks it applies to and keeps both war
     await page.edit('EarlierInstallationChoice', 'Off');
     assert.equal(page.element('ClaimTagsWarning').hidden, true);
     assert.equal(page.element('TemporaryClaimTagsWarning').hidden, true);
+    for (const choice of ['Next', 'Every']) {
+        await page.edit('EarlierInstallationChoice', choice);
+        assert.match(help(), /records? unrecorded tags/i, choice);
+    }
 });
 
 test('the removal flow warns that tagging can return and offers a way to turn it off', async () => {
