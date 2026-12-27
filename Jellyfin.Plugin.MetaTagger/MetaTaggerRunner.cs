@@ -296,12 +296,7 @@ public sealed partial class MetaTaggerRunner
             var acknowledgedActions = summary.ItemsRemaining == 0 && !summary.BudgetLimitReached
                 ? plan.Actions
                 : MetaTaggerOneTimeAction.None;
-            if (acknowledgedActions.HasFlag(MetaTaggerOneTimeAction.Claim)
-                && generationSnapshot is not null
-                && itemsById.Values.Any(item => ClaimAwaitsBackfill(item, generationSnapshot, state, plan.Rules.Format)))
-            {
-                acknowledgedActions &= ~MetaTaggerOneTimeAction.Claim;
-            }
+            if (cycle.ClaimWaits) { acknowledgedActions &= ~MetaTaggerOneTimeAction.Claim; }
             _host.PublishRunConfiguration(new MetaTaggerRunConfigurationPublication(
                 sourceConfiguration,
                 MetaTaggerRunSummaryFormatter.Format(summary),
@@ -378,6 +373,7 @@ public sealed partial class MetaTaggerRunner
                     new ItemWork.LibraryItem(item, itemContext, missingRecordedTags, record.CanRetainItem()),
                     cancellationToken).ConfigureAwait(false);
                 if (result.Detail is { } detail) { record.AddItem(detail); }
+                await cycle.SaveClaimWaitsAsync(cancellationToken).ConfigureAwait(false);
                 if (result.PreviewChange is not null) { previewChanges.Add(result.PreviewChange); }
                 if (result.Status == ItemExecutionStatus.Deferred) { break; }
                 if (result.Status is ItemExecutionStatus.Uncertain or ItemExecutionStatus.Cancelled) { result.Error!.Throw(); }
@@ -435,23 +431,6 @@ public sealed partial class MetaTaggerRunner
                 : 1;
         }
     }
-
-    // Checked when the cycle completes, because an earlier run of the same cycle may have skipped the item.
-    private static bool ClaimAwaitsBackfill(BaseItem item, GenerationPolicy.Snapshot eligibility, MetaTaggerState state, TagFormat format)
-    {
-        if (IsMetadataLocked(item) || HasSkipControl(item, format)) { return false; }
-        state.Items.TryGetValue(item.Id.ToString("N"), out var entry);
-        return eligibility.MayHaveSkipped(item, entry)
-            && (item.Tags ?? []).Any(tag => format.IsGenerated(tag) && !format.IsManual(tag)
-                && entry?.LastAppliedTags?.Contains(tag, StringComparer.OrdinalIgnoreCase) != true);
-    }
-
-    private static bool IsMetadataLocked(BaseItem item)
-        => item.IsLocked || item.LockedFields?.Contains(MetadataField.Tags) == true;
-
-    private static bool HasSkipControl(BaseItem item, TagFormat format)
-        => (item.Tags ?? []).Any(tag => string.Equals(tag, format.Skip, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(tag, format.Lock, StringComparison.OrdinalIgnoreCase));
 
     private static bool ShouldPruneLedger(MetaTaggerRunOptions options)
     {

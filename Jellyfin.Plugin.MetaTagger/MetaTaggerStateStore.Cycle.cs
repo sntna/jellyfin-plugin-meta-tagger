@@ -21,6 +21,7 @@ public sealed partial class MetaTaggerStateStore
         private string? _profile;
         private string? _singleItem;
         private bool _ready;
+        private bool _claimUnsaved;
 
         private LedgerCycle(MetaTaggerStateStore store, MetaTaggerState state, LedgerAccess access, Exception? error)
         {
@@ -42,6 +43,7 @@ public sealed partial class MetaTaggerStateStore
         internal Exception? Error { get; }
         internal MetaTaggerState Records { get; }
         internal int Remaining => _cursor is null ? 0 : _cursor.PendingItemIds.Length - _cursor.NextIndex;
+        internal bool ClaimWaits => _cursor?.ClaimWaits == true;
         internal string? Current => Remaining > 0 ? _cursor!.PendingItemIds[_cursor.NextIndex] : _singleItem;
 
         internal static async Task<LedgerCycle> OpenAsync(MetaTaggerStateStore store, bool probeWrite, CancellationToken cancellationToken)
@@ -133,6 +135,21 @@ public sealed partial class MetaTaggerStateStore
             Validate(itemId);
             if (_cursor is null) { throw new InvalidOperationException("Only a library cycle can skip items."); }
             _cursor.NextIndex++;
+        }
+
+        internal void MarkClaimWaits()
+        {
+            if (_cursor is null) { throw new InvalidOperationException("Only a library cycle can hold a claim."); }
+            _claimUnsaved |= !_cursor.ClaimWaits;
+            _cursor.ClaimWaits = true;
+        }
+
+        // A later checkpoint moves the saved cursor past the item, so save the claim before processing continues.
+        internal async Task SaveClaimWaitsAsync(CancellationToken token)
+        {
+            if (!_claimUnsaved) { return; }
+            await PrepareFileAsync(token).ConfigureAwait(false);
+            _claimUnsaved = false;
         }
 
         private void Validate(string itemId)

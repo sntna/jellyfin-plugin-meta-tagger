@@ -24,6 +24,21 @@ public sealed class OwnershipJournalTests : IDisposable
     }
 
     [Fact]
+    public async Task ClaimWaits_DoesNotReplaceALedgerChangedDuringTheCycle()
+    {
+        using var store = new MetaTaggerStateStore(_directory);
+        await SaveFirstAsync(store);
+        var cycle = await store.BeginCycleAsync(false, Token);
+        await cycle.StartLibraryAsync("apply", new HashSet<string> { "first", "second", "third" }, false, Token);
+        await new MetaTaggerStateStore(_directory).SaveAsync(new MetaTaggerState { Items = { ["other"] = Record("other") } }, Token);
+        cycle.MarkClaimWaits();
+
+        await Assert.ThrowsAsync<IOException>(() => cycle.SaveClaimWaitsAsync(Token));
+
+        Assert.Equal(["other"], (await new MetaTaggerStateStore(_directory).LoadAsync(Token)).Items.Keys);
+    }
+
+    [Fact]
     public async Task Commit_RejectsOutOfOrderItemBeforeWriting()
     {
         using var store = new MetaTaggerStateStore(_directory);

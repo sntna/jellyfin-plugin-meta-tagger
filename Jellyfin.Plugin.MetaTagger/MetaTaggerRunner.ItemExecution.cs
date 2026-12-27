@@ -158,14 +158,15 @@ public sealed partial class MetaTaggerRunner
                     item = host.GetItem(item.Id)
                         ?? throw new InvalidOperationException("The queued item is no longer available.");
                     originalTags = [.. item.Tags ?? []];
-                    if (IsMetadataLocked(item))
+                    if (item.IsLocked || item.LockedFields?.Contains(MetadataField.Tags) == true)
                     {
                         summary.ItemsSkippedLocked++;
                         return Complete("Protected", item.IsLocked
                             ? "Jellyfin metadata lock protects this item." : "Jellyfin metadata lock on Tags protects this item.");
                     }
                     var rules = library!.Context.Plan.Rules;
-                    if (HasSkipControl(item, rules.Format))
+                    if ((item.Tags ?? []).Any(tag => string.Equals(tag, rules.Format.Skip, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(tag, rules.Format.Lock, StringComparison.OrdinalIgnoreCase)))
                     {
                         summary.ItemsSkippedManual++;
                         return Complete("Protected", "Skipped because this item has a manual skip tag or its older lock alias.");
@@ -174,6 +175,12 @@ public sealed partial class MetaTaggerRunner
                     {
                         state.Items.TryGetValue(cycle.Current!, out var entry);
                         eligibility = snapshot.Decide(item, entry);
+                        if (eligibility != GenerationItemEligibility.Eligible
+                            && library.Context.Plan.Actions.HasFlag(MetaTaggerOneTimeAction.Claim)
+                            && HasUnrecordedTag(item, entry, rules.Format))
+                        {
+                            cycle.MarkClaimWaits();
+                        }
                         if (!options.PreviewOnly && eligibility != GenerationItemEligibility.Eligible)
                         {
                             if (eligibility == GenerationItemEligibility.BackfillRequired) { summary.ItemsSkippedBaseline++; }
@@ -298,6 +305,10 @@ public sealed partial class MetaTaggerRunner
                 return new(ItemExecutionStatus.Failed, detail, Error: ExceptionDispatchInfo.Capture(exception));
             }
         }
+
+        private static bool HasUnrecordedTag(BaseItem item, MetaTaggerStateItem? entry, TagFormat format)
+            => (item.Tags ?? []).Any(tag => format.IsGenerated(tag) && !format.IsManual(tag)
+                && entry?.LastAppliedTags?.Contains(tag, StringComparer.OrdinalIgnoreCase) != true);
 
         private void LogItemChange(
             PluginConfiguration configuration,

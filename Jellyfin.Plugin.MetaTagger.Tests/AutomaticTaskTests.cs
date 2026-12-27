@@ -212,6 +212,154 @@ public sealed partial class MetaTaggerRunnerTests
         Assert.True(plugin.Configuration.ClaimExistingGeneratedTagsOnNextRun);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NextRunClaim_StaysOnForAnItemUnlockedAfterTheLibraryWasListed(bool previewOnly)
+    {
+        var listed = new Movie { Id = Guid.NewGuid(), Tags = ["meta:genre:old"], IsLocked = true };
+        var current = new Movie { Id = listed.Id, Tags = ["meta:genre:old"] };
+        var configuration = UnauthorizedLibraryWithNextRunClaim();
+        configuration.PreviewOnly = previewOnly;
+        var host = new InMemoryMetaTaggerHost(configuration, [listed]) { CurrentItems = [current] };
+
+        await new ScheduledTagTask(CreateRunner(host)).ExecuteAsync(new NoOpProgress(), CancellationToken.None);
+
+        Assert.True(configuration.ClaimExistingGeneratedTagsOnNextRun);
+    }
+
+    [Fact]
+    public async Task NextRunClaim_DoesNotWaitForAnItemLockedAfterTheLibraryWasListed()
+    {
+        var listed = new Movie { Id = Guid.NewGuid(), Tags = ["meta:genre:old"] };
+        var current = new Movie { Id = listed.Id, Tags = ["meta:genre:old"], IsLocked = true };
+        var configuration = UnauthorizedLibraryWithNextRunClaim();
+        var host = new InMemoryMetaTaggerHost(configuration, [listed]) { CurrentItems = [current] };
+
+        await new ScheduledTagTask(CreateRunner(host)).ExecuteAsync(new NoOpProgress(), CancellationToken.None);
+
+        Assert.False(configuration.ClaimExistingGeneratedTagsOnNextRun);
+    }
+
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(true, 0)]
+    [InlineData(false, 1)]
+    [InlineData(true, 1)]
+    public async Task NextRunClaim_ClearsOnceTheCycleReachesAnItemAppliedOnItsOwn(bool lookupFails, int maxItemsPerRun)
+    {
+        var id = new Guid(1, 0, 0, new byte[8]);
+        var listed = new Movie { Id = id, Tags = ["meta:genre:old"] };
+        var current = new Movie { Id = id, Tags = ["meta:genre:old"] };
+        var last = new Movie { Id = new Guid(2, 0, 0, new byte[8]), Tags = ["manual:tagger:skip"] };
+        var configuration = UnauthorizedLibraryWithNextRunClaim();
+        configuration.StaleTagMode = StaleTagMode.Remove;
+        configuration.EnableAudioLanguages = true;
+        var host = new InMemoryMetaTaggerHost(configuration, [listed, last]) { CurrentItems = [current, last] };
+        await CreateRunner(host).ApplyItemAsync(id, CancellationToken.None);
+        configuration.MaxItemsPerRun = maxItemsPerRun;
+        host.StreamLookup = _ => lookupFails ? throw new IOException("Injected lookup failure.") : [];
+        var daily = new ScheduledTagTask(CreateRunner(host));
+
+        await daily.ExecuteAsync(new NoOpProgress(), CancellationToken.None);
+        // A matching tag entered by hand after the cycle reached the item must survive later runs.
+        host.StreamLookup = _ => [];
+        current.Tags = ["meta:genre:hand-entered"];
+        listed.Tags = ["meta:genre:hand-entered"];
+        await daily.ExecuteAsync(new NoOpProgress(), CancellationToken.None);
+        await daily.ExecuteAsync(new NoOpProgress(), CancellationToken.None);
+
+        Assert.Equal(["meta:genre:hand-entered"], current.Tags);
+        Assert.False(configuration.ClaimExistingGeneratedTagsOnNextRun);
+    }
+
+    [Fact]
+    public async Task NextRunClaim_StaysOnWhenAWaitingItemFailsInPreview()
+    {
+        var existing = new Movie { Id = Guid.NewGuid(), Tags = ["meta:genre:old"] };
+        var configuration = UnauthorizedLibraryWithNextRunClaim();
+        configuration.PreviewOnly = true;
+        configuration.EnableAudioLanguages = true;
+        var host = new InMemoryMetaTaggerHost(configuration, [existing])
+        {
+            StreamLookup = _ => throw new IOException("Injected lookup failure.")
+        };
+
+        await new ScheduledTagTask(CreateRunner(host)).ExecuteAsync(new NoOpProgress(), CancellationToken.None);
+
+        Assert.True(configuration.ClaimExistingGeneratedTagsOnNextRun);
+    }
+
+    [Fact]
+    public async Task NextRunClaim_StaysOnWhenTheServerStopsAfterTheCyclePassedTheWaitingItem()
+    {
+        var (plugin, items) = await CreateLibraryWithAWaitingItemAndTwoAdditionsAsync();
+        using var stop = new CancellationTokenSource();
+        var stopping = new PersistedConfigurationHost(plugin, items) { AfterWrite = stop.Cancel };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            new ScheduledTagTask(CreateRunner(stopping)).ExecuteAsync(new NoOpProgress(), stop.Token));
+        await RunDailyTaskAsync(new PersistedConfigurationHost(plugin, items));
+
+        var resumed = await new MetaTaggerStateStore(_directory).LoadSummaryAsync(CancellationToken.None);
+        Assert.Equal((1, 0), (resumed!.ItemsScanned, resumed.ItemsRemaining));
+        Assert.True(plugin.Configuration.ClaimExistingGeneratedTagsOnNextRun);
+    }
+
+    [Theory]
+    [InlineData(false, 3)]
+    [InlineData(true, 2)]
+    public async Task NextRunClaim_StaysOnWhenSavingTheWaitingItemFails(bool landed, int itemsLeft)
+    {
+        var (plugin, items) = await CreateLibraryWithAWaitingItemAndTwoAdditionsAsync();
+        var host = new PersistedConfigurationHost(plugin, items);
+        var store = new MetaTaggerStateStore(_directory, new InterruptedWaitingClaim(landed));
+
+        await Assert.ThrowsAsync<IOException>(() =>
+            new ScheduledTagTask(CreateRunner(host, store)).ExecuteAsync(new NoOpProgress(), CancellationToken.None));
+        Assert.Empty(items[1].Tags);
+        await RunDailyTaskAsync(host);
+
+        var resumed = await new MetaTaggerStateStore(_directory).LoadSummaryAsync(CancellationToken.None);
+        Assert.Equal((itemsLeft, 0), (resumed!.ItemsScanned, resumed.ItemsRemaining));
+        Assert.True(plugin.Configuration.ClaimExistingGeneratedTagsOnNextRun);
+    }
+
+    // The queue is in item ID order: the waiting item, then two later additions the daily task may tag.
+    private async Task<(Plugin Plugin, List<BaseItem> Items)> CreateLibraryWithAWaitingItemAndTwoAdditionsAsync()
+    {
+        var plugin = await CreateConfirmedPluginWithNextRunClaimAsync(new PluginConfiguration { PreviewOnly = false });
+        var items = new List<BaseItem>
+        {
+            new Movie { Id = new Guid(1, 0, 0, new byte[8]), Genres = ["Drama"], Tags = ["meta:genre:old"] }
+        };
+        await RunDailyTaskAsync(new PersistedConfigurationHost(plugin, items));
+        items.Add(new Movie { Id = new Guid(2, 0, 0, new byte[8]), Genres = ["Comedy"] });
+        items.Add(new Movie { Id = new Guid(3, 0, 0, new byte[8]), Genres = ["Comedy"] });
+        return (plugin, items);
+    }
+
+    // Fails the ledger save that first says an item waits, before or after the new file is in place.
+    private sealed class InterruptedWaitingClaim(bool landed) : IMetaTaggerStateFilePromoter
+    {
+        public void Promote(string tempPath, string destinationPath)
+        {
+            var interrupts = destinationPath.EndsWith("meta-tagger-state.json", StringComparison.Ordinal)
+                && File.ReadAllText(tempPath).Contains("\"claimWaits\": true", StringComparison.Ordinal);
+            if (!interrupts || landed) { File.Move(tempPath, destinationPath, overwrite: true); }
+            if (interrupts) { throw new IOException("Injected ledger failure."); }
+        }
+    }
+
+    private static PluginConfiguration UnauthorizedLibraryWithNextRunClaim() => new()
+    {
+        PreviewOnly = false, ClaimExistingGeneratedTagsOnNextRun = true,
+        Installation = new InstallationState
+        {
+            InstallationId = Guid.NewGuid(), Origin = InstallationOrigin.Established, MigrationVersion = 1
+        }
+    };
+
     // A ledger without saved settings is an earlier installation the owner must confirm.
     private async Task<Plugin> CreateConfirmedPluginWithNextRunClaimAsync(PluginConfiguration settings)
     {
