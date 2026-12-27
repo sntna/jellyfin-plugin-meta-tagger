@@ -313,6 +313,43 @@ public sealed partial class MetaTaggerRunnerTests
     }
 
     [Fact]
+    public async Task NextRunClaim_StaysOnWhenAVersion020CycleLostAQueuedItem()
+    {
+        var (configuration, host, waiting) = SplitCycleWithAWaitingItem();
+        var deleted = new Movie { Id = new Guid(3, 0, 0, new byte[8]) };
+        await RunDailyTaskAsync(new InMemoryMetaTaggerHost(configuration, [.. host.CurrentItems, deleted]));
+        await KeepOnlyVersion020CursorFieldsAsync();
+
+        await RunDailyTaskAsync(host);
+
+        Assert.Equal(0, (await new MetaTaggerStateStore(_directory).LoadSummaryAsync(CancellationToken.None))!.ItemsRemaining);
+        Assert.Empty(await RecordedTagsAsync(waiting));
+        Assert.True(configuration.ClaimExistingGeneratedTagsOnNextRun);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NextRunClaim_KeepsATagEnteredAfterAVersion020CycleRecordedTheItem(bool baselineLost)
+    {
+        var (configuration, host, item) = SplitCycleWithAWaitingItem();
+        await CreateRunner(host).ApplyItemAsync(item.Id, CancellationToken.None);
+        await RunDailyTaskAsync(host);
+        Assert.Equal(["meta:genre:drama"], item.Tags);
+        await KeepOnlyVersion020CursorFieldsAsync();
+        item.Tags = ["meta:genre:drama", "meta:genre:hand-entered"];
+        var baseline = Path.Combine(_directory, "meta-tagger-baseline.json");
+        if (baselineLost) { File.Move(baseline, baseline + ".lost"); }
+
+        await RunDailyTaskAsync(host);
+        if (baselineLost) { File.Move(baseline + ".lost", baseline); }
+        await RunDailyTaskAsync(host);
+
+        Assert.Equal(["meta:genre:drama", "meta:genre:hand-entered"], item.Tags);
+        Assert.False(configuration.ClaimExistingGeneratedTagsOnNextRun);
+    }
+
+    [Fact]
     public async Task NextRunClaim_StaysOnWhenAnEveryLibraryRunPassedTheItemInItsCycle()
     {
         var configuration = UnauthorizedLibraryWithNextRunClaim();
@@ -375,6 +412,71 @@ public sealed partial class MetaTaggerRunnerTests
         await RunDailyTaskAsync(host);
 
         Assert.False(configuration.ClaimExistingGeneratedTagsOnNextRun);
+    }
+
+    // Lookups 1 and 2 visit the queue. Lookup 3 checks the waiting item again when the cycle ends.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public async Task NextRunClaim_StaysOnAndTheRunCompletesWhenTheWaitingItemCannotBeRead(int failedLookup)
+    {
+        var (configuration, host, waiting) = SplitCycleWithAWaitingItem();
+        configuration.MaxItemsPerRun = 0;
+        var lookups = 0;
+        host.BeforeLookup = _ => { if (++lookups == failedLookup) { throw new IOException("Injected lookup failure."); } };
+
+        await RunDailyTaskAsync(host);
+
+        var store = new MetaTaggerStateStore(_directory);
+        var summary = (await store.LoadSummaryAsync(CancellationToken.None))!;
+        Assert.Equal(("Partial failure", 1, 2, 0), (summary.Outcome, summary.Failures, summary.ItemsScanned, summary.ItemsRemaining));
+        var run = await store.LoadRunAsync(Assert.Single(await store.LoadRunsAsync(CancellationToken.None)).RunId, CancellationToken.None);
+        Assert.Equal(waiting.Id.ToString("N"), Assert.Single(run!.Items, item => item.Outcome == "Failed").ItemId);
+        Assert.True(configuration.ClaimExistingGeneratedTagsOnNextRun);
+    }
+
+    [Theory]
+    [InlineData("cancelled")]
+    [InlineData("time limit")]
+    public async Task NextRunClaim_FinishesAnInterruptedLastCheckWithoutRepeatingTheCycle(string interruption)
+    {
+        var configuration = UnauthorizedLibraryWithNextRunClaim();
+        configuration.StaleTagMode = StaleTagMode.Remove;
+        configuration.MaxRunMinutes = 1;
+        configuration.ForceFullScanOnNextRun = true;
+        var recorded = new Movie { Id = new Guid(1, 0, 0, new byte[8]), Genres = ["Drama"], Tags = ["meta:genre:old"] };
+        Movie[] waiting = [.. Enumerable.Range(2, 3).Select(id => new Movie { Id = new Guid(id, 0, 0, new byte[8]), Tags = ["meta:genre:old"] })];
+        var host = new InMemoryMetaTaggerHost(configuration, [recorded, .. waiting]);
+        await CreateRunner(host).ApplyItemAsync(recorded.Id, CancellationToken.None);
+        var clock = new ItemApprovalClock();
+        using var cancellation = new CancellationTokenSource();
+        var lookups = 0;
+        host.BeforeLookup = _ =>
+        {
+            if (++lookups != 5) { return; }
+            foreach (var item in waiting) { item.IsLocked = true; }
+            if (interruption == "cancelled") { cancellation.Cancel(); }
+            else { clock.UtcNow += TimeSpan.FromMinutes(1); }
+        };
+        var run = CreateRunner(host, clock: clock).RunLibraryAsync(RunRequest.Daily, new NoOpProgress(), cancellation.Token);
+
+        if (interruption == "cancelled") { await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run); }
+        else
+        {
+            var summary = await run;
+            Assert.Equal(("Budget limited", "max-run-minutes", 0), (summary.Outcome, summary.BudgetLimitReason, summary.ItemsRemaining));
+        }
+        Assert.Equal(5, lookups);
+        Assert.True(configuration.ClaimExistingGeneratedTagsOnNextRun);
+        Assert.True(configuration.ForceFullScanOnNextRun);
+
+        recorded.Tags = ["meta:genre:drama", "meta:genre:hand-entered"];
+        await RunDailyTaskAsync(host);
+        await RunDailyTaskAsync(host);
+
+        Assert.Equal(["meta:genre:drama", "meta:genre:hand-entered"], recorded.Tags);
+        Assert.False(configuration.ClaimExistingGeneratedTagsOnNextRun);
+        Assert.False(configuration.ForceFullScanOnNextRun);
     }
 
     [Fact]

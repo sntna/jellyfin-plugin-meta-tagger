@@ -174,11 +174,7 @@ public sealed partial class MetaTaggerRunner
                     {
                         state.Items.TryGetValue(cycle.Current!, out var entry);
                         eligibility = snapshot.Decide(item, entry);
-                        // Every library run can resume a cycle that Next scheduled run started, so it notes them too.
-                        if (eligibility != GenerationItemEligibility.Eligible && rules.ClaimLegacy)
-                        {
-                            cycle.NoteWaitingTags(UnrecordedTags(item, entry, rules.Format).ToArray());
-                        }
+                        NoteWaitingTags(library.Context, item);
                         if (!options.PreviewOnly && eligibility != GenerationItemEligibility.Eligible)
                         {
                             if (eligibility == GenerationItemEligibility.BackfillRequired) { summary.ItemsSkippedBaseline++; }
@@ -296,6 +292,8 @@ public sealed partial class MetaTaggerRunner
                 if (library is not null)
                 {
                     summary.Failures++;
+                    // When Jellyfin cannot read the item, the listed copy still shows its tags.
+                    NoteWaitingTags(library.Context, item);
                     CompleteCursor();
                     if (configuration.QuietLogging) { logger.LogError(exception, "Meta Tagger failed for item {ItemId}.", item.Id); }
                     else { logger.LogError(exception, "Meta Tagger failed for item {ItemName} ({ItemId}).", item.Name, item.Id); }

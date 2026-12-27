@@ -92,8 +92,7 @@ public sealed partial class MetaTaggerStateStore
             _ready = true;
         }
 
-        internal async Task StartLibraryAsync(string profile, IReadOnlySet<string> ids, bool restart, CancellationToken token,
-            bool noteWaitingTags = false)
+        internal async Task StartLibraryAsync(string profile, IReadOnlySet<string> ids, bool restart, CancellationToken token)
         {
             EnsureNew();
             ArgumentException.ThrowIfNullOrWhiteSpace(profile);
@@ -103,14 +102,12 @@ public sealed partial class MetaTaggerStateStore
                 throw new ArgumentException("Invalid ledger profile or item ID.");
             }
             _profile = profile;
-            // A cycle that did not note waiting tags from its start cannot show which items it passed.
-            if (restart || !_state.RunCursors.TryGetValue(profile, out _cursor)
-                || (noteWaitingTags && _cursor.WaitingTags is null))
+            if (restart || !_state.RunCursors.TryGetValue(profile, out _cursor))
             {
                 _cursor = new()
                 {
                     PendingItemIds = ids.Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.Ordinal).ToArray(),
-                    WaitingTags = noteWaitingTags ? [] : null
+                    WaitingTags = []
                 };
                 _state.RunCursors[profile] = _cursor;
             }
@@ -145,12 +142,17 @@ public sealed partial class MetaTaggerStateStore
         }
 
         // Saved with the cursor's next advance, so a cycle cannot resume past the item without them.
-        internal void NoteWaitingTags(string[] tags)
+        internal void NoteWaitingTags(string itemId, string[] tags)
         {
-            if (tags.Length == 0 || _cursor?.WaitingTags is not { } waiting) { return; }
-            waiting[Current!] = tags;
-            _unsavedWaitingTags[Current!] = tags;
+            if (tags.Length == 0 || _cursor is null) { return; }
+            (_cursor.WaitingTags ??= [])[itemId] = tags;
+            _unsavedWaitingTags[itemId] = tags;
         }
+
+        // Version 0.2.0 saved its cycles without waiting tags. Its queue can also have lost the items it passed.
+        internal string[] PassedByVersion020(IEnumerable<string> ids)
+            => _cursor is { WaitingTags: null }
+                ? ids.Except(_cursor.PendingItemIds.Skip(_cursor.NextIndex), StringComparer.OrdinalIgnoreCase).ToArray() : [];
 
         private void Validate(string itemId)
         {
@@ -188,11 +190,11 @@ public sealed partial class MetaTaggerStateStore
             _ready = _cursor is not null;
         }
 
-        internal Task FinishAsync(bool discardRemaining, CancellationToken token)
+        internal Task FinishAsync(bool discardRemaining, CancellationToken token, bool keepOpen = false)
         {
             if (!_ready || _cursor is null) { throw new InvalidOperationException("No active library cycle."); }
             _ready = false;
-            if (Remaining == 0 || discardRemaining) { _state.RunCursors.Remove(_profile!); }
+            if ((Remaining == 0 && !keepOpen) || discardRemaining) { _state.RunCursors.Remove(_profile!); }
             return PrepareFileAsync(token);
         }
 

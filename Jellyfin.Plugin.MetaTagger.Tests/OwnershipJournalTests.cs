@@ -120,11 +120,11 @@ public sealed class OwnershipJournalTests : IDisposable
 
         // Each checkpoint carries only the waiting tags noted since the previous one.
         var claim = await store.BeginCycleAsync(false, Token);
-        await claim.StartLibraryAsync("claim", new HashSet<string> { "a", "b", "c", "d" }, false, Token, noteWaitingTags: true);
-        claim.NoteWaitingTags(["meta:genre:old"]);
+        await claim.StartLibraryAsync("claim", new HashSet<string> { "a", "b", "c", "d" }, false, Token);
+        claim.NoteWaitingTags("a", ["meta:genre:old"]);
         claim.Skip("a");
         await claim.CommitAsync(Record("b"), true, Token);
-        claim.NoteWaitingTags(["meta:genre:older"]);
+        claim.NoteWaitingTags("c", ["meta:genre:older"]);
         claim.Skip("c");
         await claim.CommitAsync(Record("d"), true, Token);
         state = await store.LoadAsync(Token);

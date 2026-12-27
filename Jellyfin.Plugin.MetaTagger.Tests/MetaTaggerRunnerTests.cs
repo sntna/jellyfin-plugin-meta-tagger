@@ -2522,8 +2522,11 @@ public sealed partial class MetaTaggerRunnerTests : IDisposable
             return items ?? [];
         }
 
+        public Action<Guid>? BeforeLookup { get; set; }
+
         public BaseItem? GetItem(Guid itemId)
         {
+            BeforeLookup?.Invoke(itemId);
             return CurrentItems.FirstOrDefault(item => item.Id == itemId);
         }
 
