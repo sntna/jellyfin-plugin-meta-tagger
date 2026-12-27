@@ -14,7 +14,6 @@ public sealed partial class MetaTaggerStateStore
         private readonly MetaTaggerStateStore _store;
         private readonly MetaTaggerState _state;
         private readonly List<MetaTaggerStateItem> _pending = [];
-        private readonly Dictionary<string, string[]> _unsavedWaitingTags = [];
         private LedgerPosition? _expected;
         private readonly LedgerPosition? _primary;
         private readonly LedgerPosition? _backup;
@@ -43,7 +42,6 @@ public sealed partial class MetaTaggerStateStore
         internal Exception? Error { get; }
         internal MetaTaggerState Records { get; }
         internal int Remaining => _cursor is null ? 0 : _cursor.PendingItemIds.Length - _cursor.NextIndex;
-        internal IReadOnlyDictionary<string, string[]> WaitingTags => _cursor?.WaitingTags ?? [];
         internal string? Current => Remaining > 0 ? _cursor!.PendingItemIds[_cursor.NextIndex] : _singleItem;
 
         internal static async Task<LedgerCycle> OpenAsync(MetaTaggerStateStore store, bool probeWrite, CancellationToken cancellationToken)
@@ -104,11 +102,7 @@ public sealed partial class MetaTaggerStateStore
             _profile = profile;
             if (restart || !_state.RunCursors.TryGetValue(profile, out _cursor))
             {
-                _cursor = new()
-                {
-                    PendingItemIds = ids.Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.Ordinal).ToArray(),
-                    WaitingTags = []
-                };
+                _cursor = new() { PendingItemIds = ids.Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.Ordinal).ToArray() };
                 _state.RunCursors[profile] = _cursor;
             }
             else if (_cursor.PendingItemIds.Skip(_cursor.NextIndex).Any(id => !ids.Contains(id)))
@@ -141,23 +135,6 @@ public sealed partial class MetaTaggerStateStore
             _cursor.NextIndex++;
         }
 
-        // Saved with the cursor's next advance, so a cycle cannot resume past the item without them.
-        internal void NoteWaitingTags(string itemId, string[] tags)
-        {
-            if (_cursor is null) { return; }
-            (_cursor.WaitingTags ??= [])[itemId] = tags;
-            _unsavedWaitingTags[itemId] = tags;
-        }
-
-        // Version 0.2.0 saved its cycles without waiting tags. Its queue can also have lost the items it passed.
-        // The caller notes what waits on them once.
-        internal string[] TakeItemsPassedByVersion020(IEnumerable<string> ids)
-        {
-            if (_cursor is not { WaitingTags: null }) { return []; }
-            _cursor.WaitingTags = [];
-            return ids.Except(_cursor.PendingItemIds.Skip(_cursor.NextIndex), StringComparer.OrdinalIgnoreCase).ToArray();
-        }
-
         private void Validate(string itemId)
         {
             if (!_ready || string.IsNullOrWhiteSpace(itemId) || !string.Equals(Current, itemId, StringComparison.OrdinalIgnoreCase))
@@ -182,23 +159,21 @@ public sealed partial class MetaTaggerStateStore
             {
                 // A failed append may already be durable. Only a fresh load can safely resume.
                 _ready = false;
-                var advance = _cursor is null ? null : new CursorAdvance(_profile!, _cursor.NextIndex + 1,
-                    _unsavedWaitingTags.Count == 0 ? null : _unsavedWaitingTags);
+                var advance = _cursor is null ? null : new CursorAdvance(_profile!, _cursor.NextIndex + 1);
                 _expected = await _store.AppendAsync(_expected!, _pending, advance,
                     written ? CancellationToken.None : token).ConfigureAwait(false);
                 _pending.Clear();
-                _unsavedWaitingTags.Clear();
             }
             _state.Items[record.ItemId] = record;
             if (_cursor is not null) { _cursor.NextIndex++; }
             _ready = _cursor is not null;
         }
 
-        internal Task FinishAsync(bool discardRemaining, CancellationToken token, bool keepOpen = false)
+        internal Task FinishAsync(bool discardRemaining, CancellationToken token)
         {
             if (!_ready || _cursor is null) { throw new InvalidOperationException("No active library cycle."); }
             _ready = false;
-            if ((Remaining == 0 && !keepOpen) || discardRemaining) { _state.RunCursors.Remove(_profile!); }
+            if (Remaining == 0 || discardRemaining) { _state.RunCursors.Remove(_profile!); }
             return PrepareFileAsync(token);
         }
 

@@ -158,20 +158,19 @@ public sealed partial class MetaTaggerRunner
                     item = host.GetItem(item.Id)
                         ?? throw new InvalidOperationException("The queued item is no longer available.");
                     originalTags = [.. item.Tags ?? []];
-                    NoteWaitingTags(library!.Context, item);
                     if (IsMetadataLocked(item))
                     {
                         summary.ItemsSkippedLocked++;
                         return Complete("Protected", item.IsLocked
                             ? "Jellyfin metadata lock protects this item." : "Jellyfin metadata lock on Tags protects this item.");
                     }
-                    var rules = library.Context.Plan.Rules;
+                    var rules = library!.Context.Plan.Rules;
                     if (HasSkipControl(item, rules.Format))
                     {
                         summary.ItemsSkippedManual++;
                         return Complete("Protected", "Skipped because this item has a manual skip tag or its older lock alias.");
                     }
-                    if (library.Context.Eligibility is { } snapshot)
+                    if (library!.Context.Eligibility is { } snapshot)
                     {
                         state.Items.TryGetValue(cycle.Current!, out var entry);
                         eligibility = snapshot.Decide(item, entry);
@@ -292,8 +291,6 @@ public sealed partial class MetaTaggerRunner
                 if (library is not null)
                 {
                     summary.Failures++;
-                    // When Jellyfin cannot read the item, the listed copy still shows its tags.
-                    NoteWaitingTags(library.Context, item);
                     CompleteCursor();
                     if (configuration.QuietLogging) { logger.LogError(exception, "Meta Tagger failed for item {ItemId}.", item.Id); }
                     else { logger.LogError(exception, "Meta Tagger failed for item {ItemName} ({ItemId}).", item.Name, item.Id); }

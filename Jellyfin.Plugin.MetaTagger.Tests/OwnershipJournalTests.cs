@@ -118,17 +118,6 @@ public sealed class OwnershipJournalTests : IDisposable
         state.Items["other"] = Record("other");
         await store.SaveAsync(state, Token);
 
-        // Each checkpoint carries only the waiting tags noted since the previous one.
-        var claim = await store.BeginCycleAsync(false, Token);
-        await claim.StartLibraryAsync("claim", new HashSet<string> { "a", "b", "c", "d" }, false, Token);
-        claim.NoteWaitingTags("a", ["meta:genre:old"]);
-        claim.Skip("a");
-        await claim.CommitAsync(Record("b"), true, Token);
-        claim.NoteWaitingTags("c", ["meta:genre:older"]);
-        claim.Skip("c");
-        await claim.CommitAsync(Record("d"), true, Token);
-        state = await store.LoadAsync(Token);
-
         await AdvanceAsync(store, state, "second");
         state.Items["first"].LastAppliedTags = ["meta:genre:animation"];
         var cycle = await store.BeginCycleAsync(false, Token);
@@ -142,8 +131,6 @@ public sealed class OwnershipJournalTests : IDisposable
         using var export = JsonDocument.Parse(await File.ReadAllBytesAsync(Ledger));
         AssertMatchesExport("items");
         AssertMatchesExport("runCursors");
-        Assert.Equal("""{"a":["meta:genre:old"],"c":["meta:genre:older"]}""", JsonSerializer.Serialize(
-            export.RootElement.GetProperty("runCursors").GetProperty("claim").GetProperty("waitingTags")));
 
         void AssertMatchesExport(string property)
         {

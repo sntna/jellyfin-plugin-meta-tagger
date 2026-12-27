@@ -780,9 +780,9 @@ test('Activity tells administrators to retry explicit Apply after a baseline cap
     assert.match(page.element('OverviewCounts').textContent, /Retry explicit Apply to authorize backfill/);
 });
 
-test('Activity says to run Apply tags now first when a run cannot tell which earlier tags still wait', async () => {
+test('Activity says to run Apply tags now first when a run left earlier tags unrecorded', async () => {
     const page = await readyDashboard();
-    await page.respond('MetaTagger/Runs', [runView(libraryApply, { RunId: 'upgraded-cycle', Invocation: 'DefaultScheduled',
+    await page.respond('MetaTagger/Runs', [runView(libraryApply, { RunId: 'next-cycle', Invocation: 'DefaultScheduled',
         Guidance: ['EarlierTagsUnverified'] })]);
     assert.match(page.element('OverviewCounts').textContent,
         /may still have unrecorded tags from an earlier installation\. Run Apply tags now first, then choose Next scheduled run again/);
@@ -3685,7 +3685,7 @@ test('earlier-installation copy names the tasks it applies to and keeps both war
     assert.match(help(), /daily Generate metadata tags task and post-scan runs/);
     assert.match(help(), /not Apply tags now or Check changes first/);
     assert.match(help(), /clears when the daily task completes its cycle, even if some items fail/i);
-    assert.match(help(), /stays on while existing items with unrecorded tags wait for Apply tags now/i);
+    assert.match(help(), /Run Apply tags now first\. This choice skips existing items that still wait for it/);
     assert.equal(page.element('TemporaryClaimTagsWarning').hidden, false);
     assert.equal(page.element('ClaimTagsWarning').hidden, true);
     await page.edit('EarlierInstallationChoice', 'Every');

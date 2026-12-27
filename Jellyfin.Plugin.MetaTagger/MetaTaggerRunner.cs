@@ -262,15 +262,13 @@ public sealed partial class MetaTaggerRunner
                 cancellationToken).ConfigureAwait(false);
             activeCycle = cycle;
             var itemContext = new LibraryItemContext(configuration, cycle, plan, generationSnapshot, budget, started, summary);
-            NoteTagsPassedByVersion020(itemContext, itemsById);
             await ProcessLibraryItemsAsync(itemContext, itemsById, record, previewChanges, missingRecordedTags,
                 progress, cancellationToken).ConfigureAwait(false);
-            var claimWaits = false;
             if (summary.ItemsRemaining == 0)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                claimWaits = plan.Actions.HasFlag(MetaTaggerOneTimeAction.Claim)
-                    && ClaimWaits(itemContext, itemsById, record, cancellationToken);
+                summary.EarlierTagsUnverified = plan.Actions.HasFlag(MetaTaggerOneTimeAction.Claim)
+                    && LeavesUnrecordedTags(itemContext, itemsById.Values, cancellationToken);
                 if (ShouldPruneLedger(options))
                 {
                     summary.LedgerEntriesPruned = state.PruneMissingItems(
@@ -289,8 +287,7 @@ public sealed partial class MetaTaggerRunner
             }
 
             // A consumed cleanup approval cannot resume without another preview.
-            await cycle.FinishAsync(options.ApprovedCleanupChanges is not null, cancellationToken,
-                keepOpen: summary.BudgetLimitReached).ConfigureAwait(false);
+            await cycle.FinishAsync(options.ApprovedCleanupChanges is not null, cancellationToken).ConfigureAwait(false);
             stopwatch.Stop();
             summary.ElapsedMilliseconds = stopwatch.Elapsed.TotalMilliseconds;
 
@@ -301,7 +298,6 @@ public sealed partial class MetaTaggerRunner
             var acknowledgedActions = summary.ItemsRemaining == 0 && !summary.BudgetLimitReached
                 ? plan.Actions
                 : MetaTaggerOneTimeAction.None;
-            if (claimWaits) { acknowledgedActions &= ~MetaTaggerOneTimeAction.Claim; }
             _host.PublishRunConfiguration(new MetaTaggerRunConfigurationPublication(
                 sourceConfiguration,
                 MetaTaggerRunSummaryFormatter.Format(summary),
@@ -436,89 +432,36 @@ public sealed partial class MetaTaggerRunner
         }
     }
 
-    // Every library run can resume a cycle that Next scheduled run started, so both note the tags.
-    private static void NoteWaitingTags(LibraryItemContext context, BaseItem item)
-    {
-        var itemId = item.Id.ToString("N");
-        var entry = context.Cycle.Records.Items.GetValueOrDefault(itemId);
-        if (context.Plan.Rules.ClaimLegacy
-            && context.Eligibility?.Decide(item, entry) is not (null or GenerationItemEligibility.Eligible)
-            && UnrecordedTags(item.Tags, entry, context.Plan.Rules.Format) is { Length: > 0 } tags)
-        {
-            context.Cycle.NoteWaitingTags(itemId, tags);
-        }
-    }
-
-    // Version 0.2.0 did not save which tags wait. A person may have entered an unrecorded tag after the plugin recorded
-    // the item, so a tag waits only on an item without any record: the cycle certainly skipped that one.
-    private static void NoteTagsPassedByVersion020(LibraryItemContext context, Dictionary<string, BaseItem> itemsById)
-    {
-        if (!context.Plan.Rules.ClaimLegacy || context.Eligibility is not { } eligibility) { return; }
-        foreach (var itemId in context.Cycle.TakeItemsPassedByVersion020(itemsById.Keys))
-        {
-            var item = itemsById[itemId];
-            var entry = context.Cycle.Records.Items.GetValueOrDefault(itemId);
-            var tags = UnrecordedTags(item.Tags, entry, context.Plan.Rules.Format);
-            if (tags.Length == 0) { continue; }
-            var skipped = entry is null && eligibility.Decide(item, entry) == GenerationItemEligibility.BackfillRequired;
-            context.Cycle.NoteWaitingTags(itemId, skipped ? tags : []);
-        }
-    }
-
-    // A tag the cycle passed stops waiting once it is recorded, removed or protected. A person can change the item
-    // after the run listed or passed it, so only the item as it is now decides.
-    private bool ClaimWaits(LibraryItemContext context, Dictionary<string, BaseItem> itemsById, MetaTaggerRunRecord record,
-        CancellationToken cancellationToken)
+    // Next scheduled run clears when its cycle completes, so a later run cannot record tags that people type after it.
+    // Tags on items that wait for Apply tags now stay unrecorded, and the run result says what to do about them.
+    private bool LeavesUnrecordedTags(LibraryItemContext context, IEnumerable<BaseItem> items, CancellationToken cancellationToken)
     {
         var format = context.Plan.Rules.Format;
-        var unverified = false;
-        foreach (var (itemId, noted) in context.Cycle.WaitingTags)
+        foreach (var listed in items)
         {
-            var certain = noted.Length > 0;
-            // One uncertain tag is enough for the instruction.
-            if ((unverified && !certain) || !itemsById.TryGetValue(itemId, out var listed)) { continue; }
-            var entry = context.Cycle.Records.Items.GetValueOrDefault(itemId);
-            if (certain && !noted.Except(entry?.LastAppliedTags ?? [], StringComparer.OrdinalIgnoreCase).Any()) { continue; }
-
+            var recorded = context.Cycle.Records.Items.GetValueOrDefault(listed.Id.ToString("N"))?.LastAppliedTags ?? [];
+            if (!HasUnrecorded(listed)) { continue; }
             cancellationToken.ThrowIfCancellationRequested();
             // The cycle already used its item allowance. Only elapsed time applies here.
-            if (context.Budget.ShouldStopBeforeItem(new MetaTaggerRunSummary(), _clock.UtcNow, out var reason))
-            {
-                // The cycle stays open, so the next run finishes this check without repeating the items.
-                MetaTaggerRunBudget.MarkBudgetLimitReached(context.Summary, reason, 0);
-                return true;
-            }
-
+            if (context.Budget.ShouldStopBeforeItem(new MetaTaggerRunSummary(), _clock.UtcNow, out _)) { return true; }
             try
             {
-                if (_host.GetItem(listed.Id) is not { } item || IsMetadataLocked(item) || HasSkipControl(item, format)) { continue; }
-                var tags = UnrecordedTags(item.Tags, entry, format);
-                if (tags.Intersect(noted, StringComparer.OrdinalIgnoreCase).Any()) { return true; }
-                unverified |= !certain && tags.Length > 0;
+                // The item can have changed after the run listed it.
+                if (_host.GetItem(listed.Id) is { } item && !IsMetadataLocked(item) && !HasSkipControl(item, format)
+                    && HasUnrecorded(item)) { return true; }
             }
             catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
-                context.Summary.Failures++;
-                _logger.LogError(exception, "Meta Tagger could not check the waiting tags of item {ItemId}.", listed.Id);
-                record.AddItem(new MetaTaggerRunItem
-                {
-                    ItemId = itemId, Name = listed.Name, ItemType = listed.GetType().Name, Outcome = "Failed",
-                    WriteOutcome = "NotAttempted", OwnershipOutcome = "NotApplicable", KeptTags = [.. listed.Tags ?? []],
-                    Reason = "Jellyfin could not read this item to check its waiting tags. Check the server log."
-                        + (certain ? " Next scheduled run stays on." : string.Empty)
-                });
-                if (certain) { return true; }
-                unverified = true;
+                _logger.LogError(exception, "Meta Tagger could not check item {ItemId} for unrecorded tags.", listed.Id);
+                return true;
             }
+
+            bool HasUnrecorded(BaseItem item) => (item.Tags ?? []).Except(recorded, StringComparer.OrdinalIgnoreCase)
+                .Any(tag => format.IsGenerated(tag) && !format.IsManual(tag));
         }
 
-        context.Summary.EarlierTagsUnverified = unverified;
         return false;
     }
-
-    private static string[] UnrecordedTags(IEnumerable<string>? tags, MetaTaggerStateItem? entry, TagFormat format)
-        => (tags ?? []).Where(tag => format.IsGenerated(tag) && !format.IsManual(tag))
-            .Except(entry?.LastAppliedTags ?? [], StringComparer.OrdinalIgnoreCase).ToArray();
 
     private static bool IsMetadataLocked(BaseItem item)
         => item.IsLocked || item.LockedFields?.Contains(MetadataField.Tags) == true;
