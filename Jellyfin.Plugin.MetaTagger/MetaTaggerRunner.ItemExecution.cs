@@ -158,15 +158,14 @@ public sealed partial class MetaTaggerRunner
                     item = host.GetItem(item.Id)
                         ?? throw new InvalidOperationException("The queued item is no longer available.");
                     originalTags = [.. item.Tags ?? []];
-                    if (item.IsLocked || item.LockedFields?.Contains(MetadataField.Tags) == true)
+                    if (IsMetadataLocked(item))
                     {
                         summary.ItemsSkippedLocked++;
                         return Complete("Protected", item.IsLocked
                             ? "Jellyfin metadata lock protects this item." : "Jellyfin metadata lock on Tags protects this item.");
                     }
                     var rules = library!.Context.Plan.Rules;
-                    if ((item.Tags ?? []).Any(tag => string.Equals(tag, rules.Format.Skip, StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(tag, rules.Format.Lock, StringComparison.OrdinalIgnoreCase)))
+                    if (HasSkipControl(item, rules.Format))
                     {
                         summary.ItemsSkippedManual++;
                         return Complete("Protected", "Skipped because this item has a manual skip tag or its older lock alias.");

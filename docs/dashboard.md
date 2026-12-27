@@ -107,7 +107,9 @@ ones, so they can be removed according to the Outdated tags setting:
 
 - **Off** manages only recorded tags and tags matching current generated output.
 - **Next scheduled run** records them on daily and post-scan runs until the
-  daily task completes its cycle, even if some items fail.
+  daily task completes its cycle, even if some items fail. Run **Apply tags
+  now** first, because it skips existing items that still wait for it. If it
+  leaves unrecorded tags, the run result says so.
 - **Every library run** records them on every library tagging run.
 
 **Remove plugin tags** removes only tags recorded as plugin-owned. Choose

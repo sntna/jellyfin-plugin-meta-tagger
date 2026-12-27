@@ -68,6 +68,9 @@ public sealed class MetaTaggerRunSummary
 
     public int ItemsRemaining { get; set; }
 
+    // Next scheduled run cleared, but some items may still have unrecorded generated tags.
+    public bool EarlierTagsUnverified { get; set; }
+
     public int LedgerEntriesPruned { get; set; }
 
     public int PreviewChangesExported { get; set; }

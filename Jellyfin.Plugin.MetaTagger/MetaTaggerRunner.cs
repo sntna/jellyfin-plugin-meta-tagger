@@ -267,6 +267,8 @@ public sealed partial class MetaTaggerRunner
             if (summary.ItemsRemaining == 0)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                summary.EarlierTagsUnverified = plan.Actions.HasFlag(MetaTaggerOneTimeAction.Claim)
+                    && LeavesUnrecordedTags(itemContext, itemsById.Values, cancellationToken);
                 if (ShouldPruneLedger(options))
                 {
                     summary.LedgerEntriesPruned = state.PruneMissingItems(
@@ -429,6 +431,44 @@ public sealed partial class MetaTaggerRunner
                 : 1;
         }
     }
+
+    // Next scheduled run clears when its cycle completes, so a later run cannot record tags that people type after it.
+    // Tags on items that wait for Apply tags now stay unrecorded, and the run result says what to do about them.
+    private bool LeavesUnrecordedTags(LibraryItemContext context, IEnumerable<BaseItem> items, CancellationToken cancellationToken)
+    {
+        var format = context.Plan.Rules.Format;
+        foreach (var listed in items)
+        {
+            var recorded = context.Cycle.Records.Items.GetValueOrDefault(listed.Id.ToString("N"))?.LastAppliedTags ?? [];
+            if (!HasUnrecorded(listed)) { continue; }
+            cancellationToken.ThrowIfCancellationRequested();
+            // The cycle already used its item allowance. Only elapsed time applies here.
+            if (context.Budget.ShouldStopBeforeItem(new MetaTaggerRunSummary(), _clock.UtcNow, out _)) { return true; }
+            try
+            {
+                // The item can have changed after the run listed it.
+                if (_host.GetItem(listed.Id) is { } item && !IsMetadataLocked(item) && !HasSkipControl(item, format)
+                    && HasUnrecorded(item)) { return true; }
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogError(exception, "Meta Tagger could not check item {ItemId} for unrecorded tags.", listed.Id);
+                return true;
+            }
+
+            bool HasUnrecorded(BaseItem item) => (item.Tags ?? []).Except(recorded, StringComparer.OrdinalIgnoreCase)
+                .Any(tag => format.IsGenerated(tag) && !format.IsManual(tag));
+        }
+
+        return false;
+    }
+
+    private static bool IsMetadataLocked(BaseItem item)
+        => item.IsLocked || item.LockedFields?.Contains(MetadataField.Tags) == true;
+
+    private static bool HasSkipControl(BaseItem item, TagFormat format)
+        => (item.Tags ?? []).Any(tag => string.Equals(tag, format.Skip, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(tag, format.Lock, StringComparison.OrdinalIgnoreCase));
 
     private static bool ShouldPruneLedger(MetaTaggerRunOptions options)
     {
