@@ -68,7 +68,7 @@ public sealed partial class MetaTaggerRunner
         if (Guid.TryParseExact(term, "N", out var id) || Guid.TryParseExact(term, "D", out id))
         {
             var item = _host.GetItem(id);
-            if (item is null || !SupportedGenerationTypes.Any(type => type.ToString() == item.GetType().Name))
+            if (item is null || !IsSupportedItem(item))
             {
                 return [];
             }
@@ -238,10 +238,9 @@ public sealed partial class MetaTaggerRunner
             if (generation is null) { return summary; }
 
             // Limit the Jellyfin query without changing the saved cleanup cursor's profile.
-            var items = _host.GetItems(options.ClearGeneratedTags ? SupportedGenerationTypes : includedItemTypes);
-            var scopedItems = options.CleanupItemId is { } cleanupItemId
-                ? items.Where(item => item.Id == cleanupItemId)
-                : items;
+            IEnumerable<BaseItem> scopedItems = options.CleanupItemId is { } cleanupItemId
+                ? _host.GetItem(cleanupItemId) is { } cleanupItem && IsSupportedItem(cleanupItem) ? [cleanupItem] : []
+                : _host.GetItems(options.ClearGeneratedTags ? SupportedGenerationTypes : includedItemTypes);
             if (options.ClearGeneratedTags)
             {
                 scopedItems = scopedItems.Where(item => state.Items.TryGetValue(item.Id.ToString("N"), out var entry)

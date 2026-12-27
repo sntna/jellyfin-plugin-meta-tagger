@@ -1,5 +1,8 @@
 using Jellyfin.Data.Enums;
 using Jellyfin.Plugin.MetaTagger.Configuration;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.Entities.TV;
 
 namespace Jellyfin.Plugin.MetaTagger;
 
@@ -27,6 +30,10 @@ public sealed partial class MetaTaggerRunner
 
     private static readonly BaseItemKind[] SupportedGenerationTypes =
         [BaseItemKind.Movie, BaseItemKind.Series, BaseItemKind.Episode, BaseItemKind.Video];
+
+    // Accepts what a query for SupportedGenerationTypes returns. MusicVideo and Trailer extend Video but are other types.
+    private static bool IsSupportedItem(BaseItem item)
+        => item is Movie or Series or Episode || item.GetType() == typeof(Video);
 
     private static string? GenerationExclusionReason(GenerationItemEligibility? eligibility) => eligibility switch
     {
