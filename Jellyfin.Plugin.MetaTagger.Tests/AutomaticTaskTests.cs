@@ -1,6 +1,8 @@
 using Jellyfin.Plugin.MetaTagger;
+using Jellyfin.Plugin.MetaTagger.Configuration;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Model.Entities;
 using Xunit;
 
 namespace Jellyfin.Plugin.MetaTagger.Tests;
@@ -82,5 +84,152 @@ public sealed partial class MetaTaggerRunnerTests
         await task.Run(new NoOpProgress(), CancellationToken.None);
         Assert.Contains("meta:genre:comedy", added.Tags);
         Assert.Equal("Completed", (await store.LoadRunsAsync(CancellationToken.None))[0].Outcome);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NextRunClaim_StaysOnUntilApplyLetsTheDailyTaskRecordTheWaitingTag(bool previewOnly)
+    {
+        var existing = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"], Tags = ["meta:genre:old"] };
+        var plugin = await CreateConfirmedPluginWithNextRunClaimAsync(new PluginConfiguration { PreviewOnly = previewOnly });
+        var host = new PersistedConfigurationHost(plugin, [existing]);
+
+        await RunDailyTaskAsync(host);
+
+        Assert.True(CreatePersistedPlugin().Configuration.ClaimExistingGeneratedTagsOnNextRun);
+        Assert.Empty(await RecordedTagsAsync(existing));
+
+        await new ApplyMetadataTagTask(CreateRunner(host)).ExecuteAsync(new NoOpProgress(), CancellationToken.None);
+        await RunDailyTaskAsync(host);
+
+        Assert.Equal(["meta:genre:drama", "meta:genre:old"], await RecordedTagsAsync(existing));
+        Assert.False(CreatePersistedPlugin().Configuration.ClaimExistingGeneratedTagsOnNextRun);
+    }
+
+    [Theory]
+    [InlineData(true, "META:Genre:Old")]
+    [InlineData(false, "Favorite")]
+    [InlineData(false, "meta:manual:keep")]
+    [InlineData(false, "meta:genre:old", "meta:manual:tagger:skip")]
+    [InlineData(false, "meta:genre:old", "meta:manual:tagger:lock")]
+    public async Task NextRunClaim_WaitsOnlyForTagsItCanRecord(bool staysOn, params string[] tags)
+    {
+        var existing = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"], Tags = tags };
+        // Manual tags can share the generated prefix.
+        var plugin = await CreateConfirmedPluginWithNextRunClaimAsync(
+            new PluginConfiguration { PreviewOnly = false, ManualTagPrefix = "meta:manual" });
+
+        await RunDailyTaskAsync(new PersistedConfigurationHost(plugin, [existing]));
+
+        Assert.Equal(staysOn, plugin.Configuration.ClaimExistingGeneratedTagsOnNextRun);
+    }
+
+    [Theory]
+    [InlineData(true, new MetadataField[0])]
+    [InlineData(false, new[] { MetadataField.Tags })]
+    public async Task NextRunClaim_DoesNotWaitForALockedItem(bool itemLocked, MetadataField[] lockedFields)
+    {
+        var existing = new Movie
+        {
+            Id = Guid.NewGuid(), Genres = ["Drama"], Tags = ["meta:genre:old"], IsLocked = itemLocked, LockedFields = lockedFields
+        };
+        var plugin = await CreateConfirmedPluginWithNextRunClaimAsync(new PluginConfiguration { PreviewOnly = false });
+
+        await RunDailyTaskAsync(new PersistedConfigurationHost(plugin, [existing]));
+
+        Assert.False(plugin.Configuration.ClaimExistingGeneratedTagsOnNextRun);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NextRunClaim_StaysOnWhenAnEarlierRunOfTheCycleSkippedTheItem(bool applyItemBetweenRuns)
+    {
+        // The queue is in item ID order, so the first run skips the existing item and the second completes the cycle.
+        var existing = new Movie { Id = new Guid(1, 0, 0, new byte[8]), Genres = ["Drama"], Tags = ["meta:genre:old"] };
+        var last = new Movie { Id = new Guid(2, 0, 0, new byte[8]), Tags = ["manual:tagger:skip"] };
+        var plugin = await CreateConfirmedPluginWithNextRunClaimAsync(
+            new PluginConfiguration { PreviewOnly = false, MaxItemsPerRun = 1 });
+        var host = new PersistedConfigurationHost(plugin, [existing, last]);
+        await RunDailyTaskAsync(host);
+        Assert.Equal(1, (await new MetaTaggerStateStore(_directory).LoadSummaryAsync(CancellationToken.None))!.ItemsRemaining);
+        if (applyItemBetweenRuns) { await CreateRunner(host).ApplyItemAsync(existing.Id, CancellationToken.None); }
+
+        await RunDailyTaskAsync(host);
+
+        Assert.Equal(0, (await new MetaTaggerStateStore(_directory).LoadSummaryAsync(CancellationToken.None))!.ItemsRemaining);
+        Assert.DoesNotContain("meta:genre:old", await RecordedTagsAsync(existing));
+        Assert.True(plugin.Configuration.ClaimExistingGeneratedTagsOnNextRun);
+
+        // The next cycle records the tag only when the item no longer waits.
+        await RunDailyTaskAsync(host);
+        await RunDailyTaskAsync(host);
+
+        Assert.Equal(applyItemBetweenRuns, (await RecordedTagsAsync(existing)).Contains("meta:genre:old"));
+        Assert.Equal(!applyItemBetweenRuns, plugin.Configuration.ClaimExistingGeneratedTagsOnNextRun);
+    }
+
+    [Fact]
+    public async Task NextRunClaim_StaysOnAloneWhenTheRunAlsoRechecksAllItems()
+    {
+        var existing = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"], Tags = ["meta:genre:old"] };
+        var plugin = await CreateConfirmedPluginWithNextRunClaimAsync(
+            new PluginConfiguration { PreviewOnly = false, ForceFullScanOnNextRun = true });
+
+        await RunDailyTaskAsync(new PersistedConfigurationHost(plugin, [existing]));
+
+        Assert.False(plugin.Configuration.ForceFullScanOnNextRun);
+        Assert.True(plugin.Configuration.ClaimExistingGeneratedTagsOnNextRun);
+    }
+
+    [Fact]
+    public async Task NextRunClaim_ClearsWhenARecordRebuildRecordsTheWaitingItem()
+    {
+        var existing = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"], Tags = ["meta:genre:old"] };
+        var plugin = await CreateConfirmedPluginWithNextRunClaimAsync(
+            new PluginConfiguration { PreviewOnly = false, RebuildTrackingLedgerOnNextRun = true });
+
+        await RunDailyTaskAsync(new PersistedConfigurationHost(plugin, [existing]));
+
+        Assert.Equal(["meta:genre:old"], await RecordedTagsAsync(existing));
+        Assert.False(plugin.Configuration.ClaimExistingGeneratedTagsOnNextRun);
+    }
+
+    [Fact]
+    public async Task NextRunClaim_StaysOnWhenTheLibraryBaselineCannotBeVerified()
+    {
+        var existing = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"], Tags = ["Favorite"] };
+        var plugin = await CreateConfirmedPluginWithNextRunClaimAsync(new PluginConfiguration { PreviewOnly = false });
+        var host = new PersistedConfigurationHost(plugin, [existing]);
+        await new ApplyMetadataTagTask(CreateRunner(host)).ExecuteAsync(new NoOpProgress(), CancellationToken.None);
+        existing.Tags = ["meta:genre:old"];
+        File.Delete(Path.Combine(_directory, "meta-tagger-baseline.json"));
+
+        await RunDailyTaskAsync(host);
+
+        Assert.DoesNotContain("meta:genre:old", await RecordedTagsAsync(existing));
+        Assert.True(plugin.Configuration.ClaimExistingGeneratedTagsOnNextRun);
+    }
+
+    // A ledger without saved settings is an earlier installation the owner must confirm.
+    private async Task<Plugin> CreateConfirmedPluginWithNextRunClaimAsync(PluginConfiguration settings)
+    {
+        var dataPath = Path.Combine(_directory, "plugins", "Jellyfin.Plugin.MetaTagger");
+        await new MetaTaggerStateStore(dataPath).SaveAsync(new MetaTaggerState(), CancellationToken.None);
+        var plugin = CreatePersistedPlugin();
+        CreateRunner(new PersistedConfigurationHost(plugin, [])).ConfirmInstallation();
+        settings.ClaimExistingGeneratedTagsOnNextRun = true;
+        plugin.UpdateConfiguration(settings);
+        return plugin;
+    }
+
+    private Task RunDailyTaskAsync(PersistedConfigurationHost host)
+        => new ScheduledTagTask(CreateRunner(host)).ExecuteAsync(new NoOpProgress(), CancellationToken.None);
+
+    private async Task<string[]> RecordedTagsAsync(BaseItem item)
+    {
+        var state = await new MetaTaggerStateStore(_directory).LoadAsync(CancellationToken.None);
+        return state.Items.TryGetValue(item.Id.ToString("N"), out var entry) ? entry.LastAppliedTags.Order().ToArray() : [];
     }
 }

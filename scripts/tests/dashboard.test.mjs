@@ -3677,6 +3677,7 @@ test('earlier-installation copy names the tasks it applies to and keeps both war
     assert.match(help(), /daily Generate metadata tags task and post-scan runs/);
     assert.match(help(), /not Apply tags now or Check changes first/);
     assert.match(help(), /clears when the daily task completes its cycle, even if some items fail/i);
+    assert.match(help(), /stays on while existing items with unrecorded tags wait for Apply tags now/i);
     assert.equal(page.element('TemporaryClaimTagsWarning').hidden, false);
     assert.equal(page.element('ClaimTagsWarning').hidden, true);
     await page.edit('EarlierInstallationChoice', 'Every');

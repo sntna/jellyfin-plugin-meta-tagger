@@ -371,6 +371,11 @@ internal sealed class GenerationPolicy(
             return entry?.LastWriteUtc is not null && entry.LastAppliedTags?.Length > 0
                 ? GenerationItemEligibility.Eligible : GenerationItemEligibility.BackfillRequired;
         }
+
+        // Only a type grant restarts a library cycle, so a cycle may have skipped an item before its own grant.
+        internal bool MayHaveSkipped(BaseItem item, MetaTaggerStateItem? entry)
+            => Decide(item, entry) != GenerationItemEligibility.Eligible
+                || (_authorizedIds.Contains(item.Id) && !_authorizedTypes.Contains(GenerationItemType(item)));
     }
 
     internal static string GenerationItemType(BaseItem item) => item switch
