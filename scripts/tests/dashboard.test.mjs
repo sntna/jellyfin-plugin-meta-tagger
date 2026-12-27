@@ -3835,6 +3835,22 @@ test('returning to the dashboard during a run replaces the latest run shown on t
     assert.equal(page.element('LatestRunDetailsButton').hidden, true);
 });
 
+test('returning to the dashboard after a run ended while the page was hidden shows the Latest run loading', async () => {
+    const page = dashboard();
+    await page.event('MetaTaggerConfigPage', 'pageshow');
+    await page.respond('MetaTagger/RunHandles/Current', applying);
+    await page.respond('load-settings', { IsEnabled: true });
+    assert.equal(page.element('OverviewOutcome').textContent, 'Run in progress');
+    await page.event('MetaTaggerConfigPage', 'pagehide');
+    await page.event('MetaTaggerConfigPage', 'pageshow');
+    await page.respond('MetaTagger/RunHandles/Current', null);
+    assert.equal(page.element('OverviewOutcome').textContent, 'Loading latest run…');
+    await page.respond('load-settings', { IsEnabled: true });
+    assert.equal(page.sent('MetaTagger/Runs').length, 1);
+    assert.equal(page.element('OverviewOutcome').textContent, 'Loading latest run…');
+    assert.equal(page.element('OverviewCounts').textContent, '');
+});
+
 test('reload that finds an item Apply after settings load says Earlier activity loads when the run ends', async () => {
     const page = dashboard();
     await page.event('MetaTaggerConfigPage', 'pageshow');
@@ -3928,6 +3944,25 @@ for (const [scope, itemId, feedbackId] of [['library', undefined, 'TaskFeedback'
         await page.tick();
         return page;
     }
+
+    test('a followed ' + scope + ' run that ends shows the Latest run loading until Earlier activity answers', async () => {
+        const page = await followedRun();
+        assert.equal(page.element('OverviewOutcome').textContent, 'Run in progress');
+        await page.respond('MetaTagger/RunHandles/followed', runStatus({ RunId: 'followed', ItemId: itemId, Summary: { RunId: 'followed' } }));
+        assert.equal(page.sent('MetaTagger/Runs').length, 1);
+        assert.equal(page.element('OverviewOutcome').textContent, 'Loading latest run…');
+        assert.equal(page.element('OverviewCounts').textContent, '');
+        await page.respond('MetaTagger/Runs', [runView(libraryApply, { RunId: 'followed' })]);
+        assert.equal(page.element('OverviewOutcome').textContent, 'Apply tag changes · Completed');
+    });
+
+    test('a followed ' + scope + ' run that ends shows the Latest run unavailable when Earlier activity fails', async () => {
+        const page = await followedRun();
+        await page.respond('MetaTagger/RunHandles/followed', runStatus({ RunId: 'followed', ItemId: itemId, Summary: { RunId: 'followed' } }));
+        await page.fail('MetaTagger/Runs');
+        assert.equal(page.element('OverviewOutcome').textContent, 'Earlier activity unavailable');
+        assert.equal(page.element('OverviewCounts').textContent, 'Select Refresh activity to try again.');
+    });
 
     test('a followed ' + scope + ' run that is gone with no current run reloads Earlier activity', async () => {
         const page = await followedRun();

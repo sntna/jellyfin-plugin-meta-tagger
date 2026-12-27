@@ -3399,6 +3399,14 @@
                     if (pendingFeedOpen) { openFeedRun(pendingFeedOpen); }
                     resumeFeedReads();
                 }
+                function markHistoryLoading() {
+                    // The run the card waited for has ended, or the page returned and its state is unknown.
+                    if (historyStatus === 'waiting') {
+                        document.querySelector('#OverviewOutcome').textContent = 'Loading latest run…';
+                        document.querySelector('#OverviewCounts').textContent = '';
+                    }
+                    historyStatus = 'loading';
+                }
                 function loadRuns() {
                     if (!active || !settingsLoaded) { return; }
                     // History reads wait for the current run. followRun reads history when the run ends.
@@ -3415,7 +3423,7 @@
                         }
                         return;
                     }
-                    historyStatus = 'loading';
+                    markHistoryLoading();
                     setFeedbackTone('RunsFeedback', 'neutral');
                     document.querySelector('#RunsFeedback').textContent = 'Loading earlier activity…';
                     runRequest('runs', function () { return ApiClient.getJSON(ApiClient.getUrl('MetaTagger/Runs')); }, showRunHistory, function () {
@@ -4074,7 +4082,7 @@
                         validationEditors = {};
                         latestReview = null;
                         recordedPreview = null;
-                        historyStatus = 'loading';
+                        markHistoryLoading();
                         hasUnsavedChanges = false;
                         revision++;
                         invalidateCleanup('Preview tag removal, review the listed tags, then confirm removal. Previewing does not change tags.');
