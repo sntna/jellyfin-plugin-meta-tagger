@@ -174,7 +174,8 @@ internal static class MetaTaggerRunRules
             "Uncertain" => "Uncertain",
             _ => null
         };
-        return new[] { limit, next }.OfType<string>().ToArray();
+        var earlierTags = summary.EarlierTagsUnverified ? "EarlierTagsUnverified" : null;
+        return new[] { limit, next, earlierTags }.OfType<string>().ToArray();
     }
 
     // Item Apply recalculates current metadata, so only a state that Apply cannot change blocks it.

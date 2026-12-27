@@ -780,6 +780,14 @@ test('Activity tells administrators to retry explicit Apply after a baseline cap
     assert.match(page.element('OverviewCounts').textContent, /Retry explicit Apply to authorize backfill/);
 });
 
+test('Activity says to run Apply tags now first when a run cannot tell which earlier tags still wait', async () => {
+    const page = await readyDashboard();
+    await page.respond('MetaTagger/Runs', [runView(libraryApply, { RunId: 'upgraded-cycle', Invocation: 'DefaultScheduled',
+        Guidance: ['EarlierTagsUnverified'] })]);
+    assert.match(page.element('OverviewCounts').textContent,
+        /may still have unrecorded tags from an earlier installation\. Run Apply tags now first, then choose Next scheduled run again/);
+});
+
 test('Activity keeps item run-limit guidance after baseline verification', async () => {
     const page = await readyDashboard();
     await page.respond('MetaTagger/Runs', [runView(libraryApply, { RunId: 'limited-item-apply', ScopeLabel: 'One item', Outcome: 'Budget limited',

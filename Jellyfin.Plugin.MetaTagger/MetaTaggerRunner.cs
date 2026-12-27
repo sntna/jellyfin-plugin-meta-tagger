@@ -262,12 +262,7 @@ public sealed partial class MetaTaggerRunner
                 cancellationToken).ConfigureAwait(false);
             activeCycle = cycle;
             var itemContext = new LibraryItemContext(configuration, cycle, plan, generationSnapshot, budget, started, summary);
-            // An unrecorded tag on an item the plugin already manages may have been entered after the cycle passed it.
-            foreach (var itemId in cycle.PassedByVersion020(itemsById.Keys)
-                .Where(id => !GenerationPolicy.Snapshot.IsManaged(state.Items.GetValueOrDefault(id))))
-            {
-                NoteWaitingTags(itemContext, itemsById[itemId]);
-            }
+            await NoteTagsPassedByVersion020Async(itemContext, itemsById, cancellationToken).ConfigureAwait(false);
             await ProcessLibraryItemsAsync(itemContext, itemsById, record, previewChanges, missingRecordedTags,
                 progress, cancellationToken).ConfigureAwait(false);
             var claimWaits = false;
@@ -447,9 +442,10 @@ public sealed partial class MetaTaggerRunner
         var itemId = item.Id.ToString("N");
         var entry = context.Cycle.Records.Items.GetValueOrDefault(itemId);
         if (context.Plan.Rules.ClaimLegacy
-            && context.Eligibility?.Decide(item, entry) is not (null or GenerationItemEligibility.Eligible))
+            && context.Eligibility?.Decide(item, entry) is not (null or GenerationItemEligibility.Eligible)
+            && UnrecordedTags(item.Tags, entry, context.Plan.Rules.Format) is { Length: > 0 } tags)
         {
-            context.Cycle.NoteWaitingTags(itemId, UnrecordedTags(item, entry, context.Plan.Rules.Format).ToArray());
+            context.Cycle.NoteWaitingTags(itemId, tags);
         }
     }
 
@@ -457,11 +453,21 @@ public sealed partial class MetaTaggerRunner
     private bool ClaimWaits(LibraryItemContext context, Dictionary<string, BaseItem> itemsById, MetaTaggerRunRecord record,
         CancellationToken cancellationToken)
     {
+        var format = context.Plan.Rules.Format;
+        var unverified = false;
         foreach (var (itemId, noted) in context.Cycle.WaitingTags)
         {
-            var recorded = context.Cycle.Records.Items.GetValueOrDefault(itemId)?.LastAppliedTags ?? [];
-            var tags = noted.Except(recorded, StringComparer.OrdinalIgnoreCase).ToArray();
-            if (tags.Length == 0 || !itemsById.TryGetValue(itemId, out var listed)) { continue; }
+            if (!itemsById.TryGetValue(itemId, out var listed)) { continue; }
+            var entry = context.Cycle.Records.Items.GetValueOrDefault(itemId);
+            if (noted.Length == 0)
+            {
+                unverified |= !IsMetadataLocked(listed) && !HasSkipControl(listed, format)
+                    && UnrecordedTags(listed.Tags, entry, format).Length > 0;
+                continue;
+            }
+
+            var tags = noted.Except(entry?.LastAppliedTags ?? [], StringComparer.OrdinalIgnoreCase).ToArray();
+            if (tags.Length == 0) { continue; }
 
             cancellationToken.ThrowIfCancellationRequested();
             // The cycle already used its item allowance. Only elapsed time applies here.
@@ -475,7 +481,7 @@ public sealed partial class MetaTaggerRunner
             try
             {
                 if (_host.GetItem(listed.Id) is { } item && !IsMetadataLocked(item)
-                    && !HasSkipControl(item, context.Plan.Rules.Format)
+                    && !HasSkipControl(item, format)
                     && tags.Intersect(item.Tags ?? [], StringComparer.OrdinalIgnoreCase).Any())
                 {
                     return true;
@@ -495,12 +501,13 @@ public sealed partial class MetaTaggerRunner
             }
         }
 
+        context.Summary.EarlierTagsUnverified = unverified;
         return false;
     }
 
-    private static IEnumerable<string> UnrecordedTags(BaseItem item, MetaTaggerStateItem? entry, TagFormat format)
-        => (item.Tags ?? []).Where(tag => format.IsGenerated(tag) && !format.IsManual(tag))
-            .Except(entry?.LastAppliedTags ?? [], StringComparer.OrdinalIgnoreCase);
+    private static string[] UnrecordedTags(IEnumerable<string>? tags, MetaTaggerStateItem? entry, TagFormat format)
+        => (tags ?? []).Where(tag => format.IsGenerated(tag) && !format.IsManual(tag))
+            .Except(entry?.LastAppliedTags ?? [], StringComparer.OrdinalIgnoreCase).ToArray();
 
     private static bool IsMetadataLocked(BaseItem item)
         => item.IsLocked || item.LockedFields?.Contains(MetadataField.Tags) == true;

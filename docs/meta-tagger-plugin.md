@@ -193,8 +193,10 @@ for, including outdated and hand-entered matching tags. They can then be removed
 according to the Outdated tags setting. **Next scheduled run** records them on
 daily and post-scan runs until the daily task completes its cycle, even if some
 items fail. It stays on while existing items with unrecorded tags wait for
-**Apply tags now**. Protected items do not keep it on. **Every library run**
-records them on all library tagging runs.
+**Apply tags now**. Protected items do not keep it on. After an upgrade from
+0.2.0 partway through a cycle, run history may not show whether some tags still
+wait. It then clears, and the run result says to run **Apply tags now** first.
+**Every library run** records them on all library tagging runs.
 Tags that match the current generated output can become plugin tags without
 this option.
 

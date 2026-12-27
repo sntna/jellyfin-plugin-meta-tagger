@@ -368,11 +368,9 @@ internal sealed class GenerationPolicy(
             // Backfill authorization withholds existing library items the plugin has never tagged.
             // An item whose records hold a confirmed write by this plugin is already managed, so
             // re-applying to it is maintenance rather than backfill.
-            return IsManaged(entry) ? GenerationItemEligibility.Eligible : GenerationItemEligibility.BackfillRequired;
+            return entry?.LastWriteUtc is not null && entry.LastAppliedTags?.Length > 0
+                ? GenerationItemEligibility.Eligible : GenerationItemEligibility.BackfillRequired;
         }
-
-        internal static bool IsManaged(MetaTaggerStateItem? entry)
-            => entry?.LastWriteUtc is not null && entry.LastAppliedTags?.Length > 0;
     }
 
     internal static string GenerationItemType(BaseItem item) => item switch

@@ -6,6 +6,10 @@ namespace Jellyfin.Plugin.MetaTagger;
 // Display data only. Historical rules are never deserialized into an Apply request.
 internal static class MetaTaggerRecordedRules
 {
+    private const string Claim = "Claim existing generated tags";
+
+    internal static bool ClaimedExistingTags(MetaTaggerRunRecord run) => run.RecordedRules?.GetValueOrDefault(Claim) == Flag(true);
+
     internal static Dictionary<string, string> Capture(PluginConfiguration configuration, TagRules? rules = null) => new()
     {
         ["Tagging enabled"] = Flag(configuration.IsEnabled),
@@ -25,7 +29,7 @@ internal static class MetaTaggerRecordedRules
         ["Subtitle languages"] = Flag(configuration.EnableSubtitleLanguages),
         ["Parent series metadata on episodes"] = Flag(configuration.IncludeParentSeriesMetadataOnEpisodes),
         ["Outdated tag policy"] = (rules?.StaleTagMode ?? configuration.StaleTagMode).ToString(),
-        ["Claim existing generated tags"] = Flag(rules?.ClaimLegacy ?? configuration.ClaimExistingGeneratedTagsForCleanup),
+        [Claim] = Flag(rules?.ClaimLegacy ?? configuration.ClaimExistingGeneratedTagsForCleanup),
         ["Item limit"] = Number(configuration.MaxItemsPerRun),
         ["Write limit"] = Number(configuration.MaxWritesPerRun),
         ["Time limit in minutes"] = Number(configuration.MaxRunMinutes),

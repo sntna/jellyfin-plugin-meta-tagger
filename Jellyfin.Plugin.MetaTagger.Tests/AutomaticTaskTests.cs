@@ -327,17 +327,26 @@ public sealed partial class MetaTaggerRunnerTests
         Assert.True(configuration.ClaimExistingGeneratedTagsOnNextRun);
     }
 
+    // The cycle removes the tag, removes the item's last tag, or records a tag without changing the item.
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task NextRunClaim_KeepsATagEnteredAfterAVersion020CycleRecordedTheItem(bool baselineLost)
+    [InlineData(false, "Drama", "meta:genre:old")]
+    [InlineData(false, null, "meta:genre:old")]
+    [InlineData(false, "Drama", "meta:genre:drama")]
+    [InlineData(true, "Drama", "meta:genre:old")]
+    [InlineData(true, null, "meta:genre:old")]
+    [InlineData(true, "Drama", "meta:genre:drama")]
+    public async Task NextRunClaim_KeepsATagEnteredAfterAVersion020CycleRecordedTheItem(bool baselineLost, string? genre, string tag)
     {
         var (configuration, host, item) = SplitCycleWithAWaitingItem();
+        item.Genres = genre is null ? [] : [genre];
+        item.Tags = [tag];
         await CreateRunner(host).ApplyItemAsync(item.Id, CancellationToken.None);
         await RunDailyTaskAsync(host);
-        Assert.Equal(["meta:genre:drama"], item.Tags);
+        string[] kept = genre is null ? [] : ["meta:genre:drama"];
+        Assert.Equal(kept, item.Tags);
         await KeepOnlyVersion020CursorFieldsAsync();
-        item.Tags = ["meta:genre:drama", "meta:genre:hand-entered"];
+        // A person may enter the same tag again.
+        item.Tags = [.. kept, "meta:genre:old"];
         var baseline = Path.Combine(_directory, "meta-tagger-baseline.json");
         if (baselineLost) { File.Move(baseline, baseline + ".lost"); }
 
@@ -345,8 +354,176 @@ public sealed partial class MetaTaggerRunnerTests
         if (baselineLost) { File.Move(baseline + ".lost", baseline); }
         await RunDailyTaskAsync(host);
 
-        Assert.Equal(["meta:genre:drama", "meta:genre:hand-entered"], item.Tags);
+        Assert.Equal([.. kept, "meta:genre:old"], item.Tags);
         Assert.False(configuration.ClaimExistingGeneratedTagsOnNextRun);
+    }
+
+    [Fact]
+    public async Task NextRunClaim_ClearsAfterAVersion020CycleRemovedTheLastTagOfAnItemThePluginManaged()
+    {
+        var (configuration, host, item) = SplitCycleWithAWaitingItem();
+        item.Genres = [];
+        var records = new MetaTaggerState();
+        records.Items[item.Id.ToString("N")] = new MetaTaggerStateItem
+        {
+            ItemId = item.Id.ToString("N"), ItemType = "Movie", LastAppliedTags = ["meta:genre:old"], LastWriteUtc = DateTimeOffset.UtcNow
+        };
+        await new MetaTaggerStateStore(_directory).SaveAsync(records, CancellationToken.None);
+        await RunDailyTaskAsync(host);
+        Assert.Empty(item.Tags);
+        await KeepOnlyVersion020CursorFieldsAsync();
+        item.Tags = ["meta:genre:hand-entered"];
+
+        await RunDailyTaskAsync(host);
+
+        Assert.False(configuration.ClaimExistingGeneratedTagsOnNextRun);
+        Assert.Equal(["meta:genre:hand-entered"], item.Tags);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task NextRunClaim_StaysOnWhenItemApplyFollowsAVersion020CycleThatSkippedTheItem(bool previewOnly, bool startedUnderEvery)
+    {
+        var (configuration, host, waiting) = SplitCycleWithAWaitingItem();
+        configuration.PreviewOnly = previewOnly;
+        configuration.ClaimExistingGeneratedTagsForCleanup = startedUnderEvery;
+        await RunDailyTaskAsync(host);
+        await KeepOnlyVersion020CursorFieldsAsync();
+        // Item Apply and Check changes first never record earlier tags, so they say nothing about the ones that wait.
+        await CreateRunner(host).ApplyItemAsync(waiting.Id, CancellationToken.None);
+        configuration.ClaimExistingGeneratedTagsForCleanup = false;
+        if (startedUnderEvery) { await RecordTheSavedClaimRuleAsVersion020DidAsync(); }
+        await CreateRunner(host).RunLibraryAsync(RunRequest.Preview, new NoOpProgress(), CancellationToken.None);
+
+        await RunDailyTaskAsync(host);
+
+        Assert.Equal(["meta:genre:drama"], await RecordedTagsAsync(waiting));
+        Assert.True(configuration.ClaimExistingGeneratedTagsOnNextRun);
+        Assert.Empty(await LatestGuidanceAsync());
+
+        configuration.MaxItemsPerRun = 0;
+        await RunDailyTaskAsync(host);
+
+        Assert.Equal(previewOnly, (await RecordedTagsAsync(waiting)).Contains("meta:genre:old"));
+        Assert.Equal(previewOnly, waiting.Tags.Contains("meta:genre:old"));
+        Assert.False(configuration.ClaimExistingGeneratedTagsOnNextRun);
+    }
+
+    [Fact]
+    public async Task NextRunClaim_ClearsWhenOnlyALaterTagIsUnrecordedAfterAVersion020CycleSkippedTheItem()
+    {
+        var (configuration, host, waiting) = SplitCycleWithAWaitingItem();
+        await RunDailyTaskAsync(host);
+        await KeepOnlyVersion020CursorFieldsAsync();
+        await CreateRunner(host).ApplyItemAsync(waiting.Id, CancellationToken.None);
+        waiting.Tags = ["meta:genre:drama", "meta:genre:hand-entered"];
+
+        await RunDailyTaskAsync(host);
+        await RunDailyTaskAsync(host);
+
+        Assert.Equal(["meta:genre:drama", "meta:genre:hand-entered"], waiting.Tags);
+        Assert.False(configuration.ClaimExistingGeneratedTagsOnNextRun);
+    }
+
+    [Fact]
+    public async Task NextRunClaim_DoesNotDoubtAnItemThatTheUpgradedCycleRecordedItself()
+    {
+        var (configuration, host, _) = SplitCycleWithAWaitingItem();
+        var protectedItem = host.CurrentItems[1];
+        // The queue is in item ID order: 0.2.0 passes the protected item, and the upgraded cycle records the other one.
+        var recorded = new Movie { Id = new Guid(3, 0, 0, new byte[8]), Genres = ["Drama"], Tags = ["meta:genre:old"] };
+        host = new InMemoryMetaTaggerHost(configuration, [protectedItem, recorded, new Movie { Id = new Guid(4, 0, 0, new byte[8]), IsLocked = true }]);
+        await CreateRunner(host).ApplyItemAsync(recorded.Id, CancellationToken.None);
+        await RunDailyTaskAsync(host);
+        await KeepOnlyVersion020CursorFieldsAsync();
+        await RunDailyTaskAsync(host);
+        Assert.Equal(["meta:genre:drama"], recorded.Tags);
+        recorded.Tags = ["meta:genre:drama", "meta:genre:hand-entered"];
+        await LoseLatestRunDetailsAsync("missing");
+
+        await RunDailyTaskAsync(host);
+
+        Assert.False(configuration.ClaimExistingGeneratedTagsOnNextRun);
+        Assert.Empty(await LatestGuidanceAsync());
+    }
+
+    [Fact]
+    public async Task NextRunClaim_SaysToRunApplyFirstWhenAVersion020CycleCouldNotReadTheItem()
+    {
+        var (configuration, host, item) = SplitCycleWithAWaitingItem();
+        host.BeforeLookup = _ => throw new IOException("Injected lookup failure.");
+        await RunDailyTaskAsync(host);
+        host.BeforeLookup = null;
+        await KeepOnlyVersion020CursorFieldsAsync();
+        await CreateRunner(host).ApplyItemAsync(item.Id, CancellationToken.None);
+
+        await RunDailyTaskAsync(host);
+
+        Assert.False(configuration.ClaimExistingGeneratedTagsOnNextRun);
+        Assert.Equal(["EarlierTagsUnverified"], await LatestGuidanceAsync());
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("unreadable")]
+    [InlineData("truncated")]
+    [InlineData("interrupted")]
+    public async Task NextRunClaim_SaysToRunApplyFirstWhenHistoryCannotShowWhatAVersion020CycleDid(string history)
+    {
+        // An older cycle skipped the item. The latest one recorded and removed its tag, but history cannot show that.
+        var (configuration, host, item) = SplitCycleWithAWaitingItem();
+        var last = new Movie { Id = new Guid(3, 0, 0, new byte[8]), Tags = ["manual:tagger:skip"] };
+        host = new InMemoryMetaTaggerHost(configuration, [.. host.CurrentItems, last]);
+        configuration.MaxItemsPerRun = 0;
+        await RunDailyTaskAsync(host);
+        await CreateRunner(host).ApplyItemAsync(item.Id, CancellationToken.None);
+        configuration.MaxItemsPerRun = 1;
+        await RunDailyTaskAsync(host);
+        Assert.Equal(["meta:genre:drama"], item.Tags);
+        await KeepOnlyVersion020CursorFieldsAsync();
+        await LoseLatestRunDetailsAsync(history);
+        item.Tags = ["meta:genre:drama", "meta:genre:old"];
+
+        await RunDailyTaskAsync(host);
+        Assert.True(configuration.ClaimExistingGeneratedTagsOnNextRun);
+        await RunDailyTaskAsync(host);
+
+        Assert.False(configuration.ClaimExistingGeneratedTagsOnNextRun);
+        // An unreadable history index cannot list the run, but the saved summary still can.
+        var summary = (await new MetaTaggerStateStore(_directory).LoadSummaryAsync(CancellationToken.None))!;
+        Assert.Equal(0, summary.ItemsRemaining);
+        Assert.Contains("EarlierTagsUnverified", MetaTaggerRunRules.Guidance(
+            "Apply", summary.Invocation, MetaTaggerRunSummaryFormatter.LibraryScope, summary.Outcome, summary));
+        await RunDailyTaskAsync(host);
+        Assert.Equal(["meta:genre:drama", "meta:genre:old"], item.Tags);
+    }
+
+    [Theory]
+    [InlineData("item locked", false)]
+    [InlineData("skip tag added", false)]
+    [InlineData("tag removed", false)]
+    [InlineData("another item waits", true)]
+    public async Task NextRunClaim_DoesNotSayToRunApplyFirstWhenNoUnprovenTagIsLeftBehind(string change, bool staysOn)
+    {
+        var (configuration, host, item) = SplitCycleWithAWaitingItem();
+        var last = new Movie { Id = new Guid(3, 0, 0, new byte[8]), Tags = ["manual:tagger:skip"] };
+        host = new InMemoryMetaTaggerHost(configuration, [.. host.CurrentItems, last]);
+        await RunDailyTaskAsync(host);
+        await KeepOnlyVersion020CursorFieldsAsync();
+        await CreateRunner(host).ApplyItemAsync(item.Id, CancellationToken.None);
+        await LoseLatestRunDetailsAsync("missing");
+        await RunDailyTaskAsync(host);
+        item.IsLocked = change == "item locked";
+        if (change == "skip tag added") { item.Tags = [.. item.Tags, "manual:tagger:skip"]; }
+        if (change == "tag removed") { item.Tags = ["meta:genre:drama"]; }
+        if (change == "another item waits") { last.Tags = ["meta:genre:older"]; }
+
+        await RunDailyTaskAsync(host);
+
+        Assert.Equal(staysOn, configuration.ClaimExistingGeneratedTagsOnNextRun);
+        Assert.Empty(await LatestGuidanceAsync());
     }
 
     [Fact]
@@ -599,6 +776,31 @@ public sealed partial class MetaTaggerRunnerTests
         };
         await File.WriteAllTextAsync(path, ledger.ToJsonString());
     }
+
+    // Version 0.2.0 recorded the saved setting for item Apply, which never used it.
+    private async Task RecordTheSavedClaimRuleAsVersion020DidAsync()
+    {
+        var store = new MetaTaggerStateStore(_directory);
+        var run = (await store.LoadRunAsync((await store.LoadRunsAsync(CancellationToken.None))[0].RunId, CancellationToken.None))!;
+        run.RecordedRules!["Claim existing generated tags"] = "On";
+        await store.SaveRunAsync(run, CancellationToken.None);
+    }
+
+    private async Task LoseLatestRunDetailsAsync(string history)
+    {
+        var index = Path.Combine(_directory, "run-history.json");
+        if (history == "missing") { File.Delete(index); return; }
+        if (history == "unreadable") { await File.WriteAllTextAsync(index, "{"); return; }
+        var store = new MetaTaggerStateStore(_directory);
+        var run = (await store.LoadRunAsync((await store.LoadRunsAsync(CancellationToken.None))[0].RunId, CancellationToken.None))!;
+        run.Items = [];
+        run.DetailsTruncated = history == "truncated";
+        if (history == "interrupted") { run.Outcome = "Running"; }
+        await store.SaveRunAsync(run, CancellationToken.None);
+    }
+
+    private async Task<string[]> LatestGuidanceAsync()
+        => MetaTaggerRunRules.View((await new MetaTaggerStateStore(_directory).LoadRunsAsync(CancellationToken.None))[0]).Guidance;
 
     private static PluginConfiguration UnauthorizedLibraryWithNextRunClaim() => new()
     {

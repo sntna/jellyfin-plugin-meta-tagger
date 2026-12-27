@@ -144,15 +144,19 @@ public sealed partial class MetaTaggerStateStore
         // Saved with the cursor's next advance, so a cycle cannot resume past the item without them.
         internal void NoteWaitingTags(string itemId, string[] tags)
         {
-            if (tags.Length == 0 || _cursor is null) { return; }
+            if (_cursor is null) { return; }
             (_cursor.WaitingTags ??= [])[itemId] = tags;
             _unsavedWaitingTags[itemId] = tags;
         }
 
         // Version 0.2.0 saved its cycles without waiting tags. Its queue can also have lost the items it passed.
-        internal string[] PassedByVersion020(IEnumerable<string> ids)
-            => _cursor is { WaitingTags: null }
-                ? ids.Except(_cursor.PendingItemIds.Skip(_cursor.NextIndex), StringComparer.OrdinalIgnoreCase).ToArray() : [];
+        // The caller notes what waits on them once.
+        internal string[] TakeItemsPassedByVersion020(IEnumerable<string> ids)
+        {
+            if (_cursor is not { WaitingTags: null }) { return []; }
+            _cursor.WaitingTags = [];
+            return ids.Except(_cursor.PendingItemIds.Skip(_cursor.NextIndex), StringComparer.OrdinalIgnoreCase).ToArray();
+        }
 
         private void Validate(string itemId)
         {
