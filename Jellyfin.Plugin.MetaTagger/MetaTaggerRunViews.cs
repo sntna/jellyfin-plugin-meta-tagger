@@ -216,6 +216,36 @@ internal static class MetaTaggerRunRules
         => record.Operation == "Preview" && record.Scope == MetaTaggerRunSummaryFormatter.LibraryScope
             && record.Summary.RunMode != nameof(Configuration.MetadataTagRunMode.RebuildTrackingLedger);
 
+    // Run history can be unreadable or miss a run. The summary is saved before Next scheduled run clears, so it
+    // still says to run Apply tags now first.
+    internal static async Task<IReadOnlyList<MetaTaggerRunRecord>> RunsAsync(IMetaTaggerStateStore store,
+        CancellationToken cancellationToken)
+    {
+        MetaTaggerRunSummary? summary = null;
+        try { summary = await store.LoadSummaryAsync(cancellationToken).ConfigureAwait(false); }
+        catch (Exception exception) when (IsUnreadable(exception)) { }
+        if (summary is not { EarlierTagsUnverified: true }) { return await store.LoadRunsAsync(cancellationToken).ConfigureAwait(false); }
+
+        IReadOnlyList<MetaTaggerRunRecord> runs = [];
+        try { runs = await store.LoadRunsAsync(cancellationToken).ConfigureAwait(false); }
+        catch (Exception exception) when (IsUnreadable(exception)) { }
+        if (runs.Any(run => run.Summary.RunId == summary.RunId && run.Summary.EarlierTagsUnverified)) { return runs; }
+
+        // The page ignores a run whose publication revision goes back, so a listed run keeps its own.
+        var shown = runs.FirstOrDefault(run => run.RunId == summary.RunId) ?? new MetaTaggerRunRecord
+        {
+            RunId = summary.RunId, Operation = summary.PreviewOnly ? "Preview" : "Apply", Invocation = summary.Invocation,
+            ConfigurationRevision = summary.ConfigurationRevision, StartedUtc = summary.LastRunUtc ?? DateTimeOffset.MinValue,
+            DetailsAvailable = false
+        };
+        shown.Outcome = summary.Outcome;
+        shown.Summary = summary;
+        return runs.Where(run => run != shown).Append(shown).OrderByDescending(run => run.StartedUtc).ToArray();
+    }
+
+    private static bool IsUnreadable(Exception exception)
+        => exception is IOException or System.Text.Json.JsonException or UnauthorizedAccessException;
+
     // The Review tab shows the newer of two Previews: the latest summary with its export, when it is a
     // generation Preview, and the latest library Preview retained in history. The same run counts as direct.
     internal static async Task<MetaTaggerReviewView> ReviewAsync(IMetaTaggerStateStore store, string? savedRevision,
@@ -223,7 +253,7 @@ internal static class MetaTaggerRunRules
     {
         var summary = await store.LoadSummaryAsync(cancellationToken).ConfigureAwait(false);
         var latest = summary is null ? null : new MetaTaggerRunSummaryView(summary);
-        var recorded = (await store.LoadRunsAsync(cancellationToken).ConfigureAwait(false)).FirstOrDefault(IsLibraryPreview);
+        var recorded = (await RunsAsync(store, cancellationToken).ConfigureAwait(false)).FirstOrDefault(IsLibraryPreview);
         var direct = summary is { PreviewOnly: true, RunMode: "" or "Incremental" or "FullScan" } ? summary : null;
         if (direct is not null && (recorded is null || recorded.RunId == direct.RunId || direct.LastRunUtc > recorded.StartedUtc))
         {

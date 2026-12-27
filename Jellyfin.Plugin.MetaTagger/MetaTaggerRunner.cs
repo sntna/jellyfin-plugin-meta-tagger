@@ -262,7 +262,7 @@ public sealed partial class MetaTaggerRunner
                 cancellationToken).ConfigureAwait(false);
             activeCycle = cycle;
             var itemContext = new LibraryItemContext(configuration, cycle, plan, generationSnapshot, budget, started, summary);
-            await NoteTagsPassedByVersion020Async(itemContext, itemsById, cancellationToken).ConfigureAwait(false);
+            NoteTagsPassedByVersion020(itemContext, itemsById);
             await ProcessLibraryItemsAsync(itemContext, itemsById, record, previewChanges, missingRecordedTags,
                 progress, cancellationToken).ConfigureAwait(false);
             var claimWaits = false;
@@ -446,6 +446,22 @@ public sealed partial class MetaTaggerRunner
             && UnrecordedTags(item.Tags, entry, context.Plan.Rules.Format) is { Length: > 0 } tags)
         {
             context.Cycle.NoteWaitingTags(itemId, tags);
+        }
+    }
+
+    // Version 0.2.0 did not save which tags wait. A person may have entered an unrecorded tag after the plugin recorded
+    // the item, so a tag waits only on an item without any record: the cycle certainly skipped that one.
+    private static void NoteTagsPassedByVersion020(LibraryItemContext context, Dictionary<string, BaseItem> itemsById)
+    {
+        if (!context.Plan.Rules.ClaimLegacy || context.Eligibility is not { } eligibility) { return; }
+        foreach (var itemId in context.Cycle.TakeItemsPassedByVersion020(itemsById.Keys))
+        {
+            var item = itemsById[itemId];
+            var entry = context.Cycle.Records.Items.GetValueOrDefault(itemId);
+            var tags = UnrecordedTags(item.Tags, entry, context.Plan.Rules.Format);
+            if (tags.Length == 0) { continue; }
+            var skipped = entry is null && eligibility.Decide(item, entry) == GenerationItemEligibility.BackfillRequired;
+            context.Cycle.NoteWaitingTags(itemId, skipped ? tags : []);
         }
     }
 

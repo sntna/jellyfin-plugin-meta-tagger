@@ -67,7 +67,7 @@ public sealed class MetaTaggerDashboardController : ControllerBase
 
     [HttpGet("Runs")]
     public async Task<IReadOnlyList<MetaTaggerRunView>> GetRunsAsync(CancellationToken cancellationToken)
-        => (await _stateStore.LoadRunsAsync(cancellationToken).ConfigureAwait(false))
+        => (await MetaTaggerRunRules.RunsAsync(_stateStore, cancellationToken).ConfigureAwait(false))
             .Select(run => MetaTaggerRunRules.View(run, includeItems: false)).ToArray();
 
     [HttpGet("Runs/{runId:guid}")]

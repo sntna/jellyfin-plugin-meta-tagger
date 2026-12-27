@@ -1,7 +1,5 @@
-using System.Text.Json;
-using Jellyfin.Plugin.MetaTagger.Configuration;
-using MediaBrowser.Controller.Entities;
 using Microsoft.Extensions.Logging;
+using Jellyfin.Plugin.MetaTagger.Configuration;
 
 namespace Jellyfin.Plugin.MetaTagger;
 
@@ -76,61 +74,6 @@ public sealed partial class MetaTaggerRunner
         if (!force && now - lastPublished < HistoryProgressInterval) { return lastPublished; }
         await PublishHistoryAsync(record).ConfigureAwait(false);
         return now;
-    }
-
-    // Version 0.2.0 did not save which tags wait. A person may have entered an unrecorded tag after the cycle recorded
-    // the item, so a tag waits only when the records or the run history show that the cycle skipped its item.
-    private async Task NoteTagsPassedByVersion020Async(LibraryItemContext context, Dictionary<string, BaseItem> itemsById,
-        CancellationToken cancellationToken)
-    {
-        if (!context.Plan.Rules.ClaimLegacy || context.Eligibility is not { } eligibility) { return; }
-        var format = context.Plan.Rules.Format;
-        var unproven = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var itemId in context.Cycle.TakeItemsPassedByVersion020(itemsById.Keys))
-        {
-            var item = itemsById[itemId];
-            var entry = context.Cycle.Records.Items.GetValueOrDefault(itemId);
-            var tags = UnrecordedTags(item.Tags, entry, format);
-            if (tags.Length == 0) { continue; }
-            // Removing the last recorded tag also makes an item need backfill, but that leaves a confirmed write.
-            if (entry?.LastWriteUtc is null && eligibility.Decide(item, entry) == GenerationItemEligibility.BackfillRequired)
-            {
-                context.Cycle.NoteWaitingTags(itemId, tags);
-            }
-            else { unproven.Add(itemId); }
-        }
-
-        if (unproven.Count == 0) { return; }
-        // The latest run that could record earlier tags on an item shows whether it did, and which tags the item had.
-        foreach (var listed in (await LoadRunHistoryAsync(cancellationToken).ConfigureAwait(false))
-            .Where(run => run.Scope == MetaTaggerRunSummaryFormatter.LibraryScope && MetaTaggerRecordedRules.ClaimedExistingTags(run)))
-        {
-            var run = await _stateStore.LoadRunAsync(listed.RunId, cancellationToken).ConfigureAwait(false);
-            foreach (var row in run?.Items ?? [])
-            {
-                // A run that could not read the item shows nothing about its tags.
-                if ((row.GenerationEligibility is null && row.Outcome == "Failed") || !unproven.Remove(row.ItemId)) { continue; }
-                if (row.GenerationEligibility is null or nameof(GenerationItemEligibility.Eligible)) { continue; }
-                var tags = UnrecordedTags(row.KeptTags.Concat(row.RemovedTags),
-                    context.Cycle.Records.Items.GetValueOrDefault(row.ItemId), format);
-                if (tags.Length > 0) { context.Cycle.NoteWaitingTags(row.ItemId, tags); }
-            }
-
-            // This run may have passed an item that its details do not list, so an older run proves nothing.
-            if (run is not { DetailsAvailable: true, DetailsTruncated: false } || run.Outcome == "Interrupted") { break; }
-        }
-
-        foreach (var itemId in unproven) { context.Cycle.NoteWaitingTags(itemId, []); }
-    }
-
-    private async Task<IReadOnlyList<MetaTaggerRunRecord>> LoadRunHistoryAsync(CancellationToken cancellationToken)
-    {
-        try { return await _stateStore.LoadRunsAsync(cancellationToken).ConfigureAwait(false); }
-        catch (Exception exception) when (exception is IOException or JsonException or UnauthorizedAccessException)
-        {
-            _logger.LogError(exception, "Meta Tagger could not read its run history to find tags that wait for backfill.");
-            return [];
-        }
     }
 
     private static void CompleteOutcome(MetaTaggerRunSummary summary)
